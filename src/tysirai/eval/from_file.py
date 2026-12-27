@@ -154,6 +154,7 @@ def score_file(
     from tysirai import __version__
     from tysirai.catalog.source import CatalogUnavailableError
     from tysirai.catalog.source import in_use as catalog_in_use
+    from tysirai.catalog.source import revision as catalog_revision
     from tysirai.eval.evaluator import _read_all, warn_plugins
     from tysirai.runs.plugins import plugins
     from tysirai.runs.provenance import code, environment
@@ -240,10 +241,11 @@ def score_file(
                 "averages": protocol.averages(scores),
             },
         )
-        catalog = protocol.catalog
+        catalog, revision = protocol.catalog, protocol.catalog_revision
         if catalog is None:
             try:
                 catalog = catalog_in_use()
+                revision = catalog_revision(catalog)
             except (CatalogUnavailableError, OSError):
                 catalog = None
         record = {
@@ -253,6 +255,7 @@ def score_file(
             "scored_from_file": {"sha256": file_sha, "datasets": counts},
             "protocol": protocol.ref,
             "catalog": catalog,
+            "catalog_revision": revision,
             "settings": {"device": "none", "batch_size": None},
             "metric_cards": {
                 m: f"{(card := card_for(protocol.family, m)).name}@{card.version}"
