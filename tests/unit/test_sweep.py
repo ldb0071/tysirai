@@ -105,6 +105,96 @@ def test_a_failed_configuration_is_reported_and_the_others_complete(tmp_path: Pa
     assert all(c[c.index("--device") + 1] == "cpu" for c in calls)
 
 
+@pytest.mark.parametrize("seeds", [None, [1, 2]])
+def test_a_failure_that_cannot_pass_is_not_tried_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seeds: list[int] | None
+) -> None:
+    from tysirai.hosts.base import HostError
+    from tysirai.train.attempts import Attempt
+    from tysirai.train.trainer import TrainingError
+
+    if seeds:
+        monkeypatch.setitem(RECIPE, "seeds", seeds)
+    ends: dict[str, list[BaseException | None]] = {
+        "0.1": [TrainingError("step 3: the loss is nan")],
+        "0.2": [HostError("the Hub cannot be reached"), HostError("the Hub cannot be reached")],
+        "0.3": [TrainingError("of an earlier sweep"), None],  # then killed: no end
+    }
+
+    def run(command: list[str], log: Path) -> int:
+        folder = Path(command[command.index("--out") + 1])
+        folder = folder / f"seed-{seeds[-1]}" if seeds else folder
+        folder.mkdir(parents=True, exist_ok=True)
+        lr = next(c for c in command if c.startswith("optimizer.lr=")).partition("=")[2]
+        exc = ends[lr].pop(0) if ends[lr] else None
+        attempt = Attempt()
+        attempt.start(folder, {})
+        if exc is not None:
+            attempt.end(exc)
+        return 1
+
+    file = _sweep(tmp_path, {"optimizer.lr": [0.1, 0.2, 0.3]})
+    rows = run_sweep(file, tmp_path / "out", runner=run)["configurations"]
+    assert [r["attempts"] for r in rows] == [1, 2, 1]
+    assert [r["category"] for r in rows] == ["invalid", "transient", "invalid"]
+    assert rows[0]["error"] == "TrainingError: step 3: the loss is nan"
+    # again: the failed ones are tried again, and the error of the earlier call is not read
+    row = run_sweep(file, tmp_path / "out", runner=run)["configurations"][2]
+    assert row["attempts"] == 2 and row["category"] == "unexpected" and "error" not in row
+
+
+def test_a_retry_that_succeeds_has_no_error(tmp_path: Path) -> None:
+    from tysirai.hosts.base import HostError
+    from tysirai.train.attempts import Attempt
+
+    def run(command: list[str], log: Path) -> int:
+        folder = Path(command[command.index("--out") + 1])
+        folder.mkdir(parents=True, exist_ok=True)
+        if (folder / "attempts.jsonl").is_file():
+            (folder / "train.json").write_text("{}", encoding="utf-8")
+            return 0
+        attempt = Attempt()
+        attempt.start(folder, {})
+        attempt.end(HostError("the Hub cannot be reached"))
+        return 1
+
+    (row,) = run_sweep(_sweep(tmp_path, {"batch_size": [4]}), tmp_path / "out", runner=run)[
+        "configurations"
+    ]
+    assert row["status"] == "done" and row["attempts"] == 2
+    assert "error" not in row and "category" not in row
+
+
+def test_a_record_that_cannot_be_read_does_not_stop_the_sweep(tmp_path: Path) -> None:
+    def run(command: list[str], log: Path) -> int:
+        folder = Path(command[command.index("--out") + 1])
+        (folder / "attempts.jsonl").mkdir(parents=True, exist_ok=True)  # read as an OSError
+        return 1
+
+    rows = run_sweep(_sweep(tmp_path, {"batch_size": [4, 8]}), tmp_path / "out", runner=run)
+    assert [(r["category"], r["attempts"]) for r in rows["configurations"]] == [
+        ("unexpected", 2), ("unexpected", 2),
+    ]  # fmt: skip
+
+
+def test_a_recipe_refused_before_its_training_starts_is_not_tried_again(tmp_path: Path) -> None:
+    pytest.importorskip("accelerate")
+    file = _sweep(tmp_path, {"device_batch_size": [3]})  # of a batch of 4; a real process
+    (row,) = run_sweep(file, tmp_path / "out", devices=["cpu"])["configurations"]
+    assert row["attempts"] == 1 and row["category"] == "invalid"
+    log = (tmp_path / "out" / row["log"]).read_text(encoding="utf-8")
+    assert "is not a multiple" in log
+
+
+def test_an_unknown_dataset_is_invalid_and_an_unreachable_catalog_is_not() -> None:
+    from tysirai.catalog.source import CatalogUnavailableError
+    from tysirai.catalog.tiers import CatalogError
+    from tysirai.train.attempts import category
+
+    assert category(CatalogError("no dataset")) == "invalid"
+    assert category(CatalogUnavailableError("no network")) == "transient"
+
+
 def test_the_folder_of_a_configuration_does_not_depend_on_the_order() -> None:
     assert config_name({"a": 1, "b": 2}) == config_name({"b": 2, "a": 1})
     assert configurations({"a": [1, 2], "b": [3]}) == [{"a": 1, "b": 3}, {"a": 2, "b": 3}]
