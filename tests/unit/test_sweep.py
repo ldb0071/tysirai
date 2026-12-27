@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
+import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -10,7 +15,9 @@ import pytest
 import yaml
 from typer.testing import CliRunner
 
+from tysirai import signals
 from tysirai.cli.main import app
+from tysirai.train import sweep
 from tysirai.train.recipe import Recipe, set_fields
 from tysirai.train.sweep import SweepError, config_name, configurations, run_sweep
 
@@ -208,3 +215,66 @@ def test_set_needs_a_field_and_a_value(tmp_path: Path) -> None:
         app, ["train", str(tmp_path / "recipe.yaml"), "--out", str(tmp_path / "o"), "--set", "lr"]
     )
     assert result.exit_code == 2 and "expected FIELD=VALUE" in result.output
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Windows has no SIGTERM for another process")
+@pytest.mark.parametrize("broken", [False, True])  # True: while the sweep ends on an error
+def test_a_signal_reaches_the_running_trainings_and_nothing_more_starts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, broken: bool
+) -> None:
+    code = (
+        "import pathlib, sys, time\n"
+        "from tysirai.signals import exit_on_signals\n"
+        "out = pathlib.Path(sys.argv[1]); out.mkdir(parents=True)\n"
+        "exit_on_signals()\n"
+        "try:\n    (out / 'started').touch(); time.sleep(60)\n"
+        "finally:\n    time.sleep(0.3); (out / 'saved').touch()\n"
+    )
+    monkeypatch.setattr(
+        sweep, "_command", lambda recipe, folder, *_: [sys.executable, "-c", code, str(folder)]
+    )
+    monkeypatch.setattr(signals, "_may_wait", False)
+    out, said = tmp_path / "out", []
+    drained = threading.Event()
+
+    def say(line: str) -> None:
+        said.append(line)
+        if broken and line.startswith(config_name({"batch_size": 4})):  # the first result
+            while not list(out.glob("*/started")):  # the other one runs
+                time.sleep(0.1)
+            raise OSError("the disk is full")
+
+    end = sweep._Processes.end
+
+    def ended(self: Any, terminate: bool) -> None:
+        end(self, terminate)
+        drained.set()
+
+    monkeypatch.setattr(sweep._Processes, "end", ended)
+
+    def ask() -> None:
+        while len(list(out.glob("*/started"))) < (1 if broken else 2):
+            time.sleep(0.1)
+        assert not broken or drained.wait(30)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    before = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    try:
+        signals.exit_on_signals(wait=True)
+        threading.Thread(target=ask, daemon=True).start()
+        file = _sweep(tmp_path, {"batch_size": [4, 8, 16, 32]})
+        with pytest.raises(SystemExit) as err:
+            run_sweep(file, out, devices=["cpu", "cpu"], say=say)
+    finally:
+        signal.signal(signal.SIGTERM, before)
+    assert err.value.code == 143
+    deadline = time.monotonic() + 20  # an interrupted wait leaves the runs a moment
+    while len(list(out.glob("*/saved"))) < len(list(out.glob("*/started"))):
+        assert time.monotonic() < deadline
+        time.sleep(0.1)
+    started = len(list(out.glob("*/started")))
+    assert 1 <= started < 4 if broken else started == 2
+    if not broken:
+        assert sum("ended with the sweep" in line for line in said) == 2
+    assert not any("failed" in line or "attempt 2" in line for line in said)
