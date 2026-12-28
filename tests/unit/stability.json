@@ -6,7 +6,8 @@
   "api": [
    "--host",
    "--max-jobs",
-   "--port"
+   "--port",
+   "--while-locked"
   ],
   "benchmark-latency": [
    "--batch-size",
@@ -55,6 +56,7 @@
   ],
   "data scan": [
    "--json",
+   "--verify",
    "paths"
   ],
   "describe": [
@@ -99,10 +101,14 @@
   ],
   "export": [
    "--atol",
+   "--calibrate",
    "--end",
    "--json",
    "--out",
+   "--precision",
    "--rtol",
+   "--samples",
+   "--seed",
    "--start",
    "--to",
    "--trust-code",
@@ -210,6 +216,13 @@
    "--license",
    "words"
   ],
+  "sweep": [
+   "--device",
+   "--json",
+   "--out",
+   "--trust-code",
+   "file"
+  ],
   "train": [
    "--allow-withdrawn",
    "--check",
@@ -218,6 +231,7 @@
    "--out",
    "--resume",
    "--seed",
+   "--set",
    "--stop-after",
    "--track",
    "--trust-code",
@@ -230,6 +244,7 @@
   "validate": [
    "--json",
    "--migrate",
+   "--shape",
    "--trust-code",
    "file"
   ]
@@ -433,7 +448,8 @@
    "max_distance"
   ],
   "data_scan": [
-   "paths"
+   "paths",
+   "verify"
   ],
   "describe": [
    "path",
@@ -485,6 +501,10 @@
    "*ends",
    "*atol",
    "*rtol",
+   "*precision",
+   "*calibrate",
+   "*samples",
+   "*seed",
    "*trust_code",
    "*progress"
   ],
@@ -593,6 +613,13 @@
    "kind",
    "license"
   ],
+  "sweep": [
+   "path",
+   "out",
+   "*devices",
+   "*trust_code",
+   "*progress"
+  ],
   "to_json": [
    "value"
   ],
@@ -606,13 +633,15 @@
    "*seed",
    "*track",
    "*allow_withdrawn",
+   "*overrides",
    "*progress"
   ],
   "validate": [
    "file",
    "*trust_code",
    "*guard",
-   "*part"
+   "*part",
+   "*shapes"
   ]
  }
 }
