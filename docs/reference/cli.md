@@ -22,7 +22,7 @@ command. Exit codes: 0 success, 1 invalid graph or model, 2 usage error.
 | Command | What it does | Page |
 |---|---|---|
 | `tysirai search WORDS` | Find models, datasets, protocols and boards in the catalogs; `--kind`, `--license`. | [Datasets](../guides/data.md) |
-| `tysirai literature [TOPIC]` | Show the results that papers report on a topic, not run here; without a topic, the list of topics. `--dataset`, `--metric`, `--year`, `--status`, `--query`, `--limit`. | [Literature tables](https://tysirai.com/literature/) |
+| `tysirai literature [TOPIC]` | Show the results that papers report on a topic, not run here; without a topic, the list of topics. `--dataset`, `--metric`, `--year`, `--status`, `--query`, `--limit`. The tables are a fixed version, named in the output, downloaded once and checked; `TYSIRAI_LITERATURE=tysirai/literature` reads the latest. | [Literature tables](https://tysirai.com/literature/) |
 | `tysirai data scan FOLDERS` | Recognize local copies of the catalog datasets, check their files, record them; `--verify` hashes every file again. | [Datasets](../guides/data.md) |
 | `tysirai data overlap A:SPLIT B:SPLIT --out FILE` | Search the images of one split in another by content and write the pairs found; `--control`, `--max-distance`. | [Datasets](../guides/data.md) |
 | `tysirai data make NAME --from DOWNLOAD --out FOLDER` | Write a dataset from its official files, when its card has a maker, check the result and record it. | [Dataset cards](dataset-cards.md) |
