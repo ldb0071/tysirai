@@ -1,0 +1,339 @@
+"""Numeric arrays (#879): the card field, the reader, and an evaluation on `.npy` and parquet."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+import torch
+
+import tysirai
+from tysirai.catalog.cards import ArraySpec, CardError, DatasetCard
+from tysirai.catalog.scanner import Registry, scan
+from tysirai.core.model import GraphModel
+from tysirai.core.node import Node
+from tysirai.core.registry import register_node
+from tysirai.core.types import Port, Tensor, Text
+from tysirai.data.arrays import ArrayError, read_array
+from tysirai.data.loaders import DataNotFoundError, SplitSource, read_split, register_labels
+from tysirai.eval.evaluator import EvaluationError, evaluate
+from tysirai.eval.protocol import Protocol
+from tysirai.hosts.integrity import sha256_file
+from tysirai.runs.store import RunStore
+
+DEPTH = {"shape": [2, None, None], "stored": "uint16", "scale": 0.001, "unit": "m", "missing": 0}
+SEEN: list[torch.Tensor] = []
+
+
+@register_node("arraytest.Reader@1")
+class Reader(Node):
+    """Names the depth of the first cell; keeps the batches it reads."""
+
+    inputs = {"x": Tensor("B", 2, "H", "W", dtype="float32")}  # noqa: RUF012
+    outputs: dict[str, Port] = {"labels": Text("B", semantic="text")}  # noqa: RUF012
+
+    def forward(self, **inputs: Any) -> dict[str, Any]:
+        SEEN.append(inputs["x"].clone())
+        return {"labels": [f"{float(x[0, 0, 0]):.3f}" for x in inputs["x"]]}
+
+
+@register_node("arraytest.Mean@1")
+class Mean(Node):
+    """The mean of each channel; keeps the batches it reads."""
+
+    inputs = {"x": Tensor("B", 2, "H", "W", dtype="float32")}  # noqa: RUF012
+    outputs: dict[str, Port] = {"features": Tensor("B", 2)}  # noqa: RUF012
+
+    def forward(self, **inputs: Any) -> dict[str, Any]:
+        SEEN.append(inputs["x"].clone())
+        return {"features": inputs["x"].mean(dim=(2, 3))}
+
+
+register_labels("arraytest.label", lambda root, rels: {r: {"label": int("0.2" in r)} for r in rels})
+register_labels("arraytest.name", lambda root, rels: {r: {"text": Path(r).stem} for r in rels})
+
+
+def test_scale_and_missing(tmp_path: Path) -> None:
+    raw = np.array([[[1500, 0]], [[65535, 2]]], dtype=np.uint16)
+    np.save(tmp_path / "a.npy", raw)
+    spec = ArraySpec(**DEPTH)
+    x = read_array(str(tmp_path / "a.npy"), spec)
+    assert x.dtype == torch.float32 and x.shape == (2, 1, 2)
+    assert x.tolist() == [[[1.5, 0.0]], [[np.float32(65.535), np.float32(0.002)]]]
+    assert torch.equal(x, read_array(raw.tolist(), spec))  # a parquet cell gives the same
+    kept = ArraySpec(shape=[2], stored="float32", scale=2.0, missing=-9999.9)
+    assert read_array([1.0, -9999.9], kept).tolist() == [2.0, np.float32(-9999.9)]
+    nan = read_array([1.0, float("nan")], ArraySpec(shape=[2], stored="float32", missing="nan"))
+    assert nan[0] == 1.0 and nan[1].isnan()
+
+
+@pytest.mark.parametrize(
+    ("value", "spec", "match"),
+    [
+        ([[1.0, 2.0]], {"shape": [2], "stored": "float32"}, "shape"),
+        ([1.0, float("nan")], {"shape": [2], "stored": "float32"}, "not finite"),
+        ([1, 70000], {"shape": [2], "stored": "uint16"}, "cannot hold"),
+        ([1.0], {"shape": [1], "stored": "float32", "scale": 1e39}, "too large for float32"),
+        ([1, None], {"shape": [2], "stored": "uint16"}, "not a numeric array"),
+        ([[1], [1, 2]], {"shape": [2, None], "stored": "uint8"}, "not a numeric array"),
+    ],
+)
+def test_wrong_values_are_refused(value: Any, spec: dict[str, Any], match: str) -> None:
+    with pytest.raises(ArrayError, match=match):
+        read_array(value, ArraySpec(**spec), "s1")
+
+
+def test_wrong_files_are_refused(tmp_path: Path) -> None:
+    spec = ArraySpec(shape=[2], stored="uint16")
+    np.save(tmp_path / "f.npy", np.zeros(2, dtype=np.float32))
+    with pytest.raises(ArrayError, match="stored as float32"):
+        read_array(str(tmp_path / "f.npy"), spec)
+    np.save(tmp_path / "o.npy", np.array([{}, {}], dtype=object), allow_pickle=True)
+    with pytest.raises(ArrayError, match="not a readable"):  # a pickle is never run
+        read_array(str(tmp_path / "o.npy"), spec)
+
+
+def make(tmp_path: Path, fmt: str, **samples: Any) -> tuple[DatasetCard, Path]:
+    root = tmp_path / fmt
+    root.mkdir()
+    arrays = {t: np.full((2, 3, 4), int(float(t) * 1000), np.uint16) for t in ("1.500", "0.250")}
+    if fmt == "parquet":
+        datasets = pytest.importorskip("datasets")
+        rows = {"depth": [a.tolist() for a in arrays.values()], "text": list(arrays)}
+        datasets.Dataset.from_dict(rows).to_parquet(str(root / "a.parquet"))
+        names, columns = ["a.parquet"], {"depth": "depth", "text": "text"}
+    else:
+        for name, a in arrays.items():
+            np.save(root / f"{name}.npy", a)
+        names, columns = [f"{t}.npy" for t in arrays], {"depth": "path", "text": "text"}
+    media = {"id": "{split}/{row}", "media": {"depth": "array"}, "arrays": {"depth": DEPTH}}
+    variant = {
+        "format": fmt, "columns": columns, "splits": {"test": names},
+        "files": {n: sha256_file(root / n) for n in names},
+        **({"labels": "arraytest.name"} if fmt == "image-folder" else {}),
+    }  # fmt: skip
+    card = {
+        "name": "lab/Depth", "version": "v1", "title": "Depth", "tasks": ["str/recognition"],
+        "license": {"name": "unknown", "redistribution": "unstated", "commercial": "unstated",
+                    "checked": "2026-12-28"},
+        "acquire": {"access": "open", "source": "https://example.org"},
+        "governance": {"access": "public", "allowed_uses": ["research"]},
+        "samples": {**media, **samples},
+        "layers": {"text": {"type": "text.labels", "scheme": "word"}},
+        "splits": {"test": {"size": 2}}, "variants": {"v": variant},
+    }  # fmt: skip
+    return DatasetCard.parse(card), root
+
+
+@pytest.mark.parametrize("fmt", ["image-folder", "parquet"])
+def test_evaluate_reads_arrays(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fmt: str) -> None:
+    pytest.importorskip("rapidfuzz")
+    monkeypatch.setenv("TYSIRAI_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "hf"))
+    card, root = make(tmp_path, fmt)
+    card.save(tmp_path / "catalog" / "Depth")
+    registry = Registry()
+    registry.update(scan([root], [card], registry), [root])
+    registry.save()
+    model = GraphModel(
+        {
+            "schema": "graph/1", "task": "str/recognition", "inputs": {"x": "tensor"},
+            "nodes": {"reader": {"type": "arraytest.Reader@1", "inputs": {"x": "x"}}},
+            "outputs": {"text:labels": "reader:labels"},
+        }
+    )  # fmt: skip
+    protocol = Protocol.parse(
+        {
+            "name": "toy/depth", "version": "v1", "title": "Toy", "task": "str/recognition",
+            "inputs": {"x": "depth"}, "target": "text", "prediction": "text:labels",
+            "preprocessing": "none", "metrics": ["word_accuracy"], "primary": "word_accuracy",
+            "normalization": {"keep": None}, "groups": {"all": {"title": "All"}},
+            "datasets": [
+                {"name": "D", "dataset": "lab/Depth@v1", "split": "test", "group": "all"}
+            ],
+        }
+    )  # fmt: skip
+    SEEN.clear()
+    store = RunStore(tmp_path / "runs")
+    options = {"device": "cpu", "catalogs": [tmp_path / "catalog"], "store": store}
+    result = evaluate(model, protocol, **options)
+    assert result.metrics["datasets"]["D"]["word_accuracy"] == 1.0
+    assert SEEN[0].dtype == torch.float32 and SEEN[0].shape == (2, 2, 3, 4)
+    if fmt == "image-folder":  # a card that states another type than the files have
+        wrong = {"depth": {**DEPTH, "stored": "int32"}}
+        other = card.model_dump(mode="json")
+        other["samples"]["arrays"] = wrong
+        DatasetCard.parse(other).save(tmp_path / "catalog" / "Depth")
+        with pytest.raises(EvaluationError, match="stored as uint16, the card says int32"):
+            evaluate(model, protocol, **options)
+
+
+def test_the_card_checks_its_arrays(tmp_path: Path) -> None:
+    card, _ = make(tmp_path, "image-folder")
+    again = DatasetCard.load(card.save(tmp_path / "saved")).samples.arrays["depth"]
+    assert again == ArraySpec(**DEPTH)
+    data = card.model_dump(mode="json")
+    for arrays, match in (
+        ({}, "no entry for 'depth'"),
+        ({"depth": DEPTH, "other": DEPTH}, "arrays.other"),
+        ({"depth": {**DEPTH, "missing": "nan"}}, "cannot hold nan"),
+        ({"depth": {**DEPTH, "missing": -1}}, "cannot hold -1"),
+        ({"depth": {**DEPTH, "scale": 0}}, "scale"),
+        ({"depth": {**DEPTH, "stored": "float16", "missing": 1e5}}, "float16 cannot hold"),
+        ({"depth": {**DEPTH, "stored": "float32", "missing": 1e39}}, "float32 cannot hold"),
+        ({"depth": {**DEPTH, "stored": "float64", "missing": -1e100}}, "float32 cannot hold"),
+    ):
+        data["samples"]["arrays"] = arrays
+        with pytest.raises(CardError, match=match):
+            DatasetCard.parse(data)
+
+
+def test_the_lowest_float_can_mean_missing() -> None:
+    lowest = ArraySpec(shape=[2], stored="float32", missing=-3.4028235e38)  # a common choice
+    assert read_array([1.0, -3.4028235e38], lowest)[1] == torch.finfo(torch.float32).min
+
+
+def test_a_path_in_a_parquet_cell_is_never_opened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    datasets = pytest.importorskip("datasets")
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "hf"))
+    card, root = make(tmp_path, "parquet")
+    np.save(tmp_path / "outside.npy", np.zeros((2, 3, 4), np.uint16))
+    rows = {"depth": [str(tmp_path / "outside.npy")] * 2, "text": ["a", "b"]}
+    datasets.Dataset.from_dict(rows).to_parquet(str(root / "a.parquet"))
+    data = card.model_dump(mode="json")
+    data["variants"]["v"]["files"]["a.parquet"] = sha256_file(root / "a.parquet")
+    card = DatasetCard.parse(data)
+    registry = Registry(tmp_path / "registry.json")
+    registry.update(scan([root], [card], registry), [root])
+    copy = registry.find(card.name, card.version, "test")[0]
+    source = SplitSource(card, copy, "test", dict(card.variants["v"].files))
+    with pytest.raises(DataNotFoundError, match="must hold the numbers as lists"):
+        read_split(source, registry)
+
+
+def test_cards_without_arrays_do_not_name_the_field() -> None:
+    """The hash of a card is in the id of every run."""
+    from tysirai.catalog.cards import Samples
+
+    assert "arrays" not in Samples(id="{row}", media={"image": "image"}).model_dump(mode="json")
+
+
+def test_training_reads_the_arrays_of_the_evaluation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A uint16 column with a scale gives the same float32 values in both, missing cells too."""
+    pytest.importorskip("accelerate")
+    from tysirai.eval.latency import benchmark_latency
+    from tysirai.train.features import split_features
+    from tysirai.train.recipe import Recipe
+    from tysirai.train.trainer import TrainingError, train
+
+    monkeypatch.setenv("TYSIRAI_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("TYSIRAI_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "hf"))
+    card, root = make(tmp_path, "image-folder")
+    data = card.model_dump(mode="json")
+    np.save(root / "0.250.npy", np.array([[[250, 0]] * 3] * 2, np.uint16).repeat(2, axis=2))
+    data["variants"]["v"]["files"]["0.250.npy"] = sha256_file(root / "0.250.npy")
+    data["layers"] = {"label": {"type": "cls.label", "scheme": "two depths"}}
+    data["variants"]["v"] |= {
+        "columns": {"depth": "path", "label": "label"}, "labels": "arraytest.label"
+    }  # fmt: skip
+    data["splits"] = {"part": {"size": 2}}
+    data["variants"]["v"]["splits"] = {"part": ["1.500.npy", "0.250.npy"]}
+    card = DatasetCard.parse(data)
+    card.save(tmp_path / "catalog" / "Depth")
+    (tmp_path / "home").mkdir(exist_ok=True)
+    config = json.dumps({"catalogs": [str(tmp_path / "catalog")]})  # JSON is YAML
+    (tmp_path / "home" / "config.yaml").write_text(config, encoding="utf-8")
+    registry = Registry()
+    registry.update(scan([root], [card], registry), [root])
+    registry.save()
+    graph = {
+        "schema": "graph/1", "task": "toy/depth", "inputs": {"x": "tensor"},
+        "nodes": {
+            "mean": {"type": "arraytest.Mean@1", "inputs": {"x": "x"}},
+            "head": {"type": "cls.LinearHead@1", "args": {"in_features": 2, "num_classes": 2},
+                     "inputs": {"features": "mean:features"}},
+        },
+        "outputs": {"cls:logits": "head:logits", "cls:probs": "head:probs"},
+    }  # fmt: skip
+    (tmp_path / "graph.json").write_text(json.dumps(graph), encoding="utf-8")
+    split = {"dataset": "lab/Depth@v1", "split": "part"}
+    fields = {
+        "recipe": "recipe/1", "model": str(tmp_path / "graph.json"),
+        "data": {"train": [split], "val": [split], "media": "depth", "target": "label"},
+        "loss": {"type": "cross_entropy", "logits": "head:logits"},
+        "optimizer": {"name": "sgd", "lr": 0.1}, "schedule": {"name": "constant"},
+        "steps": 2, "batch_size": 2,
+    }  # fmt: skip
+    SEEN.clear()
+    out = train(Recipe.model_validate(fields), tmp_path / "run", device="cpu")
+    trained = [t for t in SEEN if len(t) == 2]
+    assert trained and all(t.dtype == torch.float32 for t in SEEN)
+    files = [read_array(str(root / n), ArraySpec(**DEPTH)) for n in ("1.500.npy", "0.250.npy")]
+    assert all(any(torch.equal(x, f) for f in files) for t in trained for x in t)
+    assert files[1][0, 0].tolist() == [0.25, 0.25, 0.0, 0.0]  # 0 is missing and stays
+    model = tysirai.load(f"file://{out.as_posix()}")
+    found = split_features(
+        model, "mean:features", "lab/Depth@v1", "part", media="depth", target="label"
+    )
+    assert found.features[:, 0].tolist() == pytest.approx([1.5, 0.125])
+    protocol = Protocol.parse(
+        {
+            "protocol": "protocol/2", "name": "toy/depth", "version": "v1", "title": "Toy",
+            "task": "toy/depth", "inputs": {"x": "depth"}, "target": "label",
+            "prediction": "cls:probs", "preprocessing": "none", "metrics": ["accuracy"],
+            "primary": "accuracy", "multiclass": {"classes": ["far", "near"]},
+            "groups": {"all": {"title": "All"}},
+            "datasets": [{"name": "D", **split, "group": "all"}],
+        }
+    )  # fmt: skip
+    SEEN.clear()
+    benchmark_latency(model, protocol, n=2, warmup=0, repeats=1, batch_size=1, device="cpu")
+    assert all(any(torch.equal(x, f) for f in files) for t in SEEN for x in t)
+    from datasets import Dataset
+
+    from tysirai.check import check_training
+
+    # rows given in code: with a sample_id they hold the stored values of the card, also in
+    # torch format; without one they are fed as they are, and the validation still reads the card
+    raw = np.stack([np.load(root / n) for n in ("1.500.npy", "0.250.npy")])
+    given = {"depth": raw.tolist(), "label": [0, 1]}
+    for extra, scale in (
+        ({"sample_id": ["a", "b"]}, 0.001),
+        ({"depth": raw.astype(float).tolist()}, 1.0),
+    ):
+        SEEN.clear()
+        rows = Dataset.from_dict({**given, **extra}).with_format(
+            "torch", columns=["depth"], output_all_columns=True
+        )
+        train(Recipe.model_validate(fields), tmp_path / f"rows-{scale}", device="cpu", data=rows)
+        fed = {round(float(x[0, 0, 0]), 4) for t in SEEN for x in t}
+        assert fed == {1.5, 0.25} | {1500 * scale, 250 * scale}
+    bad = Dataset.from_dict({"sample_id": ["first", "second"], **given, "depth": [[1], [2]]})
+    with pytest.raises(TrainingError, match=r"^(first|second): shape"):
+        train(Recipe.model_validate(fields), tmp_path / "bad", device="cpu", data=bad)
+
+    (tmp_path / "recipe.yaml").write_text(json.dumps(fields), encoding="utf-8")
+    checks = check_training(tmp_path / "recipe.yaml", tmp_path / "checked", device="cpu")
+    said = {c.area: c.status for c in checks}
+    assert said["one batch"] == said["targets"] == "ok", checks
+    for change, match in (
+        ({"resize": [2, 2]}, "data.resize: 'depth' is an array"),
+        ({"augment": {"hflip": 0.5}}, "data.augment: 'depth' is an array"),
+    ):
+        wrong = Recipe.model_validate({**fields, "data": {**fields["data"], **change}})
+        with pytest.raises(TrainingError, match=match):
+            train(wrong, tmp_path / "refused", device="cpu")
+        assert not (tmp_path / "refused").exists()
+    data["name"], data["samples"]["arrays"] = "lab/Millimetres", {"depth": {**DEPTH, "scale": 1.0}}
+    DatasetCard.parse(data).save(tmp_path / "catalog" / "Millimetres")
+    mixed = {**fields["data"], "val": [{**split, "dataset": "lab/Millimetres@v1"}]}
+    with pytest.raises(TrainingError, match=r"\['lab/Millimetres@v1'\] and lab/Depth@v1 do not"):
+        train(Recipe.model_validate({**fields, "data": mixed}), tmp_path / "refused", device="cpu")
