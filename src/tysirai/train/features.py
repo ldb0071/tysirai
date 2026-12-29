@@ -31,6 +31,8 @@ from typing import Any
 import numpy as np
 import torch
 
+from tysirai.catalog.cards import Cluster, ClusterList
+
 __all__ = ["SplitFeatures", "encoded", "feature_key", "source_identity", "split_features"]
 
 
@@ -48,6 +50,8 @@ class SplitFeatures:
     """The resolved dataset, `name@version` of its card."""
     meaning: dict[str, Any] | None = None
     """What the values of an array mean (`tysirai.data.arrays.array_meaning`)."""
+    cluster: Cluster | ClusterList | None = None
+    """The unit of the card whose samples are not independent, for example the patient."""
 
 
 def feature_key(identity: dict[str, str], output: str, data: dict[str, Any]) -> str:
@@ -233,7 +237,8 @@ def split_features(
     key = feature_key(identity, output, data_id)
     path = cache_dir() / "features" / f"{key}.npz"
     if (features := _cached(path, ids)) is not None:
-        return SplitFeatures(ids, features, targets, key, True, source_name, meaning)
+        cluster = source.card.cluster
+        return SplitFeatures(ids, features, targets, key, True, source_name, meaning, cluster)
     runner.to(device).eval()
     chunks = []
     with torch.inference_mode():
@@ -254,7 +259,14 @@ def split_features(
                 block[~np.asarray(flags)] = np.nan
             chunks.append(block)
     found = SplitFeatures(
-        ids, np.concatenate(chunks).astype(np.float32), targets, key, False, source_name, meaning
+        ids,
+        np.concatenate(chunks).astype(np.float32),
+        targets,
+        key,
+        False,
+        source_name,
+        meaning,
+        source.card.cluster,
     )
     _keep(path, ids, found.features)
     return found
