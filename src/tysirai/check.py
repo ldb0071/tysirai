@@ -169,6 +169,7 @@ def _one_step(
     trust_code: bool, model: Any,
 ) -> None:  # fmt: skip
     """Train one step on the first rows and validate, in a temporary folder."""
+    import copy
     import json
 
     from tysirai.train import trainer
@@ -193,6 +194,13 @@ def _one_step(
         trained = json.loads((run / "train.json").read_text(encoding="utf-8"))
         size = sum(f.stat().st_size for f in (run / "checkpoints").rglob("*") if f.is_file())
     checks.ok("one batch", "one training step passed" + (", with a validation" if val else ""))
+    if "model" in recipe.optimizer.no_decay:
+        trained_model = copy.deepcopy(model)  # frozen and adapted as in the training
+        trainer._freeze(trained_model, recipe.freeze)
+        if recipe.adapter is not None:
+            trainer._adapt(trained_model, recipe.adapter)
+        names = trainer.named_without_decay(trained_model)
+        checks.ok("no weight decay", f"named by the model: {', '.join(names)}")
     augment = recipe.data.augment
     epochs = recipe.epochs or recipe.steps / max(1, len(rows) // recipe.batch_size)
     if augment is not None and augment.redraw == "per_run" and epochs > 1:
