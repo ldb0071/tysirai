@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from filelock import FileLock
@@ -167,7 +168,12 @@ def test_two_slots_run_two_jobs_at_once(home: Path) -> None:
 
 
 def test_a_file_held_by_another_process_is_tried_again(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(jobs.time, "sleep", lambda s: None)
+    from tysirai import files
+
+    waits: list[float] = []
+    spent = [0.0]  # by the attempts
+    clock = SimpleNamespace(sleep=waits.append, monotonic=lambda: sum(waits) + spent[0])
+    monkeypatch.setattr(files, "time", clock)
     calls = []
 
     def held() -> str:
@@ -176,7 +182,7 @@ def test_a_file_held_by_another_process_is_tried_again(monkeypatch: pytest.Monke
             raise PermissionError("held")
         return "read"
 
-    assert jobs._retried(held) == "read" and len(calls) == 3
+    assert files.retried(held, 0.2) == "read" and len(calls) == 3
 
     calls.clear()
 
@@ -185,8 +191,19 @@ def test_a_file_held_by_another_process_is_tried_again(monkeypatch: pytest.Monke
         raise PermissionError("held")
 
     with pytest.raises(PermissionError):
-        jobs._retried(always)
-    assert len(calls) == jobs._ATTEMPTS  # tried to the last attempt
+        files.retried(always, 0.2)
+    assert len(calls) == 5 and sum(waits[2:]) == pytest.approx(0.2)
+
+    starts = []
+
+    def slow() -> None:
+        starts.append(clock.monotonic())
+        spent[0] += 0.08
+        raise PermissionError("held")
+
+    with pytest.raises(PermissionError):
+        files.retried(slow, 0.2)
+    assert len(starts) == 3 and starts[-1] - starts[0] <= 0.2 + 1e-9  # the attempts count too
 
 
 def test_an_uploaded_file_is_deleted_when_its_job_ends(home: Path) -> None:
