@@ -473,17 +473,22 @@ checks:
     steps:
       files: {result: passed}
       count: {result: passed, found: {train: 800, test: 200}}
-      loader: {result: passed, compared: 1000}
-      labels: {result: passed, compared: 1000}
+      loader:                       # one line per medium
+        image: {result: passed, compared: 1000}
+      labels:                       # one line per layer
+        class: {result: passed, compared: 1000}
       by_eye: {result: not_run}
 ```
 
-1. The steps are the files, the number of samples per split, the content that the loader gives against
-   a separate reader, the labels, and random samples seen by a person. Each has `passed`, `failed`
-   (with the number of its `issue`) or `not_run`.
+1. The steps are the files, the number of samples per split, the content that the loader gives for
+   each medium against a separate reader, the labels of each layer, and random samples seen by a
+   person. Each has `passed`, `failed` (with the number of its `issue`) or `not_run`. Every medium and
+   layer of the card has its line, but for those that the variant is `without`; a medium that cannot
+   be read yet is `not_run`, with a `note`. A dataset with several sensors also has `same_moment`:
+   the files of a sample belong together in time.
 2. The mark is computed (`tysirai.catalog.checks.mark`), not written: `problem` when a step failed,
-   `checked by a person` when all five passed, `checked by script` when the first four passed, else
-   `not checked`. A dataset has the lowest mark of its variants.
+   `checked by a person` when all steps passed, `checked by script` when all but the last passed,
+   else `not checked`. A dataset has the lowest mark of its variants.
 3. A check is out of date, and counts as not checked, when the files, the splits, the columns or the
    label reader of its variant change. A new note in the card does not matter. A change in the code
    of the reader is not noticed: compare `commit`, and check again.
