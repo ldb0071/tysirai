@@ -2,7 +2,8 @@
 
 A check compares one variant of a card with the files of the official release: the files, the
 number of samples, what the loader gives for each medium, the labels of each layer, for several
-sensors that the files of a sample are of one moment, and a look at random samples by a person. The file is not part of the card, so it does not change the hash of the card:
+sensors that the files of a sample are of one moment, and a look at random samples by a person.
+The file is not part of the card, so it does not change the hash of the card:
 
     <catalog>/datasets/<name>/check.yaml
 
