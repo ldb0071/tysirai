@@ -82,7 +82,8 @@ def test_an_equal_copy_passes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     ((card, file),) = load_checks(tmp_path / "catalog").values()
     assert mark(card, file) == "checked by script"
     steps = file.checks[0].steps
-    assert (steps.count.found, steps.loader.compared, steps.labels.compared) == ({"test": 6}, 6, 6)
+    assert steps.count.found == {"test": 6}
+    assert steps.loader["image"].compared == steps.labels["label"].compared == 6
     assert "tmp" not in out.read_text(encoding="utf-8")  # no local path
     page = (tmp_path / "page.html").read_text(encoding="utf-8")
     assert page.count("<img") == 6 and "1 blue" in page and str(tmp_path) not in page
@@ -99,10 +100,10 @@ def _one_pixel(pixels: np.ndarray) -> np.ndarray:
 @pytest.mark.parametrize(
     ("pixels", "labels", "size", "step", "count"),
     [
-        (_one_pixel(PIXELS), LABELS, 6, "loader", 1),
-        (PIXELS[..., ::-1], LABELS, 6, "loader", 6),  # blue, green, red
-        (PIXELS.transpose(0, 2, 1, 3), LABELS, 6, "loader", 6),  # turned
-        (PIXELS, [0, 1, 1, 0, 1, 1], 6, "labels", 1),
+        (_one_pixel(PIXELS), LABELS, 6, "image", 1),
+        (PIXELS[..., ::-1], LABELS, 6, "image", 6),  # blue, green, red
+        (PIXELS.transpose(0, 2, 1, 3), LABELS, 6, "image", 6),  # turned
+        (PIXELS, [0, 1, 1, 0, 1, 1], 6, "label", 1),
         (PIXELS[:5], LABELS[:5], 6, "count", None),
         (PIXELS, LABELS, 7, "count", None),  # the card is wrong, not the copy
     ],
@@ -121,6 +122,7 @@ def test_each_error_is_found(
         _run(tmp_path, monkeypatch)
     out = _run(tmp_path, monkeypatch, "--issue", "7")
     steps = yaml.safe_load(out.read_text(encoding="utf-8"))["checks"][0]["steps"]
+    steps = {"files": steps["files"], "count": steps["count"], **steps["loader"], **steps["labels"]}
     assert [name for name, s in steps.items() if s["result"] == "failed"] == [step]
     assert steps[step]["issue"] == 7 and (count is None or steps[step]["differ"] == count)
     ((card, file),) = load_checks(tmp_path / "catalog").values()
@@ -134,7 +136,23 @@ def test_another_order_of_the_classes_is_found(
     monkeypatch.setitem(globals(), "NAMES", NAMES[::-1])
     with pytest.raises(SystemExit, match="give --issue"):
         _run(tmp_path, monkeypatch)
-    assert "labels: test: label: the loader has the classes" in capsys.readouterr().out
+    assert "label: test: the loader has the classes" in capsys.readouterr().out
+
+
+def test_a_medium_without_a_reader_is_not_passed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write(tmp_path, PIXELS, LABELS)
+    empty = script.Split({"label": LABELS}, lambda i: {})
+    original = script.Original({"test": empty}, {"label": NAMES})
+    monkeypatch.setitem(
+        globals(), "READER", script.Reader((script.File("toy.bin"),), lambda _: original)
+    )
+    _run(tmp_path, monkeypatch)
+    ((card, file),) = load_checks(tmp_path / "catalog").values()
+    assert file.checks[0].steps.loader["image"].note == "No reader yet."
+    assert file.checks[0].steps.labels["label"].result == "passed"
+    assert mark(card, file) == "not checked"
 
 
 def test_the_difference_of_two_arrays() -> None:

@@ -3,18 +3,21 @@
     python scripts/dataset_check.py CIFAR-10 release --originals FOLDER --copy FOLDER \
         --out check.yaml --page samples.html
 
-`--originals` has the files as released, `--copy` the variant that the loader reads. Steps 1 to 4 of
-`tysirai.catalog.checks` are made here: the files, the number of samples, what `load_dataset` gives,
-and the labels. The other side of the comparison is a reader in this file (`READERS`), written from
-the description of the dataset and without the loader, the makers and the label readers of TysirAI,
-so that one error cannot be in both.
+`--originals` has the files as released, `--copy` the variant that the loader reads. The steps of
+`tysirai.catalog.checks` made here are the files, the number of samples, what `load_dataset` gives
+for each medium, and the labels of each layer. The other side of the comparison is a reader in this
+file (`READERS`), written from the description of the dataset and without the loader, the makers and
+the label readers of TysirAI, so that one error cannot be in both.
 
 Every label is compared. The content is compared for every sample of a split of up to 100,000, else
 for 10,000 random ones (`--seed`). With a difference nothing is written until `--issue` gives the
 number of its issue.
 
+A dataset with several sensors also needs the step `same_moment`, which is not written yet: it
+comes with the first one of them (#1021).
+
 `--page` writes 20 random samples with their labels, as the loader gives them, to an HTML file for
-step 5, which a person does. The page holds samples of the dataset: it is not published.
+the last step, which a person does. The page holds samples of the dataset: it is not published.
 
 Built on: numpy, pillow, tysirai.data.loaders (the side that is checked), tysirai.catalog.checks.
 """
@@ -149,27 +152,28 @@ def compare(
     *,
     seed: int = 0,
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
-    """Steps 1 to 4 of a variant and the differences found. `loaded` has a `datasets.Dataset` of
+    """The steps of a variant that a script can do, and the differences found: one line for each
+    medium and each layer. `loaded` has a `datasets.Dataset` of
     the loader for each split."""
-    problems: dict[str, list[str]] = {"files": [], "count": [], "loader": [], "labels": []}
+    spec = card.variants[variant]
+    media = [name for name in card.samples.media if name not in spec.without]
+    layers = [name for name in card.layers if name not in spec.without]
+    problems: dict[str, list[str]] = {name: [] for name in ("files", "count", *media, *layers)}
     for file in reader.files:
         if file.md5 and _digest(originals / file.name, "md5") != file.md5:
             problems["files"].append(f"{file.name}: not the MD5 of the official page")
     original = reader.read(originals)
     found = {name: len(next(iter(s.labels.values()))) for name, s in original.splits.items()}
-    wanted = {name: card.splits[name].size for name in card.variants[variant].splits}
+    wanted = {name: card.splits[name].size for name in spec.splits}
     if found != wanted:
         problems["count"].append(f"original {found}, card {wanted}")
-    layers = [name for name in card.layers if name in card.variants[variant].columns]
-    media = [name for name in card.samples.media if name in card.variants[variant].columns]
     for name in layers:
         names = original.names.get(name)
         if names and ", ".join(names) not in " ".join(card.layers[name].scheme.split()):
-            problems["labels"].append(f"{name}: the card does not name the classes {names}")
+            problems[name].append(f"the card does not name the classes {names}")
 
-    loader: dict[str, Any] = {"compared": 0, "differ": 0}
-    labels: dict[str, Any] = {"compared": 0, "differ": 0}
-    largest = 0.0
+    lines: dict[str, dict[str, Any]] = {n: {"compared": 0, "differ": 0} for n in (*media, *layers)}
+    unread: set[str] = set()
     for split, theirs in original.splits.items():
         ours = loaded[split]
         n = min(len(ours), found[split])
@@ -177,49 +181,62 @@ def compare(
             problems["count"].append(f"{split}: the loader gives {len(ours)}, not {found[split]}")
         if len(set(ours["sample_id"])) != len(ours):
             problems["count"].append(f"{split}: a sample id is repeated")
-        wrong = np.zeros(n, bool)
         for layer in layers:
-            if layer not in theirs.labels:
-                raise SystemExit(f"{card.name}: the reader gives no layer {layer!r}")
+            if layer not in theirs.labels or layer not in ours.column_names:
+                unread.add(layer)
+                continue
             given = getattr(ours.features[layer], "names", None)
             if given and given != original.names.get(layer):
-                problems["labels"].append(f"{split}: {layer}: the loader has the classes {given}")
+                problems[layer].append(f"{split}: the loader has the classes {given}")
             pairs = zip(ours[layer][:n], theirs.labels[layer][:n], strict=True)
-            wrong |= np.array([a != b for a, b in pairs], bool)
-        labels["compared"] += n
-        labels["differ"] += int(wrong.sum())
+            wrong = [i for i, (a, b) in enumerate(pairs) if a != b]
+            lines[layer]["compared"] += n
+            lines[layer]["differ"] += len(wrong)
+            if wrong:
+                problems[layer].append(f"{split}: {len(wrong)} labels differ, rows {wrong[:3]}")
         rows = np.arange(n)
         if found[split] > ALL_UP_TO:
             rows = np.sort(np.random.default_rng(seed).choice(n, min(n, AT_RANDOM), replace=False))
-            loader["seed"] = seed
-        pixels = ours.select_columns(media)
-        for i in rows.tolist():
-            row, truth = pixels[i], theirs.content(i)
-            if missing := set(media) - set(truth):
-                raise SystemExit(f"{card.name}: the reader gives no {sorted(missing)}")
-            gaps = [difference(_array(row[m]), truth[m]) for m in media]
-            if any(g != 0 for g in gaps):
-                loader["differ"] += 1
-                largest = max([largest, *(g for g in gaps if g is not None)])
-                if loader["differ"] <= 3:
-                    problems["loader"].append(f"{split} row {i}: largest difference {gaps}")
-        loader["compared"] += len(rows)
-        if wrong.any():
-            problems["labels"].append(f"{split}: rows {np.flatnonzero(wrong)[:3].tolist()} ...")
-    if largest:
-        loader["max_difference"] = largest
+            for medium in media:
+                lines[medium]["seed"] = seed
+        shown = [medium for medium in media if medium in ours.column_names]
+        unread |= set(media) - set(shown)
+        content = ours.select_columns(shown)
+        for i in rows.tolist() if shown else []:
+            row, truth = content[i], theirs.content(i)
+            for medium in shown:
+                if medium not in truth:
+                    unread.add(medium)
+                    continue
+                line = lines[medium]
+                line["compared"] += 1
+                gap = difference(_array(row[medium]), truth[medium])
+                if gap == 0:
+                    continue
+                line["differ"] += 1
+                if gap is not None:
+                    line["max_difference"] = max(gap, line.get("max_difference", 0.0))
+                if line["differ"] <= 3:
+                    what = "another size or type" if gap is None else f"by up to {gap}"
+                    problems[medium].append(f"{split} row {i} differs: {what}")
+
+    def step(name: str) -> dict[str, Any]:
+        line = lines.get(name, {})
+        if problems[name]:
+            return {"result": "failed", **line}
+        if name in unread:
+            return {"result": "not_run", "note": "No reader yet.", **line}
+        if line and problems["count"]:  # with a wrong number, equal rows are not enough
+            return {"result": "not_run", "note": "The number of samples is wrong.", **line}
+        return {"result": "passed", **line}
+
     steps: dict[str, dict[str, Any]] = {
-        "files": {},
-        "count": {"found": found},
-        "loader": loader,
-        "labels": labels,
+        "files": step("files"),
+        "count": {**step("count"), "found": found},
+        "loader": {name: step(name) for name in media},
+        "labels": {name: step(name) for name in layers},
     }
-    for step, given in problems.items():
-        result = "failed" if given else "passed"
-        if step in ("loader", "labels") and not given and problems["count"]:
-            result = "not_run"  # with a wrong number of samples, equal rows are not enough
-        steps[step] = {"result": result, **steps[step]}
-    return steps, [f"{step}: {text}" for step, given in problems.items() for text in given]
+    return steps, [f"{name}: {text}" for name, given in problems.items() for text in given]
 
 
 def page(card: DatasetCard, loaded: Mapping[str, Any], seed: int) -> str:
@@ -304,7 +321,8 @@ def main() -> None:
         return
     if problems and args.issue is None:
         sys.exit("not written: open an issue about the difference and give --issue")
-    for step in steps.values():
+    for step in (steps["files"], steps["count"], *steps["loader"].values(),
+                 *steps["labels"].values()):  # fmt: skip
         if step["result"] == "failed":
             step["issue"] = args.issue
     entry = Check.model_validate(
