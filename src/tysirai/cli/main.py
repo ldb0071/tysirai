@@ -1464,7 +1464,7 @@ def fit_scores(
     """Choose a decision threshold per class of a multi-label model on a stored validation run,
     for `tysirai runs score --fit`. The model does not run; a test split is refused."""
     try:
-        typer.echo(json.dumps(service.fit_scores(run_id, threshold, out), indent=2))
+        typer.echo(json.dumps(service.fit_scores(run_id, out, threshold), indent=2))
     except ServiceError as exc:
         _fail(exc)
 

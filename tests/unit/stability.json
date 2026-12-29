@@ -552,8 +552,8 @@
   ],
   "fit_scores": [
    "run_id",
-   "threshold",
-   "out"
+   "out",
+   "threshold"
   ],
   "leaderboard_build": [
    "spec",

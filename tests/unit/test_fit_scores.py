@@ -137,7 +137,7 @@ def test_a_threshold_goes_from_the_validation_run_to_the_test_run(
     test[1]["label"][0] = -1
     a, b = runs("val", val), runs("test", test)
     out = tmp_path / "fit.json"
-    made = service.fit_scores(a, "sensitivity=0.9", out)
+    made = service.fit_scores(a, out, "sensitivity=0.9")
     assert made == json.loads(out.read_text(encoding="utf-8")) and made["fit"] == "fit/1"
     assert made["threshold"]["values"]["Hernia"] is None  # no positive sample
     assert all(made["threshold"]["reached"][c] >= 0.9 for c in CLASSES[:2])
@@ -178,18 +178,18 @@ def test_a_test_split_or_another_model_is_refused(runs: Any, tmp_path: Path) -> 
     out = tmp_path / "fit.json"
     for split, why in (("test", "named as a test split"), ("held_out", "scored by toy/official")):
         with pytest.raises(service.UsageError, match=why):
-            service.fit_scores(runs(split, val), "f1", out)
+            service.fit_scores(runs(split, val), out, "f1")
     for rule in ("0.5", "sensitivity=2", "sensitivity=", "youden"):
         with pytest.raises(service.UsageError, match="expected f1"):
-            service.fit_scores(runs("val", val), rule, out)
+            service.fit_scores(runs("val", val), out, rule)
     with pytest.raises(service.UsageError, match="no class has"):
         nothing = [r | {"label": [0, 0, 0]} for r in val]
-        service.fit_scores(runs("val", nothing), "f1", out)
+        service.fit_scores(runs("val", nothing), out, "f1")
     assert not out.exists()
     a = runs("val", val)
-    service.fit_scores(a, "f1", out)
+    service.fit_scores(a, out, "f1")
     with pytest.raises(service.UsageError, match="exists"):
-        service.fit_scores(a, "f1", out)
+        service.fit_scores(a, out, "f1")
     test = records(1, 60, "t")
     with pytest.raises(service.UsageError, match="other weights"):
         service.runs_score(runs("test", test, MODEL | {"weights": "z"}), ["f1_mean"], out)

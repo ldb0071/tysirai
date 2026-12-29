@@ -1351,7 +1351,7 @@ def _run_and_protocol(run_id: str) -> tuple[Any, Any]:
         return run, load_protocol(run.record["protocol"])
 
 
-def fit_scores(run_id: str, threshold: str, out: Path) -> dict[str, Any]:
+def fit_scores(run_id: str, out: Path, threshold: str) -> dict[str, Any]:
     """Choose a decision threshold per class on a stored run of a validation split, by the rule
     `threshold` (`f1`, `sensitivity=0.95` or `specificity=0.9`), and write it to the new file `out`
     (`fit/1`, see `tysirai.eval.fit`) for `runs_score`."""
