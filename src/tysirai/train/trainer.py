@@ -79,7 +79,7 @@ from tysirai.catalog.cards import ArraySpec
 from tysirai.core.executor import Executor
 from tysirai.core.model import GraphModel, UntrustedCodeError, untrusted_types
 from tysirai.core.schema.graph import load_document, parse_raw
-from tysirai.data.arrays import ArrayError, array_meaning, read_array
+from tysirai.data.arrays import ArrayError, read_array
 from tysirai.data.images import rgb
 from tysirai.files import replace
 from tysirai.signals import kept as kept_signals
@@ -233,9 +233,8 @@ def _train(
         given is None or "sample_id" in getattr(given, "column_names", ())
         for given in (data, val_data)
     )
-    spec = _array_spec(  # refused before a file is written
-        recipe, [*(recipe.data.train * of_card), *(recipe.data.val * val_of_card)]
-    )
+    of_cards = [*(recipe.data.train * of_card), *(recipe.data.val * val_of_card)]
+    spec = _array_spec(recipe, of_cards)  # refused before a file is written
     array, val_array = spec if of_card else None, spec if val_of_card else None
     out = Path(out)
     if recipe.data.augment is not None and recipe.data.augment.transforms:  # refused before data
@@ -341,6 +340,7 @@ def _train(
     if data is not None and main:  # no name to record for the leak check, also after a resume
         (out / "data-in-code").touch()
     (input_name,) = _single_input(model, recipe.objective)
+    _check_sensors(model, recipe, of_cards)
     rows = data if data is not None else _data(recipe.data.train, recipe, lists)
     checked = val_data
     if checked is None and recipe.data.val:
@@ -766,7 +766,7 @@ def _train(
             )
             _record_generation(folder, _Noisy(inner, recipe), few)
         if not (out / "data-in-code").exists():
-            _record_training(folder, recipe, out)
+            _record_training(folder, recipe, out, inner)
         accelerator.wait_for_everyone()
         return folder
 
@@ -1458,9 +1458,11 @@ def _single_input(model: GraphModel, objective: Objective | None = None) -> list
     return names
 
 
-def _array_spec(recipe: Recipe, splits: list[TrainSplit] | None = None) -> ArraySpec | None:
-    """How the cards of `splits` (default: all of the recipe) describe `data.media` when it is an
-    array, None for images and clips. An unknown dataset fails when it is read."""
+def _array_specs(
+    recipe: Recipe, splits: list[TrainSplit] | None = None
+) -> dict[str, ArraySpec | None]:
+    """What the card of each dataset of `splits` (default: all of the recipe) says of `data.media`
+    in `samples.arrays`. An unknown dataset fails when it is read."""
     from tysirai.catalog.source import CatalogUnavailableError
     from tysirai.catalog.tiers import CatalogError, find_card
 
@@ -1470,8 +1472,19 @@ def _array_spec(recipe: Recipe, splits: list[TrainSplit] | None = None) -> Array
     for name in dict.fromkeys(s.dataset for s in splits):
         with contextlib.suppress(CatalogError, CatalogUnavailableError):
             found[name] = find_card(name).card.samples.arrays.get(d.media)
+    return found
+
+
+def _array_spec(recipe: Recipe, splits: list[TrainSplit] | None = None) -> ArraySpec | None:
+    """How the cards of `splits` (default: all of the recipe) describe `data.media` when it is an
+    array, None for images and clips. Their sensors can differ, for a model of points."""
+    d, found = recipe.data, _array_specs(recipe, splits)
+
+    def read_as(spec: ArraySpec | None) -> ArraySpec | None:
+        return None if spec is None else spec.model_copy(update={"sensor": None})
+
     first = next(iter(found.values()), None)
-    if differ := [name for name, spec in found.items() if spec != first]:
+    if differ := [name for name, spec in found.items() if read_as(spec) != read_as(first)]:
         raise TrainingError(
             f"data.media: {differ} and {next(iter(found))} do not describe {d.media!r} the same "
             "way in `samples.arrays` of their cards"
@@ -2135,18 +2148,33 @@ def _record_generation(folder: Path, noisy: _Noisy, images: Any) -> None:
     (folder / "generation.json").write_text(text, encoding="utf-8")
 
 
-def _record_training(folder: Path, recipe: Recipe, out: Path) -> None:
+def _record_training(folder: Path, recipe: Recipe, out: Path, model: GraphModel) -> None:
     """Write the training splits beside the model, for the leak check of an evaluation of a
     model that has no card yet (`tysirai.eval.evaluator.TRAINING_RECORD`)."""
     from tysirai.eval.evaluator import TRAINING_RECORD
 
-    text = json.dumps(training_record(recipe, out), indent=2) + "\n"
+    text = json.dumps(training_record(recipe, out, model), indent=2) + "\n"
     (folder / TRAINING_RECORD).write_text(text, encoding="utf-8")
 
 
-def training_record(recipe: Recipe, out: Path) -> dict[str, Any]:
+def _check_sensors(model: GraphModel, recipe: Recipe, splits: list[TrainSplit]) -> None:
+    """Refuse a lidar node whose sensor is not the one of the card of each dataset."""
+    from tysirai.nodes.lidar import check_sensors
+
+    for name, spec in _array_specs(recipe, splits).items():
+        if spec is not None:
+            try:
+                check_sensors(model.document, spec, f"{recipe.data.media!r} of {name}")
+            except ValueError as exc:
+                raise TrainingError(str(exc)) from exc
+
+
+def training_record(recipe: Recipe, out: Path, model: GraphModel) -> dict[str, Any]:
     """The splits that trained and chose the model of the run in `out`, with the hashes of its
-    ids files. Without `select`, the validation chooses nothing."""
+    ids files. Without `select`, the validation chooses nothing. The sensor of the scans is
+    recorded when the graph of `model` converts them."""
+    from tysirai.nodes.lidar import model_meaning
+
     ids = out / "ids.json"
     hashes = json.loads(ids.read_text(encoding="utf-8")) if ids.is_file() else {}
 
@@ -2163,7 +2191,7 @@ def training_record(recipe: Recipe, out: Path) -> dict[str, Any]:
     init = recipe.init if isinstance(recipe.init, str) else "pretrained"
     chosen = named(recipe.data.val) if recipe.select is not None else []
     spec = _array_spec(recipe)
-    arrays = None if spec is None else {recipe.data.media: array_meaning(spec)}
+    arrays = None if spec is None else {recipe.data.media: model_meaning(model.document, spec)}
     return training_data(recipe.model, init, named(recipe.data.train), chosen, arrays)
 
 
