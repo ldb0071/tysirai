@@ -41,7 +41,7 @@ from typing import Any, ClassVar
 import torch
 
 from tysirai.core.registry import register_node
-from tysirai.core.types import Port, Tensor, Text
+from tysirai.core.types import Port, Tensor, Text, register_tag
 from tysirai.vlm.generate import External
 
 __all__ = ["NO", "YES", "ChoiceScore", "ChoiceScore2", "YesNoScore", "YesNoScore2"]
@@ -224,6 +224,10 @@ class ChoiceScore(YesNoScore):
         return self._scored(processor.tokenizer, log_p, counted, scores.softmax(-1).cpu())
 
 
+MASS = register_tag("answer.mass")
+FIRST = register_tag("answer.first")
+
+
 def _first_token(
     tokenizer: Any, log_p: torch.Tensor | None, counted: list[int]
 ) -> tuple[torch.Tensor, list[str]]:
@@ -243,8 +247,8 @@ class YesNoScore2(YesNoScore):
 
     outputs: ClassVar[dict[str, Port]] = {
         **YesNoScore.outputs,
-        "mass": Tensor("B", "K"),
-        "first": Text("B", "K"),
+        "mass": Tensor("B", "K", semantic=MASS),
+        "first": Text("B", "K", semantic=FIRST),
     }
 
     def _scored(
@@ -264,8 +268,8 @@ class ChoiceScore2(ChoiceScore):
 
     outputs: ClassVar[dict[str, Port]] = {
         **ChoiceScore.outputs,
-        "mass": Tensor("B"),
-        "first": Text("B"),
+        "mass": Tensor("B", semantic=MASS),
+        "first": Text("B", semantic=FIRST),
     }
 
     def _scored(
