@@ -451,3 +451,45 @@ arrays:
    `training.json`. A training or an evaluation on a card with other `beams`, `heights`, `rows` or
    `pose`, or without a `sensor`, is refused. The columns, the azimuth and the range can differ: they choose the part and
    the size of the image.
+
+## 14. Check against the original files
+
+An optional `check.yaml` beside the card records that each variant was compared with the files of the
+official release. Like `evidence.yaml` it is not part of the card, so it changes no run id. The
+numbers below only show the form:
+
+```yaml
+check: check/1
+card: lab/Toy@v1
+checks:
+  - variant: hub
+    files_sha256: ...               # `tysirai.catalog.checks.variant_hash`
+    date: 2026-12-30
+    tysirai: 0.1.9
+    commit: ...                     # of the code, 40 characters
+    compared_with: original         # or copy, parent; both need a note
+    originals:
+      - {name: toy.tar.gz, url: "https://example.org/toy.tar.gz", bytes: 1024, sha256: ...}
+    steps:
+      files: {result: passed}
+      count: {result: passed, found: {train: 800, test: 200}}
+      loader: {result: passed, compared: 1000}
+      labels: {result: passed, compared: 1000}
+      by_eye: {result: not_run}
+```
+
+1. The steps are the files, the number of samples per split, the content that the loader gives against
+   a separate reader, the labels, and random samples seen by a person. Each has `passed`, `failed`
+   (with the number of its `issue`) or `not_run`.
+2. The mark is computed (`tysirai.catalog.checks.mark`), not written: `problem` when a step failed,
+   `checked by a person` when all five passed, `checked by script` when the first four passed, else
+   `not checked`. A dataset has the lowest mark of its variants.
+3. A check is out of date, and counts as not checked, when the files, the splits, the columns or the
+   label reader of its variant change. A new note in the card does not matter. A change in the code
+   of the reader is not noticed: compare `commit`, and check again.
+4. All labels are compared. The content is compared for every sample of a split of up to 100,000, and
+   for at least 10,000 random ones of a larger split; `seed` then says which.
+5. `compared_with: copy` means that the official files were not available, and `parent` that the
+   dataset is cut from another one.
+6. `originals` names the archives and label files as released, never a local path. Do not name
+   single images, since a file name can hold the name of a person.
