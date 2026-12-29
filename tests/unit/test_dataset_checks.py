@@ -57,8 +57,8 @@ def _check(card: DatasetCard, name: str) -> dict[str, Any]:
         "steps": {
             "files": {"result": "passed"},
             "count": {"result": "passed", "found": {"train": 150_000, "test": 200}},
-            "loader": {"result": "passed", "compared": 10_200, "seed": 0},
-            "labels": {"result": "passed", "compared": 150_200},
+            "loader": {"image": {"result": "passed", "compared": 10_200, "seed": 0}},
+            "labels": {"class": {"result": "passed", "compared": 150_200}},
             "by_eye": {"result": "not_run"},
         },
     }  # fmt: skip
@@ -95,10 +95,10 @@ def test_the_mark_follows_from_the_steps(tmp_path: Path) -> None:
     one = copy.deepcopy(data)
     del one["checks"][1]
     assert mark(*_load(tmp_path, one)) == "not checked"
-    _set(data, "checks.1.steps.labels", {"result": "not_run"})
+    _set(data, "checks.1.steps.labels.class", {"result": "not_run"})
     assert mark(*_load(tmp_path, data)) == "not checked"
     failed = {"result": "failed", "issue": 7, "compared": 150_200, "differ": 3}
-    _set(data, "checks.0.steps.labels", failed)
+    _set(data, "checks.0.steps.labels.class", failed)
     assert mark(*_load(tmp_path, data)) == "problem"
 
 
@@ -127,10 +127,12 @@ def test_a_check_of_other_files_is_out_of_date(tmp_path: Path) -> None:
         ("checks.0.steps.files", {"result": "failed"}, "names its `issue`"),
         ("checks.0.steps.files", {"result": "passed", "issue": 3}, "only a failed one"),
         ("checks.0.steps.count.found", {"train": 150_000}, "the card has"),
-        ("checks.0.steps.labels.compared", 150_000, "expected 150200 to 150200"),
-        ("checks.0.steps.labels.differ", 1, "none differs"),
-        ("checks.0.steps.loader.compared", 9_000, "expected 10200 to 150200"),
-        ("checks.0.steps.loader.seed", None, "`seed` is missing"),
+        ("checks.0.steps.labels.class.compared", 150_000, "expected 150200 to 150200"),
+        ("checks.0.steps.labels.class.differ", 1, "none differs"),
+        ("checks.0.steps.loader.image.compared", 9_000, "expected 10200 to 150200"),
+        ("checks.0.steps.loader.image.seed", None, "`seed` is missing"),
+        ("checks.0.steps.loader", {}, r"one line for each of \['image'\]"),
+        ("checks.0.steps.labels.other", {"result": "not_run"}, "one line for each"),
         ("checks.0.steps.by_eye", {"result": "passed"}, "by_eye"),
         ("checks.0.mark", "checked by a person", "Extra inputs"),
     ],
@@ -140,3 +142,36 @@ def test_a_wrong_file_is_refused(tmp_path: Path, path: str, value: Any, match: s
     _set(data, path, value)
     with pytest.raises(ValueError, match=match):
         _load(tmp_path, data)
+
+
+def test_each_sensor_has_its_line_and_one_that_was_not_checked_counts(tmp_path: Path) -> None:
+    media = {"front": "image", "back": "image", "lidar": "point-cloud"}
+    fields = {"x": "m", "y": "m", "z": "m"}
+    arrays = {"lidar": {"shape": [None, 3], "stored": "float32", "fields": fields}}
+    variant = {
+        "format": "parquet",
+        "columns": {"front": "f", "lidar": "l", "class": "label"},
+        "without": ["back"],
+        "splits": {"test": ["test.parquet"]},
+        "files": {"test.parquet": SHA},
+    }
+    card = _card(
+        tmp_path,
+        samples={"id": "{split}/{row}", "media": media, "arrays": arrays},
+        splits={"test": {"size": 200}},
+        variants={"hub": variant},
+    )
+    passed = {"result": "passed", "compared": 200}
+    check = _check(card, "hub")
+    check["steps"] |= {
+        "count": {"result": "passed", "found": {"test": 200}},
+        "loader": {"front": passed, "lidar": passed},
+        "labels": {"class": passed},
+    }
+    data = {"check": "check/1", "card": "lab/Toy@v1", "checks": [check]}
+    with pytest.raises(ValueError, match="`same_moment` is missing"):
+        _load(tmp_path, data)
+    check["steps"]["same_moment"] = passed
+    assert mark(*_load(tmp_path, data)) == "checked by script"
+    check["steps"]["loader"]["lidar"] = {"result": "not_run", "note": "No reader yet."}
+    assert mark(*_load(tmp_path, data)) == "not checked"

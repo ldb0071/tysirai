@@ -1,8 +1,8 @@
 """Checks of a dataset against its original files: `check.yaml` (#1012).
 
-A check compares one variant of a card with the files of the official release, in five steps:
-the files, the number of samples, what the loader gives, the labels, and a look at random samples
-by a person. The file is not part of the card, so it does not change the hash of the card:
+A check compares one variant of a card with the files of the official release: the files, the
+number of samples, what the loader gives for each medium, the labels of each layer, for several
+sensors that the files of a sample are of one moment, and a look at random samples by a person. The file is not part of the card, so it does not change the hash of the card:
 
     <catalog>/datasets/<name>/check.yaml
 
@@ -18,6 +18,7 @@ import datetime as dt
 import hashlib
 import json
 import urllib.parse
+from collections.abc import Mapping
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Annotated, Literal
 
@@ -31,7 +32,7 @@ __all__ = ["CHECK_FILE", "Check", "CheckFile", "Mark", "load_checks", "mark", "v
 
 CHECK_FILE = "check.yaml"
 ALL_UP_TO = 100_000
-"""The loader step compares every sample of a split up to this size, ..."""
+"""The content of a medium is compared for every sample of a split up to this size, ..."""
 AT_RANDOM = 10_000
 """... and at least this many random ones of a larger split."""
 
@@ -39,6 +40,8 @@ Mark = Literal["problem", "not checked", "checked by script", "checked by a pers
 _ORDER: tuple[Mark, ...] = (
     "problem", "not checked", "checked by script", "checked by a person"
 )  # fmt: skip
+_SENSORS = {"point-cloud", "array", "time-series"}
+"""Media that are recorded by a sensor beside a camera."""
 Sha256 = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 Issue = Annotated[int, Field(ge=1)]
 
@@ -74,6 +77,9 @@ class Step(_Strict):
     result: Literal["passed", "failed", "not_run"]
     issue: Issue | None = None
     """The issue about the difference that was found."""
+    note: str | None = None
+    """For example why a medium was not checked, or a unit or an order of the classes that was
+    mapped before the comparison."""
 
     @model_validator(mode="after")
     def _has_an_issue(self) -> Step:
@@ -106,17 +112,10 @@ class Compared(Step):
 
 
 class Loader(Compared):
-    """What the loader gives against a separate reader of the original."""
+    """What the loader gives for one medium against a separate reader of the original."""
 
     max_difference: Annotated[float, Field(gt=0)] | None = None
     """The largest difference of a value, for images that were compressed again."""
-
-
-class Labels(Compared):
-    """The labels against the original label file."""
-
-    note: str | None = None
-    """A unit or an order of the classes that was mapped before the comparison."""
 
 
 class ByEye(Step):
@@ -136,8 +135,12 @@ class ByEye(Step):
 class Steps(_Strict):
     files: Step
     count: Count
-    loader: Loader
-    labels: Labels
+    loader: dict[str, Loader]
+    """Per medium of the card."""
+    labels: dict[str, Compared]
+    """Per layer of the card."""
+    same_moment: Compared | None = None
+    """That the files of a sample belong together in time, for a dataset with several sensors."""
     by_eye: ByEye
 
 
@@ -167,7 +170,9 @@ class Check(_Strict):
     def mark(self) -> Mark:
         """The mark of these steps, whatever the state of the card."""
         s = self.steps
-        script = [step.result for step in (s.files, s.count, s.loader, s.labels)]
+        moment = [] if s.same_moment is None else [s.same_moment]
+        steps = [s.files, s.count, *s.loader.values(), *s.labels.values(), *moment]
+        script = [step.result for step in steps]
         if "failed" in (*script, s.by_eye.result):
             return "problem"
         if any(result != "passed" for result in script):
@@ -240,15 +245,37 @@ def _check_sizes(card: DatasetCard, check: Check) -> None:
     if check.files_sha256 != variant_hash(variant):
         return  # of an earlier state of the card
     sizes = {name: card.splits[name].size for name in variant.splits}
-    count, total = check.steps.count, sum(sizes.values())
+    steps, total = check.steps, sum(sizes.values())
+    count = steps.count
     if count.result == "passed" and count.found != sizes:
         raise ValueError(f"{check.variant}: count: found {count.found}, the card has {sizes}")
-    least = {
-        "loader": sum(n if n <= ALL_UP_TO else AT_RANDOM for n in sizes.values()),
-        "labels": total,
+    kinds = card.samples.media
+    lines: dict[str, tuple[Mapping[str, Compared], set[str], int]] = {
+        "loader": (
+            steps.loader,
+            set(kinds),
+            sum(n if n <= ALL_UP_TO else AT_RANDOM for n in sizes.values()),
+        ),
+        "labels": (steps.labels, set(card.layers), total),
     }
-    for name, wanted in least.items():
-        step: Compared = getattr(check.steps, name)
+    for step_name, (given, names, _) in lines.items():
+        expected = names - set(variant.without)
+        if set(given) != expected:
+            raise ValueError(
+                f"{check.variant}: {step_name}: one line for each of {sorted(expected)}, "
+                f"found {sorted(given)}"
+            )
+    present = [kinds[name] for name in steps.loader if kinds[name] != "text"]
+    if len(present) > 1 and _SENSORS & set(present) and steps.same_moment is None:
+        raise ValueError(f"{check.variant}: several sensors: `same_moment` is missing")
+    found = [
+        (f"{step_name}.{name}", step, wanted)
+        for step_name, (given, _, wanted) in lines.items()
+        for name, step in given.items()
+    ]
+    if steps.same_moment is not None:
+        found.append(("same_moment", steps.same_moment, total))
+    for name, step, wanted in found:
         if step.result != "passed":
             continue
         if not wanted <= step.compared <= total:
