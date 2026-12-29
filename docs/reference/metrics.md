@@ -114,7 +114,9 @@ protocol. A metric of a pack is scored by the function that its card names in `s
 | `ap_wider_face` | `ap(@[a-z][a-z0-9_]*)?` | detection | higher | share | no | scored | numpy |
 | `eer` | `eer` | verification | lower | share | no | lowest | numpy |
 | `eer_roc` | `eer_roc` | verification | lower | share | no | lowest | numpy |
+| `min_dcf` | `min_dcf@0\.0[15]` | verification | lower | score | no | lowest | numpy |
 | `tar_at_far` | `tar@far([1-9][0-9]?)` | verification | higher | share | no | lowest | numpy |
+| `tar_at_low_far` | `tar@far0\.(1\|01\|001)` | verification | higher | share | no | lowest | numpy |
 | `dice` | `dice` | segmentation | higher | share | no | scored | numpy |
 | `hd95` | `hd95` | segmentation | lower | pixels | no | scored | scipy |
 | `iou` | `iou` | segmentation | higher | share | no | scored | numpy |
@@ -532,6 +534,19 @@ Mean absolute error.
 - $\hat{y}_i$: prediction for sample i
 - $y_i$: target of sample i
 
+### `min_dcf`
+
+Minimum detection cost.
+
+```math
+\mathrm{minDCF}@p = \min_{t} \frac{p \, \mathrm{FRR}(t) + (1 - p) \, \mathrm{FAR}(t)}{\min(p, 1 - p)}
+```
+
+- $p$: prior of a target trial
+- $t$: threshold
+- $\mathrm{FAR}(t)$: share of the negative trials with a score of at least t
+- $\mathrm{FRR}(t)$: share of the positive trials with a score below t
+
 ### `mmd`
 
 Maximum mean discrepancy.
@@ -710,6 +725,21 @@ True acceptance rate at a false acceptance rate.
 - $s_i$: score of positive trial i
 - $\tau$: threshold
 - $n_{(r)}$: score of rank r among the negative trials, from the highest, the rank counted from 0
+
+### `tar_at_low_far`
+
+True acceptance rate at a false acceptance rate below 1%.
+
+```math
+\mathrm{TAR}@x = \max_{t} \frac{1}{P} \sum_{i=1}^{P} \mathbf{1}[s_i \ge t] \quad \text{with} \quad \sum_{j=1}^{Q} \mathbf{1}[n_j \ge t] \le \lfloor x Q / 100 \rfloor
+```
+
+- $x$: false acceptance rate in percent
+- $P$: number of positive trials
+- $Q$: number of negative trials
+- $s_i$: score of positive trial i
+- $n_j$: score of negative trial j
+- $t$: threshold
 
 ### `token_recall`
 

@@ -25,12 +25,18 @@ from tysirai.core.types import Port, Tensor
 from tysirai.data.audio import decode_audio
 from tysirai.eval.evaluator import EvaluationError, evaluate
 from tysirai.eval.metrics.verification import (
+    LOW_FAR,
+    MIN_DCF,
+    _counts,
+    _low_value,
     eer,
     eer_interval,
     eer_interval_clusters,
     eer_roc,
+    min_dcf,
     score_trials,
     tar_at_far,
+    tar_at_low_far,
 )
 from tysirai.eval.protocol import Protocol, ProtocolError
 from tysirai.eval.scorers import score_records
@@ -810,3 +816,82 @@ def test_train_pairs(env: dict[str, Any], tmp_path: Path) -> None:
             train_pairs(tmp_path / "slots.yaml", tmp_path / "four", slots=slots,
                         catalogs=env["catalogs"])  # fmt: skip
         assert not (tmp_path / "four").exists()
+
+
+def _by_search(pos: np.ndarray, neg: np.ndarray, metric: str) -> float:
+    """The definitions read literally: every threshold, one after the other."""
+    rates = [(np.mean(pos >= t), np.sum(neg >= t)) for t in [*np.unique(np.r_[pos, neg]), np.inf]]
+    if metric in LOW_FAR:
+        return max(tar for tar, accepted in rates if accepted <= len(neg) // LOW_FAR[metric])
+    p = MIN_DCF[metric]
+    return min(p * (1 - tar) + (1 - p) * accepted / len(neg) for tar, accepted in rates) / p
+
+
+@pytest.mark.parametrize("decimals", [1, 6])  # 1: many ties
+@pytest.mark.parametrize("metric", ["tar@far0.1", "min_dcf@0.01", "min_dcf@0.05"])
+def test_low_far_and_min_dcf_follow_their_definition(metric: str, decimals: int) -> None:
+    rng = np.random.default_rng(0)
+    for shift in (0.0, 2.0, 5.0):
+        pos = np.round(rng.normal(shift, 1, 60), decimals)
+        neg = np.round(rng.normal(0, 1, 2500), decimals)
+        found = score_trials([*pos, *neg], [1] * 60 + [0] * 2500, metrics=[metric]).get(metric)
+        assert found == pytest.approx(_by_search(pos, neg, metric), abs=1e-12)
+        assert found is not None and 0 <= found <= 1
+
+
+def test_min_dcf_by_hand() -> None:
+    # t = 0.8: one of two positives missed, no negative accepted: 0.01 * 0.5 / 0.01
+    assert min_dcf(np.array([0.9, 0.3]), np.array([0.5, 0.1]), "min_dcf@0.01") == 0.5
+    # every positive below every negative: refusing all trials is the best, and costs 1
+    assert min_dcf(np.array([0.1]), np.array([0.5]), "min_dcf@0.01") == 1.0
+
+
+def test_a_low_far_needs_enough_negatives() -> None:
+    result = score_trials(
+        [0.9, *np.linspace(0, 0.5, 901)], [1] + [0] * 901, metrics=["tar@far0.01", "tar@far1"],
+        primary="tar@far0.01",
+    )  # fmt: skip
+    assert result.get("tar@far0.01") is None and result.get("tar@far1") == 1.0
+    assert result.interval is None
+    assert "901 negative trials" in str(result.as_dict()["undefined"])
+    # the highest FAR of the list: one accepted negative of 1,000 is still 0.1%
+    pos, neg = np.array([0.95, 0.85, 0.1]), np.r_[0.9, 0.8, np.linspace(0, 0.5, 998)]
+    assert tar_at_low_far(pos, neg, "tar@far0.1") == pytest.approx(2 / 3)
+    failed = score_trials([None, 0.95, *neg], [1, 1] + [0] * 1000, metrics=["tar@far0.1"])
+    assert failed.get("tar@far0.1") == 0.5  # a failed trial is refused
+
+
+def test_the_interval_is_that_of_a_new_primary_metric() -> None:
+    rng = np.random.default_rng(0)
+    pos, neg = rng.normal(3, 1, 300), rng.normal(0, 1, 30_000)
+    scores, labels = [*pos, *neg], [1] * 300 + [0] * 30_000
+    for metric in ("tar@far0.1", "min_dcf@0.05"):
+        result = score_trials(scores, labels, metrics=["eer", metric], primary=metric)
+        out = result.as_dict()
+        assert "eer_interval" not in out and result.interval is not None
+        value = result.get(metric)
+        assert value is not None and result.interval[0] <= value <= result.interval[1]
+        # the scores drawn as one change nothing but the draws
+        p, q = _counts(pos, neg)
+        draws = np.random.default_rng(1)
+        whole = [
+            _low_value(
+                metric, draws.multinomial(300, p / 300), draws.multinomial(30_000, q / 30_000)
+            )
+            for _ in range(1000)
+        ]
+        assert result.interval == pytest.approx(tuple(np.percentile(whole, [2.5, 97.5])), abs=0.02)
+        who = np.stack([np.arange(len(scores))] * 2, axis=1)
+        drawn, _ = eer_interval_clusters(
+            np.array(scores), np.array(labels), who, n=300, metric=metric
+        )
+        assert drawn == pytest.approx(result.interval, abs=0.03)
+
+
+@pytest.mark.parametrize("name", ["tar@far0.10", "tar@far1.0", "tar@far0.5", "min_dcf@0.1"])
+def test_another_spelling_or_rate_is_refused(name: str) -> None:
+    from tysirai.eval.protocol import CORE_METRIC
+
+    assert CORE_METRIC.fullmatch(name) is None
+    with pytest.raises(ValueError, match="not a verification metric"):
+        score_trials([0.9, 0.1], [1, 0], metrics=[name])

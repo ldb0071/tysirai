@@ -148,6 +148,7 @@ def _of_total(scores: Any, records: Records) -> str:
 
 def _of_trials(scores: Any, records: Records) -> str:
     left = f"; {scores.left_out} resamples left out of the interval" if scores.left_out else ""
+    left += "".join(f"; {m}: {why}" for m, why in scores.undefined.items())
     return f"{scores.n} of {len(records)} trials{left}"
 
 

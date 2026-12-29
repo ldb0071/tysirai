@@ -1,4 +1,4 @@
-"""Metrics of verification trials: equal error rate, its bootstrap interval, TAR at a FAR.
+"""Metrics of verification trials: equal error rate, TAR at a FAR, minDCF, their intervals.
 
 A trial compares two samples (two voices, two faces) and has a score, higher for "same
 relation". Positive trials are counted once each; negative trials are pooled, so a positive
@@ -23,6 +23,14 @@ chosen false acceptance rate) still accepts the failed trials.
   `w_a * w_b` times and a trial inside `a` counts `w_a` times (`eer_interval_clusters`).
 - TAR@FAR=x%: the share of positives at or above the negative of rank `floor(x% * n)`
   from the top (`tar_at_far.py` of the ported code).
+- TAR at a FAR below 1% (`tar@far0.1`, `0.01`, `0.001`, in percent): the highest share of accepted
+  positives while at most `floor(rate * n)` negatives are accepted. With fewer than `1 / rate`
+  negatives it is not defined (`VerificationScores.undefined` says why).
+- minDCF (`min_dcf@<p>`, `p` the prior of a target trial): the lowest cost
+  `p * FRR + (1 - p) * FAR` over all thresholds, also the one that refuses every trial, divided
+  by `min(p, 1 - p)`: 1 is the cost of the better system that ignores the scores.
+- Interval of these two, when one is the primary metric: percentile bootstrap, 2,000 resamples,
+  NumPy `default_rng(0)`, 95%; positives and negatives, or whole clusters as for the EER.
 
 Ported from a speaker verification evaluation code (MIT, see NOTICE): `evaluate.py`
 (`compute_eer_weighted`, `compute_eer`, `bootstrap_eer_ci_weighted`) and `tar_at_far.py`;
@@ -40,10 +48,14 @@ from dataclasses import dataclass, field
 import numpy as np
 
 __all__ = ["VerificationScores", "eer", "eer_interval", "eer_interval_clusters", "eer_roc",
-           "score_trials", "tar_at_far"]  # fmt: skip
+           "low_interval", "min_dcf", "score_trials", "tar_at_far", "tar_at_low_far"]  # fmt: skip
 
 TAR = re.compile(r"^tar@far([1-9][0-9]?)$")
 """`tar@far1`: TAR at a FAR of 1%."""
+LOW_FAR = {"tar@far0.1": 1_000, "tar@far0.01": 10_000, "tar@far0.001": 100_000}
+"""The metrics below 1% (the name in percent) to the negatives per accepted one."""
+MIN_DCF = {"min_dcf@0.01": 0.01, "min_dcf@0.05": 0.05}
+"""The metrics to the prior of a target trial; a miss and a false acceptance cost 1."""
 BOOTSTRAP = 2000
 
 
@@ -102,9 +114,15 @@ def eer_interval(
 
 
 def eer_interval_clusters(
-    scores: np.ndarray, labels: np.ndarray, clusters: np.ndarray, *, n: int = BOOTSTRAP
+    scores: np.ndarray,
+    labels: np.ndarray,
+    clusters: np.ndarray,
+    *,
+    n: int = BOOTSTRAP,
+    metric: str = "eer",
 ) -> tuple[tuple[float, float] | None, int]:
-    """95% percentile bootstrap interval of the EER with whole clusters drawn, and the resamples
+    """95% percentile bootstrap interval of the EER (or of a `metric` of `LOW_FAR` or `MIN_DCF`)
+    with whole clusters drawn, and the resamples
     left out because they have no positive or no negative trial. `clusters` holds the cluster
     numbers of the two clips of each trial, `(trials, 2)`; one cluster gives no interval."""
     k = int(clusters.max()) + 1 if len(clusters) else 0
@@ -121,6 +139,9 @@ def eer_interval_clusters(
         weight = np.where(same, drawn[a], drawn[a] * drawn[b])
         p, q = (np.bincount(place[s], weight[s], len(thresholds)) for s in (pos, ~pos))
         if p.sum() == 0 or q.sum() == 0:
+            continue
+        if metric != "eer":
+            values.append(_low_value(metric, p, q))
             continue
         frr = (np.cumsum(p) - p) / p.sum()
         far = (q.sum() - (np.cumsum(q) - q)) / q.sum()
@@ -145,6 +166,69 @@ def tar_at_far(positives: np.ndarray, negatives: np.ndarray, far: float) -> floa
     return float(np.mean(pos >= neg[len(neg) - 1 - k]))
 
 
+def _low_value(metric: str, p: np.ndarray, q: np.ndarray) -> float:
+    """A metric of `LOW_FAR` or `MIN_DCF` from the numbers of positive (`p`) and negative (`q`)
+    trials at each score, the scores in ascending order."""
+    # one threshold at each score, and one above all of them, which refuses every trial
+    missed = np.r_[0, np.cumsum(p)]
+    accepted = q.sum() - np.r_[0, np.cumsum(q)]
+    if metric in LOW_FAR:
+        first = int(np.argmax(accepted <= q.sum() // LOW_FAR[metric]))
+        return float(1 - missed[first] / missed[-1])
+    prior = MIN_DCF[metric]
+    cost = prior * missed / missed[-1] + (1 - prior) * accepted / q.sum()
+    return float(cost.min() / min(prior, 1 - prior))
+
+
+def _counts(positives: np.ndarray, negatives: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The numbers of positive and of negative trials at each score, in ascending order."""
+    pos, neg = (np.asarray(x, dtype=np.float64) for x in (positives, negatives))
+    every, place = np.unique(np.concatenate([pos, neg]), return_inverse=True)
+    p = np.bincount(place[: len(pos)], minlength=len(every))
+    return p, np.bincount(place[len(pos) :], minlength=len(every))
+
+
+def tar_at_low_far(positives: np.ndarray, negatives: np.ndarray, metric: str) -> float:
+    """The TAR of a metric of `LOW_FAR`; NaN without a positive or with too few negatives."""
+    if len(positives) == 0 or len(negatives) < LOW_FAR[metric]:
+        return float("nan")
+    return _low_value(metric, *_counts(positives, negatives))
+
+
+def min_dcf(positives: np.ndarray, negatives: np.ndarray, metric: str) -> float:
+    """The normalized cost of a metric of `MIN_DCF`; NaN without one of the two."""
+    if len(positives) == 0 or len(negatives) == 0:
+        return float("nan")
+    return _low_value(metric, *_counts(positives, negatives))
+
+
+def low_interval(
+    positives: np.ndarray, negatives: np.ndarray, metric: str, *, n: int = BOOTSTRAP
+) -> tuple[float, float]:
+    """95% percentile bootstrap interval of a metric of `LOW_FAR` or `MIN_DCF`, the trials taken
+    as independent; the lists must not be empty."""
+    p, q = _counts(positives, negatives)
+    # Only the top of the negatives matters: no metric accepts more than `share` of them (above it a
+    # detection cost is over 1). The scores below twice that share are drawn as one; with 2,000
+    # negatives above, no resample loses half of them.
+    share = 1 / LOW_FAR[metric] if metric in LOW_FAR else MIN_DCF[metric] / (1 - MIN_DCF[metric])
+    top = np.cumsum(q[::-1])[::-1]
+    keep = max(2_000, 2 * share * top[0])
+    if top[0] > keep:
+        cut = np.flatnonzero(top >= keep)[-1]
+        p, q = (np.r_[x[:cut].sum(), x[cut:]] for x in (p, q))
+    rng = np.random.default_rng(0)
+    counts = (int(p.sum()), int(q.sum()))
+    values = [
+        _low_value(
+            metric, *(rng.multinomial(c, x / c) for c, x in zip(counts, (p, q), strict=True))
+        )
+        for _ in range(n)
+    ]
+    low, high = np.percentile(values, [2.5, 97.5])
+    return float(low), float(high)
+
+
 @dataclass
 class VerificationScores:
     """Scores of one dataset of trials."""
@@ -157,7 +241,10 @@ class VerificationScores:
     """Trials with a clip without a finite embedding; scored with the lowest score."""
     values: dict[str, float | None] = field(default_factory=dict)
     interval: tuple[float, float] | None = None
-    """95% bootstrap interval of the EER."""
+    """95% bootstrap interval of the metric `interval_of`."""
+    interval_of: str = "eer"
+    undefined: dict[str, str] = field(default_factory=dict)
+    """Why a metric has no value, for a FAR that the list cannot measure."""
     left_out: int = 0
     """Resamples without a positive or a negative trial, which the interval leaves out."""
 
@@ -168,7 +255,9 @@ class VerificationScores:
         out: dict[str, object] = {"n": self.n, "positives": self.positives}
         out |= {"negatives": self.negatives, "failures": self.failures, **self.values}
         if self.interval is not None:
-            out["eer_interval"] = list(self.interval)
+            out[f"{self.interval_of}_interval"] = list(self.interval)
+        if self.undefined:
+            out["undefined"] = self.undefined
         return out
 
 
@@ -178,10 +267,12 @@ def score_trials(
     *,
     metrics: list[str],
     clusters: np.ndarray | None = None,
+    primary: str | None = None,
 ) -> VerificationScores:
     """Score one dataset of trials: `scores[i]` of trial `i` (`None` when it failed),
     `labels[i]` 1 for a positive trial, 0 for a negative one. With `clusters`, the cluster numbers
-    of the two clips of each trial (their speakers), the interval draws whole clusters."""
+    of the two clips of each trial (their speakers), the interval draws whole clusters. The
+    interval is that of `primary` for a metric of `LOW_FAR` or `MIN_DCF`, otherwise of the EER."""
     if clusters is not None and clusters.shape != (len(scores), 2):
         raise ValueError("two cluster numbers per trial")
     given = [s for s in scores if s is not None]
@@ -191,15 +282,20 @@ def score_trials(
     pos = np.array([s for s, y in kept if y == 1], dtype=np.float64)
     neg = np.array([s for s, y in kept if y == 0], dtype=np.float64)
     values: dict[str, float | None] = {}
+    undefined: dict[str, str] = {}
     interval, left_out = None, 0
+    shown = primary if primary in LOW_FAR or primary in MIN_DCF else "eer"
     for metric in metrics:
         if metric == "eer":
             value = eer(pos, neg)
-            if clusters is None:
-                interval = eer_interval(pos, neg)
-            elif kept:
-                every, truth = (np.array(x) for x in zip(*kept, strict=True))
-                interval, left_out = eer_interval_clusters(every, truth, clusters)
+        elif metric in LOW_FAR:
+            value = tar_at_low_far(pos, neg, metric)
+            if len(neg) < LOW_FAR[metric]:
+                undefined[metric] = (
+                    f"{len(neg)} negative trials, at least {LOW_FAR[metric]} are needed"
+                )
+        elif metric in MIN_DCF:
+            value = min_dcf(pos, neg, metric)
         elif metric == "eer_roc":
             value = eer_roc(pos, neg)
         elif (match := TAR.match(metric)) is not None:
@@ -207,7 +303,15 @@ def score_trials(
         else:
             raise ValueError(f"not a verification metric: {metric!r}")
         values[metric] = None if np.isnan(value) else value
+        if metric != shown or (metric != "eer" and np.isnan(value)):
+            continue
+        if clusters is None:
+            interval = eer_interval(pos, neg) if metric == "eer" else low_interval(pos, neg, metric)
+        elif kept:
+            every, truth = (np.array(x) for x in zip(*kept, strict=True))
+            interval, left_out = eer_interval_clusters(every, truth, clusters, metric=metric)
     return VerificationScores(
         n=len(given), positives=len(pos), negatives=len(neg),
         failures=len(scores) - len(given), values=values, interval=interval, left_out=left_out,
+        interval_of=shown, undefined=undefined,
     )  # fmt: skip
