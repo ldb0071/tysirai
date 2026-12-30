@@ -59,6 +59,7 @@ import json
 import math
 import os
 import pickle
+import random
 import signal
 import tempfile
 import time
@@ -447,7 +448,7 @@ def _train(
 
             def first_row() -> Any:
                 few = rows[[0]][recipe.data.media]
-                images = _images(few, recipe, inner, input_name, array=array)
+                images = _images(few, recipe, inner, input_name, [0], array=array)
                 return _to(images, accelerator.device)
 
             record = _generation_record(
@@ -2151,13 +2152,17 @@ def restore_error(model: GraphModel, recipe: Recipe, images: Any) -> float:
 
 def _generation_record(noisy: _Noisy, read: Callable[[], Any], device: Any) -> dict[str, Any]:
     """The content of `generation.json`: what a sampler must know of the training. `read` gives
-    one row, which the training does not count: it moves no random state and no statistics. The
-    model is left in eval mode."""
-    states = checkpoint.process_rng(device)
+    one row, augmented as in the training, which does not count it: it moves no random state and
+    no statistics. The model is left in eval mode."""
+    states, of_python, of_numpy = (
+        checkpoint.process_rng(device), random.getstate(), np.random.get_state()
+    )  # fmt: skip
     noisy.eval()
     shape = list(noisy.clean(read()).shape[1:])
     torch.set_rng_state(states["rng"])
     set_rng_states(states["device_rng"])
+    random.setstate(of_python)  # a transform of the dataset may draw from these two
+    np.random.set_state(of_numpy)
     o = noisy.spec
     record = {
         "schema": "generation/1",

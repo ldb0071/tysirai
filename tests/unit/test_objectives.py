@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import sys
 from importlib.metadata import EntryPoint
 from pathlib import Path
@@ -212,17 +213,67 @@ def test_the_record_does_not_change_the_training(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def moved(batch: dict[str, Any]) -> dict[str, Any]:  # draws when a row is read
-        return {"x": [torch.tensor(x) + 0.01 * torch.randn(2) for x in batch["x"]]}
+        by = [torch.randn(2) + random.random() + np.random.random() for _ in batch["x"]]
+        return {"x": [torch.tensor(x) + 0.01 * d for x, d in zip(batch["x"], by, strict=True)]}
+
+    def ran(name: str) -> Path:
+        random.seed(0)
+        np.random.seed(0)
+        return train(made, tmp_path / name, device="cpu", data=data)
 
     prepare = {**NODES["prepare"], "type": "objectivetest.Jitter@1"}
     made = recipe(tmp_path, nodes={**NODES, "prepare": prepare})
     data = points().with_transform(moved)
-    ran = train(made, tmp_path / "with", device="cpu", data=data)
+    folder = ran("with")
     monkeypatch.setattr(trainer, "_generation_record", lambda *args: {})
-    train(made, tmp_path / "without", device="cpu", data=data)
+    ran("without")
     assert losses(tmp_path / "with") == losses(tmp_path / "without")
-    counts = [v for k, v in GraphModel.from_pretrained(ran).state_dict().items() if "batches" in k]
-    assert counts == [6]  # one batch per step
+    state = GraphModel.from_pretrained(folder).state_dict()
+    assert [v for k, v in state.items() if "batches" in k] == [6]  # one batch per step
+
+
+@register_node("objectivetest.Pixels@1")
+class Pixels(Node):
+    inputs = {"x": Tensor("B", 3, "H", "W", dtype="uint8")}  # noqa: RUF012
+    outputs: dict[str, Port] = {"x": Tensor("B", 3, "H", "W", semantic="features")}  # noqa: RUF012
+
+    def forward(self, **inputs: Any) -> dict[str, Any]:
+        return {"x": inputs["x"].float() / 127.5 - 1}
+
+
+@register_node("objectivetest.Conv@1")
+class Conv(Node):
+    inputs = {"x": Tensor("B", 3, "H", "W"), "t": Tensor("B")}  # noqa: RUF012
+    outputs: dict[str, Port] = {"out": Tensor("B", 3, "H", "W", semantic="features")}  # noqa: RUF012
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.net = torch.nn.Conv2d(3, 3, 1)
+
+    def forward(self, **inputs: Any) -> dict[str, Any]:
+        return {"out": self.net(inputs["x"])}
+
+
+def test_a_sample_has_the_size_of_the_augmented_images(tmp_path: Path) -> None:
+    from datasets import Dataset
+    from PIL import Image
+
+    graph = {
+        "schema": "graph/1", "inputs": {"x": "image", "t": "time"}, "outputs": {"out": "net:out"},
+        "nodes": {
+            "prepare": {"type": "objectivetest.Pixels@1", "inputs": {"x": "x"}},
+            "net": {"type": "objectivetest.Conv@1", "inputs": {"x": "prepare:x", "t": "t"}},
+        },
+    }  # fmt: skip
+    crop = {"name": "RandomCrop", "args": {"size": [4, 6]}}
+    data = {"train": [{"dataset": "toy/Images@v1", "split": "train"}], "media": "x",
+            "augment": {"transforms": [crop]}}  # fmt: skip
+    made = recipe(tmp_path, {k: v for k, v in FLOW.items() if k != "restore"}, data=data)
+    (tmp_path / "graph.json").write_text(json.dumps(graph), encoding="utf-8")
+    images = Dataset.from_dict({"x": [Image.new("RGB", (8, 8), (i, 0, 0)) for i in range(16)]})
+    folder = train(made, tmp_path / "run", device="cpu", data=images)
+    record = json.loads((folder / "generation.json").read_text(encoding="utf-8"))
+    assert record["shape"] == [3, 4, 6]
 
 
 def test_the_draws_do_not_depend_on_the_device_batch(tmp_path: Path) -> None:
