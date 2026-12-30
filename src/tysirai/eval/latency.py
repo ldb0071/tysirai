@@ -98,9 +98,14 @@ def benchmark_latency(
     if isinstance(protocol, str):
         protocol = load_protocol(protocol, catalogs)
     scores = protocol.multiclass is not None or protocol.multilabel is not None
-    if len(protocol.inputs) != 1 or not (scores or protocol.family == "text"):
+    if (
+        len(protocol.inputs) != 1
+        or protocol.prefix is not None
+        or not (scores or protocol.family == "text")
+    ):
         raise EvaluationError(
-            "latency is measured on text and image classification protocols with one input"
+            "latency is measured on text and image classification protocols with one input "
+            "and no prefix"
         )
     (input_name,) = protocol.inputs
     dataset = dataset if dataset is not None else protocol.datasets[0].name

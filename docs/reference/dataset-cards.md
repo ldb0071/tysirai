@@ -679,15 +679,39 @@ train.column_names  # ["sample_id", "image", "age"]
    a protocol of the dataset. `split` then takes the place of its benchmark, and `null` removes a
    value. The part `test` is scored, or the one that `part` names:
    `tysirai evaluate MODEL --protocol my.yaml`.
-6. `protocol check` shows the split of each part as text, such as
+6. For a label with names, such as a gender, an ethnicity or a diagnosis, `classes` lists them in
+   the order of the outputs of the model, which gives one probability per class. `metrics` are then
+   those of single labels, such as `accuracy` and `auroc` ([protocols](protocols.md), Section 15).
+   A sample without one of these labels stops the evaluation; `where` leaves it out.
+7. `target` can be a list of labels: a sample then has all of them. An evaluation scores one label,
+   so add one protocol for each, which extends the first. All of them can name outputs of one model:
+
+   ```yaml
+   people@v1:
+     data:
+       split: all
+       where: {gender: [male, female]}
+       parts: {train: 0.8, test: 0.2}
+     inputs: {images: image}
+     target: [age, gender]              # load_dataset("my.yaml#people@v1", split="train")
+
+   gender@v1:                           # tysirai evaluate MODEL --protocol my.yaml#gender@v1
+     extends: people@v1
+     target: gender
+     classes: [male, female]            # class 0, class 1
+     task: facial-gender-classification
+     prediction: gender:probs
+     metrics: [accuracy, balanced_accuracy]
+   ```
+8. `protocol check` shows the split of each part as text, such as
    `all?parts=train:0.8,test:0.2&seed=1&part=train`. Use this text as the split of a training
    recipe: the leak check then knows that the parts have no common sample. With `where`, it can
    refuse a model that was trained on other values of the same files, never the opposite.
-7. With several protocols in the file, name one: `my.yaml#my-age@v1`. The name of a protocol of the
+9. With several protocols in the file, name one: `my.yaml#my-age@v1`. The name of a protocol of the
    dataset is refused, so a file never changes an official protocol.
-8. `tysirai protocol export my.yaml --out my.zip --yes` gives it to somebody else, as in Section 15,
-   for a card of the format 3. After `tysirai protocol import my.zip` it is known by its name,
-   `org/name/my-age@v1`, which `runs score` and `compare` need.
+10. `tysirai protocol export my.yaml --out my.zip --yes` gives it to somebody else, as in Section 15,
+    for a card of the format 3. After `tysirai protocol import my.zip` it is known by its name,
+    `org/name/my-age@v1`, which `runs score` and `compare` need.
 
 A protocol of a dataset is loaded in the same way: `load_dataset("org/name/age@v2", split="fold0")`
 gives only its fields.

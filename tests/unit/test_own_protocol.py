@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 import test_listed_cards as toy
+import torch
 import yaml
 from test_listed_cards import catalog, photos, write  # noqa: F401  (fixtures)
 from typer.testing import CliRunner
@@ -14,7 +15,12 @@ from typer.testing import CliRunner
 from tysirai import service
 from tysirai.catalog.selection import Selection, split_name
 from tysirai.cli.main import app
+from tysirai.core.model import GraphModel
+from tysirai.core.node import Node
+from tysirai.core.registry import register_node
+from tysirai.core.types import Port, Tensor
 from tysirai.data.loaders import DataNotFoundError, load_dataset, resolve_split
+from tysirai.eval.evaluator import EvaluationError, evaluate
 from tysirai.eval.protocol import load_protocol
 
 PARTS = {"train": 0.5, "test": 0.5}
@@ -165,3 +171,95 @@ def test_evaluate_extend_and_export(photos: Path, tmp_path: Path) -> None:  # no
         service.protocol_check(file)
     with pytest.raises(service.ServiceError):
         service.protocol_check(str(tmp_path / "absent.yaml"))
+
+
+@register_node("ownprotocoltest.Gender@1")
+class Gender(Node):
+    """The toy images have the grey 40 n + 20, and the odd ones are of `b`; the last is black."""
+
+    inputs: ClassVar[dict[str, Port]] = {"images": Tensor("B", 3, "H", "W", dtype="uint8")}
+    outputs: ClassVar[dict[str, Port]] = {"probs": Tensor("B", 2, semantic="cls.probs")}
+    ragged: ClassVar[frozenset[str]] = frozenset({"images"})
+
+    def forward(self, **inputs: Any) -> dict[str, Any]:
+        grey = torch.stack([image.float().mean() for image in inputs["images"]])
+        odd = ((grey - 20) / 40).round() % 2
+        return {"probs": torch.stack([1 - odd, odd], dim=1)}
+
+
+GENDER = {
+    "schema": "graph/1",
+    "inputs": {"images": "image"},
+    "nodes": {"m": {"type": "ownprotocoltest.Gender@1", "inputs": {"images": "images"}}},
+    "outputs": {"gender:probs": "m:probs"},
+}
+
+
+@pytest.mark.parametrize(
+    ("media", "missing", "want"),
+    [
+        ("image", "error", {"n": 6, "accuracy": 1.0}),
+        ("face", "error", {"n": 6, "accuracy": 1.0}),  # the full image, where no face is found
+        ("face", "drop", {"n": 5, "no_face": 1, "accuracy": 1.0}),
+    ],
+)
+def test_the_classes_of_any_label(
+    photos: Path, tmp_path: Path, media: str, missing: str, want: dict[str, Any]  # noqa: F811
+) -> None:  # fmt: skip
+    entry = {
+        "data": {"split": "all", "missing": missing},
+        "inputs": {"images": media},
+        "target": "gender",
+        "task": "facial-gender-classification",
+        "prediction": "gender:probs",
+        "classes": ["a", "b"],
+        "metrics": ["accuracy", "balanced_accuracy"],
+    }
+    file = own(tmp_path, **entry)
+    assert service.protocol_check(file)["evaluate"] is None
+    run = evaluate(GraphModel(GENDER), file, device="cpu")
+    scores = run.metrics["datasets"]["all"]
+    # the black image has the label b, and the node calls it a: grey 0 is place -0.5, or 0
+    if missing == "error":
+        want = want | {"accuracy": 5 / 6}
+    assert {k: scores[k] for k in want} == pytest.approx(want)
+    assert {r["label"] for r in run.predictions("all")} == {0, 1}
+
+    typo = own(tmp_path, **entry | {"classes": ["a", "c"]})
+    assert "gender has no ['c']; it has ['a', 'b']" in service.protocol_check(typo)["evaluate"]
+
+
+def test_a_sample_without_a_class_is_named(
+    photos: Path, tmp_path: Path  # noqa: F811
+) -> None:  # fmt: skip
+    card = photos / "Toy/card.yaml"
+    data = yaml.safe_load(card.read_text(encoding="utf-8"))
+    data["layers"]["gender"]["values"]["2"] = "c"
+    write(card, data)
+    service.data_scan([tmp_path / "data"])
+    entry = {
+        "data": {"split": "all", "where": {"age": [20, 24]}}, "inputs": {"images": "image"},
+        "target": "gender", "task": "t", "prediction": "gender:probs", "classes": ["a", "c"],
+        "metrics": ["accuracy"],
+    }  # fmt: skip
+    file = own(tmp_path, **entry)
+    assert "2 of the 5 samples" in service.protocol_check(file)["evaluate"]
+    with pytest.raises(EvaluationError, match=r"where: \{gender: \[a, c\]\}"):
+        evaluate(GraphModel(GENDER), file, device="cpu")
+
+
+def test_several_labels(photos: Path, tmp_path: Path) -> None:  # noqa: F811
+    path = tmp_path / "my.yaml"
+    both = {"data": {"split": "all"}, "inputs": {"images": "image"}, "target": ["age", "gender"]}
+    one = {
+        "extends": "labels@v1", "target": "gender", "task": "t", "prediction": "gender:probs",
+        "classes": ["a", "b"], "metrics": ["accuracy"],
+    }  # fmt: skip
+    write(path, {
+        "protocols": "protocols/1", "dataset": "lab/Toy@v2", "labels@v1": both, "gender@v1": one,
+    })  # fmt: skip
+    data = load_dataset(f"{path}#labels@v1", "all")
+    assert data.column_names == ["sample_id", "image", "age", "gender"]
+    assert "one protocol per label" in service.protocol_check(f"{path}#labels@v1")["evaluate"]
+    run = evaluate(GraphModel(GENDER), f"{path}#gender@v1", device="cpu")
+    assert run.metrics["datasets"]["all"]["accuracy"] == pytest.approx(5 / 6)

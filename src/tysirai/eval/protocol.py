@@ -508,8 +508,8 @@ class Protocol(_Strict):
             other = sorted(m for m in set(self.core_metrics) if not in_family("multiclass", m))
             if other:
                 problems.append(f"multiclass: {other} are not single-label metrics")
-            if self.prefix or self.clip or self.age_groups or self.target_std or self.classes:
-                problems.append("multiclass: single-label metrics take no prefix, clip or edges")
+            if self.clip or self.age_groups or self.target_std or self.classes:
+                problems.append("multiclass: single-label metrics take no clip or edges")
             if self.binary is not None:
                 problems.append("multiclass: a protocol has `binary` or `multiclass`, not both")
             if len(set(self.multiclass.classes)) != len(self.multiclass.classes):
@@ -773,6 +773,13 @@ class Protocol(_Strict):
                 problems.extend(f"{entry.name}: {p}" for p in _benchmark_problems(entry))
             for layer in sorted(self.layers - set(card.layers)):
                 problems.append(f"{entry.name}: {card.name} has no layer {layer!r}")
+            values = getattr(card.layers.get(self.target), "values", None) or {}
+            classes = self.multiclass.classes if self.multiclass is not None and values else []
+            if unknown := [c for c in classes if c not in values.values()]:
+                problems.append(
+                    f"{entry.name}: classes: {self.target} has no {unknown}; it has "
+                    f"{[*values.values()]}"
+                )
             others = {a.field for a in card.alternatives.values()}
             missing = sorted(self.media - set(card.samples.media) - others)
             if missing:
@@ -853,6 +860,22 @@ class Protocol(_Strict):
             metrics=self.core_metrics,
             clusters=clusters,
         )
+
+    def class_numbers(self, labels: Sequence[Any]) -> list[Any]:
+        """The labels of a single-label protocol as class numbers: a name is its place in
+        `classes`, a number stays. Raises `ValueError` for a label that is no class."""
+        assert self.multiclass is not None
+        names = self.multiclass.classes
+        places = {name: i for i, name in enumerate(names)}
+        wrong = [y for y in labels if y is None or (isinstance(y, str) and y not in places)]
+        if wrong:
+            kinds = ", ".join(sorted({"no label" if y is None else repr(y) for y in wrong})[:5])
+            raise ValueError(
+                f"{len(wrong)} of the {len(labels)} samples have a {self.target!r} that is not in "
+                f"classes ({kinds}). To leave them out, add to data: "
+                f"where: {{{self.target}: [{', '.join(names)}]}}"
+            )
+        return [places[y] if isinstance(y, str) else y for y in labels]
 
     def score_multiclass(
         self,
@@ -1146,9 +1169,11 @@ def find_source(name: str, catalogs: list[Path] | None = None) -> ProtocolSource
 
 
 def returned(source: ProtocolSource) -> list[str]:
-    """The fields that a sample of a protocol of a dataset has: its inputs and its target."""
-    entry = source.entry
-    fields = [*(entry.get("inputs") or {}).values(), entry.get("target"), entry.get("target_std")]
+    """The fields that a sample of a protocol of a dataset has: its inputs and its target, which
+    can be a list of labels."""
+    entry, target = source.entry, source.entry.get("target")
+    labels = target if isinstance(target, list) else [target]
+    fields = [*(entry.get("inputs") or {}).values(), *labels, entry.get("target_std")]
     if not (named := list(dict.fromkeys(str(f) for f in fields if f))):
         raise ProtocolError(["inputs: name the fields that a sample has"], source.name)
     return named
@@ -1194,6 +1219,11 @@ def _of_dataset(source: ProtocolSource) -> Protocol:
     made = {key: name for key, name in inputs.items() if name in source.fields}
     if len(made) > 1:
         problems.append("inputs: only one field made from another one is supported yet")
+    if isinstance(entry.get("target"), list):
+        problems.append(
+            f"target: an evaluation scores one label, not {entry['target']}; add one protocol per "
+            f"label, with extends: {ref.rpartition('/')[2]} and its own target"
+        )
     field = prefix = None
     for key, name in made.items():
         try:
@@ -1214,7 +1244,10 @@ def _of_dataset(source: ProtocolSource) -> Protocol:
     entry.setdefault("preprocessing", "the data as stored in the copy")
     if entry.get("metrics"):
         entry.setdefault("primary", entry["metrics"][0])
-    if len(card.tasks) == 1:
+    classes = entry.get("classes")
+    if classes and not any(isinstance(c, int | float) for c in classes):  # else edges of an age
+        entry["multiclass"] = {"classes": entry.pop("classes")}
+    elif len(card.tasks) == 1:  # with classes, the target can be another label of the card
         entry.setdefault("task", card.tasks[0])
     protocol = Protocol.parse(
         {

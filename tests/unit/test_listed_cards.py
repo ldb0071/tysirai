@@ -551,7 +551,7 @@ class Corner(Node):
     def forward(self, **inputs: Any) -> dict[str, Any]:
         type(self).calls += len(inputs["images"])
         faces = torch.stack([image[:, :4, :4] for image in inputs["images"]])
-        return {"faces": faces, "found": faces.flatten(1).any(1)}
+        return {"faces": faces, "found": (faces.flatten(1) > 0).any(1)}
 
 
 CORNER = {

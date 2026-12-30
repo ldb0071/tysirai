@@ -256,6 +256,35 @@ def _numbers(values: Any, n: int, name: str) -> list[float | None]:
     return [None if v is None or not math.isfinite(v) else float(v) for v in out]
 
 
+def _model_batches(
+    model: GraphModel,
+    prefix: GraphModel | None,
+    protocol: Protocol,
+    images: list[Any],
+    device: torch.device,
+    sample_ids: list[str] | None,
+    cache: PrefixCache | None,
+) -> tuple[list[tuple[list[int], Any]], list[bool] | None]:
+    """The images as inputs of the model, after the prefix, each with the places of its images,
+    and the images where the prefix found its object. With a `cache`, the prefix runs only on
+    the samples it does not hold."""
+    (input_name,) = protocol.inputs
+    tensors = [_to_tensor(img).to(device) for img in images]
+    if prefix is not None and protocol.prefix is not None:
+        crops, found = _run_prefix(prefix, protocol, tensors, sample_ids, cache)
+        crops = (
+            crops.to(device) if isinstance(crops, torch.Tensor) else [t.to(device) for t in crops]
+        )
+        return [(list(range(len(tensors))), crops)], found
+    if model.graph.accepts_ragged(input_name):
+        return [(list(range(len(tensors))), tensors)], None
+    # a dense model gets one stacked batch per image shape
+    by_shape: dict[tuple[int, ...], list[int]] = {}
+    for i, t in enumerate(tensors):
+        by_shape.setdefault(tuple(t.shape), []).append(i)
+    return [(idx, torch.stack([tensors[i] for i in idx])) for idx in by_shape.values()], None
+
+
 def _predict_numbers(
     model: GraphModel,
     prefix: GraphModel | None,
@@ -270,23 +299,8 @@ def _predict_numbers(
     where the prefix found its object, and the model input (for the complexity). With a
     `cache`, the prefix runs only on the samples it does not hold."""
     (input_name,) = protocol.inputs
-    tensors = [_to_tensor(img).to(device) for img in images]
-    found = None
-    groups: list[tuple[list[int], Any]]
-    if prefix is not None and protocol.prefix is not None:
-        crops, found = _run_prefix(prefix, protocol, tensors, sample_ids, cache)
-        crops = (
-            crops.to(device) if isinstance(crops, torch.Tensor) else [t.to(device) for t in crops]
-        )
-        groups = [(list(range(len(tensors))), crops)]
-    elif model.graph.accepts_ragged(input_name):
-        groups = [(list(range(len(tensors))), tensors)]
-    else:  # a dense model gets one stacked batch per image shape
-        by_shape: dict[tuple[int, ...], list[int]] = {}
-        for i, t in enumerate(tensors):
-            by_shape.setdefault(tuple(t.shape), []).append(i)
-        groups = [(idx, torch.stack([tensors[i] for i in idx])) for idx in by_shape.values()]
-    values: list[float | None] = [None] * len(tensors)
+    groups, found = _model_batches(model, prefix, protocol, images, device, sample_ids, cache)
+    values: list[float | None] = [None] * len(images)
     sample = None
     for indices, batch in groups:
         oracle.select(model, indices, device)
@@ -306,24 +320,25 @@ def _predict_numbers(
 
 
 def _predict_scores(
-    model: GraphModel, protocol: Protocol, images: list[Any], device: torch.device
-) -> tuple[list[list[float] | None], torch.Tensor | None]:
-    """Multi-label or single-label predictions for a list of images: one score per class of
-    the protocol (or `None` when one is not finite), and a model input (for the complexity)."""
+    model: GraphModel,
+    protocol: Protocol,
+    images: list[Any],
+    device: torch.device,
+    prefix: GraphModel | None = None,
+    sample_ids: list[str] | None = None,
+    cache: PrefixCache | None = None,
+) -> tuple[list[list[float] | None], list[bool] | None, torch.Tensor | None]:
+    """Multi-label or single-label predictions for a list of images, after the prefix: one score
+    per class of the protocol (or `None` when one is not finite), the samples where the prefix
+    found its object, and a model input (for the complexity)."""
     section = protocol.multilabel or protocol.multiclass
     assert section is not None
     (input_name,) = protocol.inputs
     k = len(section.classes)
-    tensors = [_to_tensor(img).to(device) for img in images]
-    ragged = model.graph.accepts_ragged(input_name)
-    by_shape: dict[tuple[int, ...], list[int]] = {}  # a dense model: one batch per image shape
-    for i, t in enumerate(tensors):
-        by_shape.setdefault(() if ragged else tuple(t.shape), []).append(i)
-    out: list[list[float] | None] = [None] * len(tensors)
+    groups, found = _model_batches(model, prefix, protocol, images, device, sample_ids, cache)
+    out: list[list[float] | None] = [None] * len(images)
     sample = None
-    for indices in by_shape.values():
-        items = [tensors[i] for i in indices]
-        batch: Any = items if ragged else torch.stack(items)
+    for indices, batch in groups:
         oracle.select(model, indices, device)
         result = model(**{input_name: batch})
         if protocol.prediction not in result:
@@ -338,7 +353,7 @@ def _predict_scores(
             out[i] = row if all(math.isfinite(v) for v in row) else None  # a failure, not scored
         if sample is None and isinstance(batch, torch.Tensor):
             sample = batch
-    return out, sample
+    return out, found, sample
 
 
 def _run_prefix(
@@ -566,13 +581,22 @@ def _records_detection(b: _Batch) -> _Made:
 
 
 def _records_scores(b: _Batch) -> _Made:
-    found, batch = _predict_scores(b.model, b.protocol, b.media, b.device)
-    labels = b.rows[b.protocol.target]
-    records = [
-        # a class number as given: the scorer refuses fractions
-        {"sample_id": sid, "prediction": p, "label": y if b.protocol.is_multiclass else list(y)}
-        for sid, p, y in zip(b.rows["sample_id"], found, labels, strict=True)
-    ]
+    ids, protocol = list(b.rows["sample_id"]), b.protocol
+    scores, found, batch = _predict_scores(
+        b.model, protocol, b.media, b.device, b.prefix, ids, b.cache
+    )
+    labels = b.rows[protocol.target]
+    if protocol.is_multiclass:  # a class number as given: the scorer refuses fractions
+        labels = protocol.class_numbers(labels)
+    records = []
+    for i, (sid, p, y) in enumerate(zip(ids, scores, labels, strict=True)):
+        record = {"sample_id": sid, "prediction": p}
+        record["label"] = y if protocol.is_multiclass else list(y)
+        if found is not None:
+            record["found"] = found[i]
+            if protocol.prefix_found and not found[i]:
+                record["prediction"] = None  # not a prediction for this sample
+        records.append(record)
     return records, batch
 
 
@@ -1753,6 +1777,11 @@ def _evaluate_into(
         by = None if protocol.binary is None else protocol.binary.by
         if by is not None and (by not in srcs[0].card.layers or by not in data.column_names):
             raise EvaluationError(f"{entry.name}: the dataset has no layer {by!r} (binary.by)")
+        if protocol.is_multiclass:  # before the first batch: every label is a class
+            try:
+                protocol.class_numbers(list(data[protocol.target][:n]))
+            except ValueError as exc:
+                raise EvaluationError(f"{entry.name}: {exc}") from None
         if protocol.is_segmentation:
             _check_masks(entry, srcs, list(data[protocol.target][:n]), registry)
         if prefix_graph is not None and protocol.prefix is not None and len(set(ids)) < len(ids):

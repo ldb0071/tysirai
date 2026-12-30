@@ -935,8 +935,8 @@ def protocol_check(name: str) -> dict[str, Any]:
     the data cannot be read (`data`) or a model cannot be evaluated (`evaluate`), None when it
     can."""
     from tysirai.catalog.protocols import ProtocolFileError, parts_of, test_sets
-    from tysirai.catalog.scanner import ScanError
-    from tysirai.data.loaders import DataNotFoundError, resolve_split
+    from tysirai.catalog.scanner import Registry, ScanError
+    from tysirai.data.loaders import DataNotFoundError, read_split, resolve_split
     from tysirai.eval.protocol import ProtocolError, find_source, load_protocol, returned
 
     with _exchange_errors():
@@ -948,24 +948,36 @@ def protocol_check(name: str) -> dict[str, Any]:
         known |= {a.field for a in card.alternatives.values() if a.field}
         if lost := [field for field in fields if field not in known]:
             raise UsageError(f"{source.name}: {card.name} has no field {lost}; it has {[*known]}")
-        reason = data = None
+        reason = data = protocol = None
         try:
             scored = [*test_sets(source)]
-            load_protocol(name)
+            protocol = load_protocol(name)
+            if problems := protocol.check_datasets([source.found.catalog]):
+                raise ProtocolError(problems, source.name)
         except (ProtocolError, ProtocolFileError) as exc:
             scored, reason = [], str(exc)
         needs = {str(source.fields[f]["from"]) if f in source.fields else f for f in fields}
         dropped = source.entry["data"].get("missing") == "drop"
         sizes: dict[str, int | None] = dict.fromkeys(sets)
+        registry = Registry()
         try:
             for key, splits in sets.items():
-                sizes[key] = sum(
+                found = [
                     resolve_split(
                         f"{card.name}@{card.version}", split, catalogs=[source.found.catalog],
-                        needs=needs, missing="drop" if dropped else "error",
-                    ).size
+                        needs=needs, missing="drop" if dropped else "error", registry=registry,
+                    )
                     for split in splits
-                )  # fmt: skip
+                ]  # fmt: skip
+                sizes[key] = sum(each.size for each in found)
+                if protocol is not None and protocol.is_multiclass and key in scored:
+                    for each in found:  # every label must be a class
+                        try:
+                            protocol.class_numbers(
+                                list(read_split(each, registry)[protocol.target])
+                            )
+                        except ValueError as exc:
+                            reason = f"{key}: {exc}"
         except (DataNotFoundError, ScanError) as exc:
             data = str(exc)
     return {
