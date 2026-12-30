@@ -660,6 +660,38 @@ def data_list(
     console.print(table)
 
 
+@data_app.command("prepare")
+def data_prepare(
+    name: Annotated[str, typer.Argument(help="Dataset, e.g. tysirai/UTKFace@v2.")],
+    field: Annotated[
+        str, typer.Option("--field", help="A field made from another one, e.g. face.")
+    ],
+    device: Annotated[str | None, typer.Option(help="cpu, cuda, cuda:1, ...")] = None,
+    batch_size: Annotated[int, typer.Option(help="Samples per batch.")] = 64,
+    as_json: Annotated[bool, typer.Option("--json", help="Machine-readable output.")] = False,
+) -> None:
+    """Make a field of a dataset once, for every sample, and keep it for later runs."""
+    try:
+        done = service.data_prepare(
+            name, field, device=device, batch_size=batch_size,
+            progress=lambda line: errors.print(escape(line), soft_wrap=True),
+        )  # fmt: skip
+    except ServiceError as exc:
+        _fail(exc)
+    if as_json:
+        typer.echo(json.dumps(done, indent=2))
+        return
+    what = f"{done['dataset']} {done['field']}, from {done['from']} by {done['by']}"
+    console.print(escape(what), soft_wrap=True)
+    console.print(f"  {done['samples']:,} samples, {done['made']:,} made now")
+    if done["not_found"]:
+        console.print(f"  {done['not_found']:,} samples where the model found nothing")
+    if done["left_out"]:
+        console.print(f"  {done['left_out']:,} samples have no {escape(done['from'])}")
+    for folder in done["folders"]:
+        console.print(f"  {escape(folder)}", soft_wrap=True)
+
+
 @data_app.command("show")
 def data_show(
     name: Annotated[str, typer.Argument(help="Dataset, e.g. tysirai/UTKFace@v2.")],
@@ -685,7 +717,7 @@ def data_show(
     def origin(field: dict[str, Any]) -> str:
         kind, _, source = field["from"].partition(" ")
         if kind == "field":
-            return f"made from {source}, in a protocol"
+            return f"made from {source} by {field['by']}"
         if kind == "alternative":
             return (
                 f"{field['type']}, not from the authors ({source}), "

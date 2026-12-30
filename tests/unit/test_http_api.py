@@ -48,6 +48,7 @@ JOBS = {  # long commands: jobs (POST /api/jobs/{kind})
     "models rebuild": "models_rebuild", "models check": "models_check", "data scan": "data_scan",
     "data make": "data_make", "data overlap": "data_overlap",
     "data download": "data_download", "data extract": "data_extract",
+    "data prepare": "data_prepare",
     "runs merge": "runs_merge", "runs score": "runs_score", "catalog refresh": "catalog_refresh",
     "leaderboard build": "leaderboard_build", "report": "report", "compare": "compare",
     "score": "score_file", "sweep": "sweep", "evaluate-checkpoints": "evaluate_checkpoints",

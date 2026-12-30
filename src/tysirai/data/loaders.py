@@ -573,6 +573,8 @@ def load_dataset(
 
     `needs=["image_cropped"]` asks for the field of an alternative of the card, in place of the
     official images; `missing="drop"` leaves out the samples that it does not have.
+    `needs=["face"]` asks for a field that the dataset makes from another one, after `tysirai data
+    prepare`; `missing="drop"` also leaves out the samples where no face was found.
 
     The files of the split are checked against the card first; `rehash=True` hashes every file
     instead of trusting the registry for files whose size and time did not change.
@@ -581,8 +583,19 @@ def load_dataset(
     of the split is registered, and `ScanError` when a file of the copy changed.
     """
     registry = registry if registry is not None else Registry()
+    fields, made = set(needs), None
+    if fields and (found := find_card(name, catalogs)).card.files is not None:
+        from tysirai.data.fields import attach, made_fields  # needs torch
+
+        asked = [field for key, field in made_fields(found).items() if key in fields]
+        if len(asked) > 1:
+            names = [field.name for field in asked]
+            raise DataNotFoundError(f"{name}: ask for one field made from another, not {names}")
+        made = asked[0] if asked else None
+    kept = made is not None and made.source in fields
     source = resolve_split(
-        name, split, registry=registry, catalogs=catalogs, needs=needs, missing=missing,
-        stacklevel=2,
+        name, split, registry=registry, catalogs=catalogs, missing=missing, stacklevel=2,
+        needs=fields if made is None else fields - {made.name} | {made.source},
     )  # fmt: skip
-    return read_split(source, registry, rehash=rehash)
+    data = read_split(source, registry, rehash=rehash)
+    return data if made is None else attach(data, made, source, missing, kept)

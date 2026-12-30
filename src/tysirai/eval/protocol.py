@@ -46,7 +46,8 @@ from __future__ import annotations
 
 import difflib
 import re
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -57,7 +58,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError,
 from tysirai.catalog.names import Names
 from tysirai.catalog.protocols import ProtocolFileError, ProtocolSource, find_protocol, test_sets
 from tysirai.catalog.source import core_root, current, revision
-from tysirai.catalog.tiers import CatalogError, find_card
+from tysirai.catalog.tiers import CatalogError, Found, find_card
 from tysirai.core.schema import load_yaml
 from tysirai.eval.metrics.card import MetricCard, card_for, in_family
 from tysirai.eval.metrics.classification import BinaryScores
@@ -182,9 +183,11 @@ class Prefix(_Strict):
     """A graph run before every model: its input is the protocol input, one of its outputs
     feeds the model in place of the images."""
 
-    graph: NonEmpty
+    graph: NonEmpty | None = None
     """File of the graph, relative to the folder of the protocols, for example
     `prefixes/yunet-align5-v1.json`."""
+    model: NonEmpty | None = None
+    """In place of `graph`, a published model with its version: `tysirai/YuNet-FaceCrop@v1`."""
     output: NonEmpty
     """Output of the prefix that feeds the model input, for example `faces`."""
     found: NonEmpty | None = None
@@ -194,6 +197,16 @@ class Prefix(_Strict):
     """Boolean output `(B, N)` of a prefix that gives all the faces of an image (`N` slots):
     the slots that hold a face. The model then gets, per sample, its valid crops first,
     padded with black to the most faces of the batch, with and without the prefix cache."""
+
+    @model_validator(mode="after")
+    def _check(self) -> Prefix:
+        if (self.graph is None) == (self.model is None):
+            raise ValueError("give either graph or model")
+        if self.model is not None:
+            ref = parse_ref(self.model)  # a RefError is a ValueError
+            if ref.kind != "logical" or ref.version in (None, LATEST):
+                raise ValueError(f"model: expected org/name@v1, got {self.model!r}")
+        return self
 
 
 class Detection(_Strict):
@@ -710,6 +723,9 @@ class Protocol(_Strict):
                 del data[name]
         if data.get("prefix") and data["prefix"]["valid"] is None:  # added after tysirai 0.1.1
             del data["prefix"]["valid"]
+        for name in ("graph", "model"):  # `model` was added after tysirai 0.1.9
+            if data.get("prefix") and data["prefix"][name] is None:
+                del data["prefix"][name]
         if data.get("generation") and data["generation"]["precision"] == "no":  # added in #974
             del data["generation"]["precision"]
         for entry in data["datasets"]:
@@ -903,8 +919,9 @@ class Protocol(_Strict):
         return path
 
     def prefix_path(self) -> Path | None:
-        """The file of the prefix graph, next to the protocol file in the catalog."""
-        if self.prefix is None:
+        """The file of the prefix graph, next to the protocol file in the catalog; None for a
+        published model."""
+        if self.prefix is None or self.prefix.graph is None:
             return None
         folder = self._folder or core_root() / "protocols" / self.name.split("/", 1)[0]
         return folder / self.prefix.graph
@@ -1138,15 +1155,18 @@ def _of_dataset(source: ProtocolSource) -> Protocol:
         problems.append("score.folds: only mean is supported yet")
     groups, by = score.pop("age_groups", None) or [], score.pop("by", None) or []
     problems += [f"score: unknown field {key!r}" for key in sorted(score)]
-    inputs, prefix = dict(entry.pop("inputs", None) or {}), None
+    inputs = dict(entry.pop("inputs", None) or {})
     made = {key: name for key, name in inputs.items() if name in source.fields}
     if len(made) > 1:
         problems.append("inputs: only one field made from another one is supported yet")
+    field = None
     for key, name in made.items():
-        about = dict(source.fields[name])
-        inputs[key] = about.pop("from", "")
-        about.pop("when", None)  # the prefix cache keeps its outputs
-        prefix = about
+        try:
+            field = made_field(source.found, name, source.fields[name])
+        except ProtocolError as exc:
+            problems += exc.errors
+        else:
+            inputs[key] = field.source
     if problems:
         raise ProtocolError(problems, ref)
     for key in ("status", "old_names"):
@@ -1159,7 +1179,7 @@ def _of_dataset(source: ProtocolSource) -> Protocol:
             "name": name,
             "version": version,
             "inputs": inputs,
-            "prefix": prefix,
+            "prefix": None if field is None else field.prefix.model_dump(),
             "age_groups": groups,
             "by_layers": by,
             "groups": {"test": {"title": "Test sets"}},
@@ -1171,14 +1191,47 @@ def _of_dataset(source: ProtocolSource) -> Protocol:
         },
         ref,
     )  # fmt: skip
-    protocol._folder = source.found.catalog / card.short_name
-    if protocol.prefix is not None and not (protocol._folder / protocol.prefix.graph).is_file():
-        # the graph is shared by the protocols of several datasets, so it is in the core catalog
-        shared = sorted((core_root() / "protocols").glob(f"*/{protocol.prefix.graph}"))
-        if len(shared) != 1:
-            raise ProtocolError([f"{len(shared)} files {protocol.prefix.graph} found"], ref)
-        protocol._folder = shared[0].parents[len(Path(protocol.prefix.graph).parts) - 1]
+    protocol._folder = source.found.catalog / card.short_name if field is None else field.folder
     return protocol
+
+
+@dataclass(frozen=True)
+class MadeField:
+    """A field of the `protocols.yaml` of a dataset that a graph or a model makes of another."""
+
+    name: str
+    source: str
+    prefix: Prefix
+    folder: Path
+    """Where the file of `prefix.graph` is."""
+
+    @property
+    def path(self) -> Path | None:
+        """The file of the graph; None for a published model."""
+        return None if self.prefix.graph is None else self.folder / self.prefix.graph
+
+
+def made_field(found: Found, name: str, about: Mapping[str, Any]) -> MadeField:
+    """The field `name` as its `protocols.yaml` writes it."""
+    where, about = f"fields.{name}", dict(about)
+    source = about.pop("from", None)
+    if not isinstance(source, str) or not source:
+        raise ProtocolError([f"{where}: from: name the field it is made of"], found.card.name)
+    if about.pop("when", "once") != "once":
+        raise ProtocolError([f"{where}: when: only once is supported yet"], found.card.name)
+    try:
+        prefix = Prefix.model_validate(about)
+    except ValidationError as exc:
+        problems = [f"{where}: {e['msg']} {list(e['loc']) or ''}".rstrip() for e in exc.errors()]
+        raise ProtocolError(problems, found.card.name) from None
+    folder = found.catalog / found.card.short_name
+    if prefix.graph is not None and not (folder / prefix.graph).is_file():
+        # the graph is shared by the protocols of several datasets, so it is in the core catalog
+        shared = sorted((core_root() / "protocols").glob(f"*/{prefix.graph}"))
+        if len(shared) != 1:
+            raise ProtocolError([f"{len(shared)} files {prefix.graph} found"], found.card.name)
+        folder = shared[0].parents[len(Path(prefix.graph).parts) - 1]
+    return MadeField(name, source, prefix, folder)
 
 
 def load_protocol(name: str, catalogs: list[Path] | None = None) -> Protocol:

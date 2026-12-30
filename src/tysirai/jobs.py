@@ -62,6 +62,7 @@ KINDS: dict[str, tuple[str, ...]] = {
     "data_make": ("source", "out"),
     "data_download": ("to",),
     "data_extract": ("source", "to"),
+    "data_prepare": (),
     "runs_merge": ("source",),
     "runs_score": (),
     "catalog_refresh": (),
@@ -73,7 +74,9 @@ KINDS: dict[str, tuple[str, ...]] = {
     "evaluate_checkpoints": ("out",),
 }
 """The service functions run as jobs, with the arguments that are paths (a path or a list)."""
-PROGRESS = ("evaluate", "export", "train", "sample", "sweep", "evaluate_checkpoints")
+PROGRESS = (
+    "evaluate", "export", "train", "sample", "sweep", "evaluate_checkpoints", "data_prepare",
+)  # fmt: skip
 """The functions that take a `progress` callback; their lines go to the log."""
 MAX_WAITING = 16
 """Jobs queued or running at once; `start` refuses more."""

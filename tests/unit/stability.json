@@ -69,6 +69,13 @@
    "left",
    "right"
   ],
+  "data prepare": [
+   "--batch-size",
+   "--device",
+   "--field",
+   "--json",
+   "name"
+  ],
   "data scan": [
    "--json",
    "--protocol",
@@ -518,6 +525,13 @@
    "out",
    "control",
    "max_distance"
+  ],
+  "data_prepare": [
+   "name",
+   "field",
+   "*device",
+   "*batch_size",
+   "*progress"
   ],
   "data_scan": [
    "paths",

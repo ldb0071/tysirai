@@ -899,6 +899,35 @@ def data_list() -> list[dict[str, Any]]:
     return rows
 
 
+def data_prepare(
+    name: str,
+    field: str,
+    *,
+    device: str | None = None,
+    batch_size: int = 64,
+    progress: Say = None,
+) -> dict[str, Any]:
+    """Make a field that the `protocols.yaml` of a dataset makes from another one (`face`), for
+    every sample, and keep it in the cache folder: the numbers of `samples`, of those `made` by
+    this call, of those where the model found nothing (`not_found`) and of those without the
+    field it is made from (`left_out`), and the `folders`."""
+    _check_device(device)
+    _check_positive(batch_size=batch_size)
+    from tysirai.catalog.cards import CardError
+    from tysirai.catalog.scanner import ScanError
+    from tysirai.catalog.tiers import CatalogError
+    from tysirai.data.fields import prepare
+    from tysirai.hosts import HostError, IntegrityError
+
+    failed = (CardError, HostError, ImportError, IntegrityError, LookupError, OSError,
+              RuntimeError, ScanError, ValueError)  # fmt: skip
+    with _raised(failed=failed):
+        try:
+            return prepare(name, field, device=device, batch_size=batch_size, progress=progress)
+        except CatalogError as exc:
+            raise NotFoundError(str(exc)) from exc
+
+
 def data_show(name: str) -> dict[str, Any]:
     """One dataset (`org/name@v2`; without a version, the latest): its `fields`, `splits`,
     `protocols` and `alternatives`, the `copies` that the last scan recorded, the splits that no
@@ -939,7 +968,14 @@ def data_show(name: str) -> dict[str, Any]:
             }
         )
     for key, about in made.items():
-        fields.append({"name": key, "type": "image", "from": f"field {about.get('from')}"})
+        fields.append(
+            {
+                "name": key,
+                "type": "image",
+                "from": f"field {about.get('from')}",
+                "by": about.get("model") or about.get("graph"),
+            }
+        )
     copies = [
         {
             "variant": copy.variant,

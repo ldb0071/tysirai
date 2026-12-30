@@ -591,3 +591,28 @@ sha256:                               # the files beside the card that belong to
    must be on the disk too. `missing="drop"` leaves out the samples without such an image; they are
    an error otherwise. A protocol writes `inputs: {images: image_cropped}` and
    `data: {missing: drop}`, and its run says how many samples were left out.
+9. `fields` in `protocols.yaml` names the fields that are made from another one. A published model
+   with its version, or a graph file, makes them:
+
+   ```yaml
+   fields:
+     face:
+       from: image
+       model: tysirai/YuNet-FaceCrop@v1   # or graph: prefixes/yunet-align5-v1.json
+       output: faces
+       found: found                       # false: no face in this image
+       when: once
+   ```
+
+   ```bash
+   tysirai data prepare org/name@v2 --field face
+   ```
+
+   The result is kept in the cache folder, one file per batch, so the command can be stopped and
+   started again. All splits and folds of the dataset share it, and an evaluation reads it and
+   fills it. The outputs of a GPU and of the CPU are kept apart. After it,
+   `load_dataset("org/name@v2", split="all", needs=["face"], missing="drop")` gives the faces in
+   place of the images. `missing="drop"` leaves out the samples where the model found nothing; they
+   are an error otherwise. The first load writes the faces once more as PNG files into the cache
+   folder. Another model gives other faces, so it is another field and a protocol
+   with another name.

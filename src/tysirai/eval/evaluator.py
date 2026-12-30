@@ -71,7 +71,6 @@ from tysirai.catalog.scanner import Registry, ScanError, verify_files
 from tysirai.catalog.source import CatalogUnavailableError
 from tysirai.catalog.source import in_use as catalog_in_use
 from tysirai.catalog.source import revision as catalog_revision
-from tysirai.core.graph import Graph
 from tysirai.core.model import GraphModel, UntrustedCodeError, untrusted_types
 from tysirai.core.schema.graph import load_document
 from tysirai.core.taxonomy import taxonomy_record
@@ -84,7 +83,7 @@ from tysirai.eval.generated import draw_sets, encoder_of, score_generated
 from tysirai.eval.metrics.card import card_for
 from tysirai.eval.overlap_reports import Compared, Without, read_reports
 from tysirai.eval.prefix_cache import PrefixCache, prefix_key
-from tysirai.eval.protocol import Protocol, load_protocol
+from tysirai.eval.protocol import Prefix, Protocol, load_protocol
 from tysirai.eval.scorers import RecordFile, count_records, score_records
 from tysirai.files import replace
 from tysirai.nodes import oracle
@@ -352,8 +351,20 @@ def _run_prefix(
     the samples it holds and computed (then stored) for the others."""
     assert protocol.prefix is not None
     (input_name,) = protocol.inputs
-    output, flag = protocol.prefix.output, protocol.prefix.found
-    valid = getattr(protocol.prefix, "valid", None)
+    return run_prefix(prefix, protocol.prefix, input_name, tensors, sample_ids, cache)
+
+
+def run_prefix(
+    prefix: GraphModel,
+    spec: Prefix,
+    input_name: str,
+    tensors: list[torch.Tensor],
+    sample_ids: list[str] | None,
+    cache: PrefixCache | None,
+) -> tuple[Any, list[bool] | None]:
+    """`_run_prefix` without a protocol: `spec` names the outputs, `input_name` the input."""
+    output, flag = spec.output, spec.found
+    valid = getattr(spec, "valid", None)
 
     def compute(batch: list[torch.Tensor]) -> tuple[Any, list[bool] | None]:
         out = prefix(**{input_name: batch})  # nodes such as Align5 make their crops on the CPU
@@ -1233,11 +1244,11 @@ def evaluate(
     for _, srcs in sources:
         card = srcs[0].card
         names = names.with_versions(card.name, card.version, card.same_samples)
-    identity, prefix_doc = run_identity(model, protocol, sources, limit, trust_code)
+    identity, before = run_identity(model, protocol, sources, limit, trust_code)
     model_id = identity["model"]
     rid = run_id(identity)
     # read now, near the import of the code, and not after the long part (#734)
-    graphs = [model.graph, *([Graph.build(prefix_doc)] if prefix_doc is not None else [])]
+    graphs = [model.graph, *([before.model.graph] if before is not None else [])]
     outside = plugins(graphs, [(protocol.family, name) for name in protocol.metrics])
     existing = store.get(rid)
     if existing is not None:
@@ -1262,7 +1273,7 @@ def evaluate(
             with store.lock(f"{rid}.shard-{index}-of-{count}"):  # shards run side by side
                 _make_run(
                     rid, identity, model, protocol, sources, registry, store, device,
-                    batch_size, limit, model_id, say, prefix_doc, outside, names, shard,
+                    batch_size, limit, model_id, say, before, outside, names, shard,
                 )  # fmt: skip
         with store.lock(rid):
             existing = store.get(rid)
@@ -1276,7 +1287,7 @@ def evaluate(
             say(f"all {count} shards are in; completing run {rid}")
             return _make_run(
                 rid, identity, model, protocol, sources, registry, store, device, batch_size,
-                limit, model_id, say, prefix_doc, outside, names,
+                limit, model_id, say, before, outside, names,
             )  # fmt: skip
     with store.lock(rid):  # one writer per run id; a second one waits, then reuses the run
         existing = store.get(rid)
@@ -1297,7 +1308,7 @@ def evaluate(
         if not oracle.oracles(model):
             return _make_run(
                 rid, identity, model, protocol, sources, registry, store, device, batch_size,
-                limit, model_id, say, prefix_doc, outside, names,
+                limit, model_id, say, before, outside, names,
                 samples=None if samples is None else Path(samples),
             )  # fmt: skip
         if not _ORACLE_RUN.acquire(blocking=False):  # the oracles of a model hold one batch
@@ -1305,7 +1316,7 @@ def evaluate(
         try:
             return _make_run(
                 rid, identity, model, protocol, sources, registry, store, device, batch_size,
-                limit, model_id, say, prefix_doc, outside, names,
+                limit, model_id, say, before, outside, names,
             )  # fmt: skip
         finally:
             oracle.feed(model, None)  # no ground truth is left in the model, even on a failure
@@ -1360,28 +1371,19 @@ def run_identity(
     sources: list[tuple[Any, list[SplitSource]]],
     limit: int | None,
     trust_code: bool,
-) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """What the id of the run is the hash of, and the prefix graph of the protocol, if any."""
+) -> tuple[dict[str, Any], PrefixGraph | None]:
+    """What the id of the run is the hash of, and the prefix of the protocol, if any."""
     from tysirai import __version__
 
-    prefix_path = protocol.prefix_path()
-    prefix_doc = None
-    if prefix_path is not None:
-        if not prefix_path.is_file():
-            raise EvaluationError(f"the prefix graph {protocol.prefix_path()} is missing")
-        prefix_doc = json.loads(prefix_path.read_text(encoding="utf-8"))
-        risky = [] if trust_code else untrusted_types(load_document(prefix_doc))
-        if risky:  # the catalog is published content: the same rule as a published model
-            raise UntrustedCodeError(
-                f"the prefix graph {prefix_path.name} names code that building it would run: "
-                f"{risky}. Review the protocol, then evaluate with trust_code=True"
-            )
+    before = None
+    if protocol.prefix is not None:
+        before = load_prefix(protocol.prefix, protocol.prefix_path(), trust_code)
     identity: dict[str, Any] = {
         "model": model_identity(model),
         "protocol": {
             "ref": protocol.ref,
             "sha256": canonical_hash(protocol.identity()),
-            **({"prefix": canonical_hash(prefix_doc)} if prefix_doc is not None else {}),
+            **({"prefix": before.sha256} if before is not None else {}),
         },
         "data": [
             {
@@ -1403,7 +1405,63 @@ def run_identity(
         if model.generation is None:
             raise EvaluationError("the model is not generative: it has no generation.json")
         identity["generation"] = canonical_hash(model.generation)  # not in the graph or weights
-    return identity, prefix_doc
+    return identity, before
+
+
+@dataclass(frozen=True)
+class PrefixGraph:
+    """What runs before every model: a graph file of the catalog, or a published model."""
+
+    document: dict[str, Any]
+    model: GraphModel
+    sha256: str
+    """In the identity of a run: of the document, and of the weights of a published model."""
+
+
+def load_prefix(spec: Prefix, path: Path | None, trust_code: bool = False) -> PrefixGraph:
+    """The prefix `spec`, with `path` the file of its graph if it has one."""
+    if spec.model is not None:
+        model = load_model(spec.model, trust_code=trust_code)
+        document = json.loads(model.document.to_json())
+        return PrefixGraph(document, model, canonical_hash(model_identity(model)))
+    if path is None or not path.is_file():
+        raise EvaluationError(f"the prefix graph {path} is missing")
+    document = json.loads(path.read_text(encoding="utf-8"))
+    risky = [] if trust_code else untrusted_types(load_document(document))
+    if risky:  # the catalog is published content: the same rule as a published model
+        raise UntrustedCodeError(
+            f"the prefix graph {path.name} names code that building it would run: "
+            f"{risky}. Review the protocol, then evaluate with trust_code=True"
+        )
+    return PrefixGraph(document, GraphModel(document), canonical_hash(document))
+
+
+def prefix_cache(
+    before: PrefixGraph, spec: Prefix, media: str, srcs: Sequence[SplitSource], device: str
+) -> PrefixCache:
+    """The cache of the outputs of a prefix on the field `media` of a dataset."""
+    reads = {
+        "output": spec.output,
+        "found": spec.found,
+        "media": media,
+        **({"valid": spec.valid} if spec.valid else {}),
+    }
+    card = srcs[0].card
+    data: dict[str, Any] = {"card": canonical_hash(card.model_dump(mode="json"))}
+    keys = {src.copy.variant for src in srcs}
+    if card.files is not None and card.samples.id == "{path}" and len(keys) == 1:
+        # the list of the card fixes the content of every path, so every split shares one cache
+        (key,) = keys
+        other = card.alternatives.get(key)
+        data |= {"variant": key, "list": other.files.sha256 if other and other.files else None}
+    else:
+        data |= {
+            "variant": [src.copy.variant for src in srcs],  # chosen per split
+            "files": [[rel, sha] for src in srcs for rel, sha in src.files.items()],
+        }
+    types = {name: b.node_type.name for name, b in before.model.graph.nodes.items()}
+    weights = weights_hash(before.model)
+    return PrefixCache(prefix_key(before.document, types, reads, data, device, weights=weights))
 
 
 _ORACLE_RUN = threading.Lock()
@@ -1515,7 +1573,7 @@ def _evaluate_into(
     limit: int | None,
     model_id: dict[str, str],
     say: Callable[[str], None],
-    prefix_doc: dict[str, Any] | None,
+    prefix_graph: PrefixGraph | None,
     outside: list[Any],
     names: Names,
     shard: tuple[int, int] | None = None,
@@ -1579,7 +1637,7 @@ def _evaluate_into(
             out.write(json.dumps(attempt) + "\n")
     model = model.to(device).eval()
     torch_device = torch.device(device)
-    prefix = None if prefix_doc is None else GraphModel(prefix_doc).to(device).eval()
+    prefix = None if prefix_graph is None else prefix_graph.model.to(device).eval()
     if prefix is not None:
         prefix.executor.check_ports = True
     input_name, media_name = next(iter(protocol.inputs.items()))  # VQA: `_predict_answers`
@@ -1663,25 +1721,10 @@ def _evaluate_into(
             raise EvaluationError(f"{entry.name}: the dataset has no layer {by!r} (binary.by)")
         if protocol.is_segmentation:
             _check_masks(entry, srcs, list(data[protocol.target][:n]), registry)
-        if prefix_doc is not None and protocol.prefix is not None and len(set(ids)) < len(ids):
+        if prefix_graph is not None and protocol.prefix is not None and len(set(ids)) < len(ids):
             say(f"{entry.name}: sample ids repeat across its splits; the prefix cache is not used")
-        elif prefix is not None and prefix_doc is not None and protocol.prefix is not None:
-            reads = {
-                "output": protocol.prefix.output,
-                "found": protocol.prefix.found,
-                "media": media_name,
-                **({"valid": protocol.prefix.valid} if protocol.prefix.valid else {}),
-            }
-            data_id = {
-                "card": canonical_hash(srcs[0].card.model_dump(mode="json")),
-                "variant": [src.copy.variant for src in srcs],  # chosen per split
-                "files": [[rel, sha] for src in srcs for rel, sha in src.files.items()],
-            }
-            types = {name: b.node_type.name for name, b in prefix.graph.nodes.items()}
-            key = prefix_key(
-                prefix_doc, types, reads, data_id, torch_device.type, weights=weights_hash(prefix)
-            )
-            cache = PrefixCache(key)
+        elif prefix_graph is not None and protocol.prefix is not None:
+            cache = prefix_cache(prefix_graph, protocol.prefix, media_name, srcs, torch_device.type)
             caches[entry.name] = cache.key
             if len(cache):
                 say(f"{entry.name}: prefix cache {cache.key[:12]} holds {len(cache)} samples")

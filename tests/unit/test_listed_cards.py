@@ -4,24 +4,32 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import io
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
+import torch
 import yaml
 from typer.testing import CliRunner
 
+import tysirai.packs.age  # noqa: F401  (the face tags)
 from tysirai import service
 from tysirai.catalog.cards import DatasetCard
 from tysirai.catalog.listed import file_code, name_pattern
 from tysirai.catalog.names import Names
 from tysirai.catalog.scanner import Registry, damaged, scan
 from tysirai.cli.main import app
+from tysirai.core.model import GraphModel
+from tysirai.core.node import Node
+from tysirai.core.registry import register_node
+from tysirai.core.types import Port, Tensor
 from tysirai.data.loaders import DataNotFoundError, load_dataset, resolve_split
 from tysirai.eval.evaluator import EvaluationError, _check_training_data, _leak_check
 from tysirai.eval.protocol import ProtocolError, load_protocol
+from tysirai.hosts.filesystem import FilesystemHost
 from tysirai.models.cards import CardError, TrainingData
 from tysirai.service import UsageError
 
@@ -521,3 +529,107 @@ def test_the_protocol_of_an_evaluation(catalog: Path, tmp_path: Path) -> None:
         load_protocol("odd@v1")
     with pytest.raises(ProtocolError, match="not found"):
         load_protocol("absent@v1")
+
+
+@register_node("fieldtest.Corner@1")
+class Corner(Node):
+    """A fake face model: the first 4 x 4 pixels, not found in a black image."""
+
+    inputs: ClassVar[dict[str, Port]] = {"images": Tensor("B", 3, "H", "W", dtype="uint8")}
+    outputs: ClassVar[dict[str, Port]] = {
+        "faces": Tensor("B", 3, 4, 4, dtype="uint8", semantic="face"),
+        "found": Tensor("B", dtype="bool", semantic="face.found"),
+    }
+    ragged: ClassVar[frozenset[str]] = frozenset({"images"})
+    calls: ClassVar[int] = 0
+
+    def forward(self, **inputs: Any) -> dict[str, Any]:
+        type(self).calls += len(inputs["images"])
+        faces = torch.stack([image[:, :4, :4] for image in inputs["images"]])
+        return {"faces": faces, "found": faces.flatten(1).any(1)}
+
+
+CORNER = {
+    "schema": "graph/1",
+    "inputs": {"images": "image"},
+    "nodes": {"corner": {"type": "fieldtest.Corner@1", "inputs": {"images": "images"}}},
+    "outputs": {"faces": "corner:faces", "found": "corner:found"},
+}
+
+
+@pytest.fixture
+def photos(catalog: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The toy dataset with real images; the last one is black. `face` is made by a model."""
+    pytest.importorskip("datasets")
+    image = pytest.importorskip("PIL.Image")
+    files = {}
+    for n, path in enumerate(FILES):
+        buffer = io.BytesIO()
+        image.new("RGB", (8, 6), (0, 0, 0) if n == 5 else (40 * n + 20,) * 3).save(buffer, "PNG")
+        files[path] = buffer.getvalue()
+        write(tmp_path / "data/toy" / path, files[path])
+    monkeypatch.setattr(f"{__name__}.FILES", files)
+    monkeypatch.setenv("TYSIRAI_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setattr(Corner, "calls", 0)
+    make_card(catalog)
+    make_protocols(catalog)
+    file = catalog / "Toy/protocols.yaml"
+    data = yaml.safe_load(file.read_text(encoding="utf-8"))
+    del data["loop@v1"]
+    face = {"from": "image", "model": "lab/Corner@v1", "output": "faces", "found": "found"}
+    data["fields"] = {"face": face}
+    write(file, data)
+    GraphModel(CORNER).save_pretrained(tmp_path / "corner")
+    host = FilesystemHost("local", str(tmp_path / "home/store"))
+    host.publish(tmp_path / "corner", "lab/Corner", "v1")
+    service.data_scan([tmp_path / "data"])
+    return catalog
+
+
+def test_prepare_a_field_once(photos: Path) -> None:
+    with pytest.raises(DataNotFoundError, match=r"6 of the 6 .* tysirai data prepare lab/Toy@v2"):
+        load_dataset("lab/Toy@v2", "all", needs=["face", "age"])
+    done = service.data_prepare("lab/Toy@v2", "face", device="cpu", batch_size=4)
+    assert (done["samples"], done["made"], done["not_found"]) == (6, 6, 1)
+    assert (done["by"], done["from"], Corner.calls) == ("lab/Corner@v1", "image", 6)
+    again = service.data_prepare("lab/Toy@v2", "face", device="cpu")
+    assert (again["made"], again["folders"], Corner.calls) == (0, done["folders"], 6)
+
+    with pytest.raises(DataNotFoundError, match="not found in 1 of the 6"):
+        load_dataset("lab/Toy@v2", "all", needs=["face"])
+    data = load_dataset("lab/Toy@v2", "all", needs=["face"], missing="drop")
+    assert data.column_names == ["sample_id", "face", "age", "gender"] and len(data) == 5
+    black = list(FILES)[5]
+    for row in data:
+        n = list(FILES).index(row["sample_id"])
+        assert row["face"].size == (4, 4) and row["age"] == 20 + n  # each face at its sample
+        assert row["face"].getpixel((0, 0)) == (40 * n + 20,) * 3
+    assert black not in data["sample_id"]
+    both = load_dataset("lab/Toy@v2", "age/toy@v1#0", needs=["face", "image"])  # a fold
+    assert both[0]["image"].size == (8, 6) and len(both) == 2 and Corner.calls == 6
+
+    with pytest.raises(service.ServiceError, match="no field 'nose'"):
+        service.data_prepare("lab/Toy@v2", "nose")
+    with pytest.raises(service.NotFoundError):
+        service.data_prepare("lab/Absent@v1", "face")
+    shown = CliRunner().invoke(app, ["data", "show", "lab/Toy@v2"])
+    assert "made from image by lab/Corner@v1" in shown.output
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"graph": "face.json"}, "either graph or model"),
+        ({"model": "lab/Corner"}, "expected org/name@v1"),
+        ({"model": "file://corner"}, "expected org/name@v1"),
+        ({"from": None}, "name the field"),
+        ({"when": "each"}, "only once"),
+    ],
+)
+def test_a_made_field_with_a_fault(photos: Path, change: dict[str, Any], message: str) -> None:
+    file = photos / "Toy/protocols.yaml"
+    data = yaml.safe_load(file.read_text(encoding="utf-8"))
+    data["fields"]["face"] |= change
+    write(file, data)
+    with pytest.raises(service.ServiceError, match=message):
+        service.data_prepare("lab/Toy@v2", "face", device="cpu")
