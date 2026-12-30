@@ -6,7 +6,7 @@ from __future__ import annotations
 import io
 import struct
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import numpy as np
 import pytest
@@ -240,6 +240,25 @@ def test_a_clip_cut_short_or_damaged_reads_as_before() -> None:
             decode_video(damaged, frames=frames)
 
 
+def test_more_packets_than_memory_is_not_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A damaged file can have many packets and few frames: only the frames need memory."""
+    data, real = matroska(20), np.empty
+
+    def small(shape: Any, *args: Any, **options: Any) -> Any:
+        if shape[0] > 20:
+            raise MemoryError("too large")
+        return real(shape, *args, **options)
+
+    want = decode_video(data)
+    packets = video_module._packets
+    monkeypatch.setattr(video_module.np, "empty", small)
+    monkeypatch.setattr(video_module, "_packets", lambda d: packets(d) + 10**6)
+    assert decode_video(data).equal(want)
+    monkeypatch.setattr(video_module, "_packets", packets)
+    with pytest.raises(MemoryError):  # the clip itself is too large
+        decode_video(matroska(21))
+
+
 def test_a_clip_is_read_for_one_frame_at_least() -> None:
     with pytest.raises(ValueError, match="frames"):
         decode_video(clip(3, 32, 32), frames=0)
@@ -278,6 +297,23 @@ class FirstFrames(SampleOrPad):
 
     def forward(self, **inputs: Any) -> dict[str, Any]:
         return super().forward(video=[clip[: self.num_frames] for clip in inputs["video"]])
+
+
+@register_node("videotest.Options@1")
+class Options(SampleOrPad):
+    """A node of a user whose constructor does not name its arguments."""
+
+    keeps_frames: ClassVar[dict[str, str]] = {"video": "num_frames"}
+
+    def __init__(self, **options: Any) -> None:
+        super().__init__(**options)
+
+
+def test_a_constructor_that_does_not_name_the_number_of_frames() -> None:
+    node = {**_sampled(num_frames=8), "type": "videotest.Options@1"}
+    assert _graph(a=node).frames_kept("video") == 8
+    node["args"] = {}  # the default is not known: every frame is read
+    assert _graph(a=node).frames_kept("video") is None
 
 
 def test_a_node_built_on_the_sampling_node_gets_every_frame() -> None:

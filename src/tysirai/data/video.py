@@ -63,10 +63,12 @@ def _rgb(frame: Any) -> np.ndarray:
 def _read(data: bytes, count: int, frames: int | None) -> tuple[np.ndarray, int, int]:
     """The kept frames `(N, 3, H, W)` of a clip that should have `count` frames, the frames it
     has, and its rotation in degrees. Every frame is decoded, since a frame is built from the
-    ones before it; only the kept ones are turned into pixels, straight into one array."""
+    ones before it; only the kept ones are turned into pixels, straight into one array. When there
+    is no memory for `count` frames and the clip has fewer, none is given: read it again."""
     wanted = kept_frames(count, frames)
     clip: np.ndarray | None = None
     size: tuple[int, int] | None = None
+    too_large: MemoryError | None = None
     seen = filled = angle = 0
     with _open(data) as container:
         stream = container.streams.video[0]
@@ -78,12 +80,18 @@ def _read(data: bytes, count: int, frames: int | None) -> tuple[np.ndarray, int,
                     f"{(frame.height, frame.width)} (height, width)"
                 )
             if filled < len(wanted) and wanted[filled] == seen:
-                if clip is None:
-                    clip = np.empty((len(wanted), 3, *size), dtype=np.uint8)
-                clip[filled] = _rgb(frame).transpose(2, 0, 1)
+                if clip is None and too_large is None:
+                    try:
+                        clip = np.empty((len(wanted), 3, *size), dtype=np.uint8)
+                    except MemoryError as exc:  # a damaged file can have packets without a frame
+                        too_large = exc
+                if clip is not None:
+                    clip[filled] = _rgb(frame).transpose(2, 0, 1)
                 filled += 1
             seen += 1
             angle = frame.rotation  # degrees, counterclockwise; one tag for the whole stream
+        if too_large is not None and seen >= count:
+            raise too_large
         if clip is None:
             height, width = stream.codec_context.height, stream.codec_context.width
             clip = np.zeros((0, 3, height, width), dtype=np.uint8)

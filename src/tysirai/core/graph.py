@@ -173,8 +173,8 @@ class Graph:
             argument = vars(node.cls).get("keeps_frames", {}).get(port)
             if argument is None:
                 return None
-            default = inspect.signature(node.cls.__init__).parameters[argument].default
-            found.add(node.args.get(argument, default))
+            named = inspect.signature(node.cls.__init__).parameters.get(argument)
+            found.add(node.args.get(argument, named and named.default))  # not known: None
         if len(found) != 1 or name in self.document.outputs.values():
             return None
         (number,) = found
