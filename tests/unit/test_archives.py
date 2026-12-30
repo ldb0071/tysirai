@@ -146,6 +146,19 @@ def test_an_alternative_is_only_used_by_name(tmp_path: Path, web: dict[str, byte
         service.data_download(name, to)
 
 
+def test_a_name_with_accents_and_no_flag(tmp_path: Path) -> None:
+    data = zipped({"s/é_ñ.txt": b"one"})  # the flag 0x800, that the name is UTF-8, is taken away
+    for mark, at in ((b"PK\x03\x04", 6), (b"PK\x01\x02", 8)):
+        place = data.index(mark) + at
+        assert data[place : place + 2] == b"\x00\x08"
+        data = data[:place] + b"\x00\x00" + data[place + 2 :]
+    (tmp_path / "in").mkdir()
+    (tmp_path / "in/part1.zip").write_bytes(data)
+    name = card(tmp_path, {"part1.zip": data}, RULE | {"strip": "s"})
+    service.data_extract(name, tmp_path / "in", tmp_path / "out", yes=True)
+    assert written(tmp_path / "out") == {"p1/é_ñ.txt": b"one"}
+
+
 def test_extract(tmp_path: Path) -> None:
     a = zipped({"s/f.txt": b"one", "__MACOSX/f": b"", "s/.DS_Store": b""})
     tar = io.BytesIO()

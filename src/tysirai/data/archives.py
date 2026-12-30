@@ -353,8 +353,8 @@ def _contents(archive: Path, names: set[str]) -> Iterator[tuple[str, IO[bytes]]]
     if archive.suffix == ".zip":
         with zipfile.ZipFile(archive) as z:
             for info in z.infolist():
-                if info.filename in names:
-                    yield info.filename, z.open(info)
+                if (name := _zip_name(info)) in names:
+                    yield name, z.open(info)
         return
     with tarfile.open(archive) as t:
         for member in t:
@@ -362,11 +362,22 @@ def _contents(archive: Path, names: set[str]) -> Iterator[tuple[str, IO[bytes]]]
                 yield member.name, content
 
 
+def _zip_name(info: zipfile.ZipInfo) -> str:
+    """The name of a file. Many tools write UTF-8 and do not set the flag 0x800 that says so;
+    `zipfile` then reads the letters with accents as others (AgeDB.zip has 131 such names)."""
+    try:
+        if not info.flag_bits & 0x800:
+            return info.filename.encode("cp437").decode("utf-8")
+    except UnicodeError:
+        pass
+    return info.filename
+
+
 def _members(archive: Path) -> list[tuple[str, int]]:
     try:
         if archive.suffix == ".zip":
             with zipfile.ZipFile(archive) as z:
-                return [(i.filename, i.file_size) for i in z.infolist() if not i.is_dir()]
+                return [(_zip_name(i), i.file_size) for i in z.infolist() if not i.is_dir()]
         with tarfile.open(archive) as t:
             members = [m for m in t if not m.isdir()]
     except _BROKEN as exc:

@@ -21,7 +21,7 @@ import datetime as dt
 import gzip
 import hashlib
 import re
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -140,7 +140,8 @@ class TreeEntry(_Strict):
     """One place of the folder tree (`tree` of `files.yaml`)."""
 
     path: NonEmpty
-    """A `{part}` is made of digits, `_` and `-`; `*` is anything inside one name."""
+    """A `{part}` is made of digits, `_` and `-`, unless it is a layer whose values are words;
+    `*` is anything inside one name."""
     field: NonEmpty | list[NonEmpty] | None = None
     """The media or layers that the files hold."""
     labels: Literal["in the name"] | None = None
@@ -149,16 +150,17 @@ class TreeEntry(_Strict):
     about: Line | None = None
 
 
-def name_pattern(text: str) -> re.Pattern[str]:
+def name_pattern(text: str, words: Collection[str] = ()) -> re.Pattern[str]:
     """The regular expression of a file name or path with `{part}` and `*`; a part that comes
-    again must have the same text."""
+    again must have the same text. The parts `words` can have letters."""
     out, seen = "", set()
     for piece in re.split(r"(\{\w+\}|\*)", text):
         if piece == "*":
             out += "[^/]*"
         elif re.fullmatch(r"\{\w+\}", piece):
             name = piece[1:-1]
-            out += f"(?P={name})" if name in seen else f"(?P<{name}>[0-9_-]+?)"
+            kind = "[^/]" if name in words else "[0-9_-]"
+            out += f"(?P={name})" if name in seen else f"(?P<{name}>{kind}+?)"
             seen.add(name)
         else:
             out += re.escape(piece)
@@ -256,8 +258,11 @@ def read_tree(folder: Path, card: str) -> dict[str, Any]:
     return data
 
 
-def read_listed(files: DatasetFiles, folder: Path, card: str, splits: dict[str, int]) -> Listed:
-    """The tree and the list of a card; `splits` are the splits of the card with their sizes.
+def read_listed(
+    files: DatasetFiles, folder: Path, card: str, splits: dict[str, int], words: Collection[str]
+) -> Listed:
+    """The tree and the list of a card; `splits` are the splits of the card with their sizes, and
+    `words` the layers whose values in a file name can have letters.
     Raises `ValueError` or `OSError`."""
     try:
         data = read_tree(folder, card)
@@ -279,7 +284,7 @@ def read_listed(files: DatasetFiles, folder: Path, card: str, splits: dict[str, 
                     f"the card says {size}"
                 )
     return Listed(
-        tree, names, sizes, {k: frozenset(v) for k, v in by_split.items()}, _patterns(tree),
+        tree, names, sizes, {k: frozenset(v) for k, v in by_split.items()}, _patterns(tree, words),
         files.names == "hidden",
     )  # fmt: skip
 
@@ -298,8 +303,10 @@ def read_alternative(key: str, item: Alternative, hidden: bool, folder: Path) ->
     return Listed(tree, names, sizes, codes, _patterns(tree), hidden, key, samples)
 
 
-def _patterns(tree: list[TreeEntry]) -> list[tuple[int, re.Pattern[str]]]:
-    return [(entry.path.count("/") + 1, name_pattern(entry.path)) for entry in tree]
+def _patterns(
+    tree: list[TreeEntry], words: Collection[str] = ()
+) -> list[tuple[int, re.Pattern[str]]]:
+    return [(entry.path.count("/") + 1, name_pattern(entry.path, words)) for entry in tree]
 
 
 def read_table(path: Path) -> tuple[list[str], list[list[str]]]:

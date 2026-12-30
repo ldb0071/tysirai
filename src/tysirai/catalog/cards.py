@@ -916,8 +916,12 @@ def _read_files(card: DatasetCard, path: Path) -> Listed:
     if problems:
         raise CardError(problems, str(path))
     sizes = {name: split.size for name, split in card.splits.items()}
+    words = [
+        name for name, layer in card.layers.items()
+        if layer.range is None and not all(v.isdigit() for v in layer.values or ["name"])
+    ]  # fmt: skip
     try:
-        return read_listed(card.files, path.parent, f"{card.name}@{card.version}", sizes)
+        return read_listed(card.files, path.parent, f"{card.name}@{card.version}", sizes, words)
     except (OSError, EOFError, ValueError) as exc:  # EOFError: a cut gzip file
         raise CardError([f"files: {exc}"], str(path)) from None
 

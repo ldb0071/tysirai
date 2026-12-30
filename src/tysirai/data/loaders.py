@@ -29,7 +29,7 @@ from __future__ import annotations
 import contextlib
 import warnings
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -642,9 +642,11 @@ def _read_records(source: SplitSource, paths: list[Path]) -> Any:
 
 
 def load_dataset(
-    name: str,
+    name: str | Sequence[str],
     split: str,
     *,
+    parts: Mapping[str, float] | None = None,
+    seed: int = 0,
     registry: Registry | None = None,
     catalogs: list[Path] | None = None,
     needs: Iterable[str] = (),
@@ -665,6 +667,15 @@ def load_dataset(
     `needs=["face"]` asks for a field that the dataset makes from another one, after `tysirai data
     prepare`. A sample where no face was found has its full image; `missing="drop"` leaves it out.
 
+    With a list of datasets, `split` is read from each and the samples come back as one table: the
+    fields of `needs`, or those that all of them have, and `dataset`, the name of the dataset. A
+    label with the same name but another type (real age, age group) is an error.
+
+    `parts={"train": 0.8, "test": 0.2}` divides the samples at random, with `seed`, and gives a
+    `datasets.DatasetDict` with these names. The part of a sample comes from a hash of its id, or
+    of its patient or subject when the card has a cluster, which is never divided; so the sizes
+    are close to the shares, not equal to them. Each dataset of a list is divided by itself.
+
     The files of the split are checked against the card first; `rehash=True` hashes every file
     instead of trusting the registry for files whose size and time did not change.
 
@@ -672,7 +683,14 @@ def load_dataset(
     of the split is registered, and `ScanError` when a file of the copy changed.
     """
     registry = registry if registry is not None else Registry()
+    if not isinstance(name, str):
+        return _load_several(
+            name, split, registry=registry, catalogs=catalogs, needs=list(needs),
+            missing=missing, rehash=rehash, trust_code=trust_code, parts=parts, seed=seed,
+        )  # fmt: skip
     if is_file_name(name) or name.count("/") == 2:
+        if parts is not None:
+            raise ValueError(f"{name}: a protocol says itself how it is divided: no parts")
         if needs or missing != "error":
             raise ValueError(f"{name}: a protocol says itself what it reads: no needs, no missing")
         with trusting_code(trust_code):
@@ -684,8 +702,87 @@ def load_dataset(
         from tysirai.data.fields import known_fields  # needs torch
 
         made, derived = known_fields(found)
+    rule = None if parts is None else Selection.read({}, parts, seed)
+    if rule is not None and not rule.parts:
+        raise ValueError("parts: give each part a share, {'train': 0.8, 'test': 0.2}")
     with trusting_code(trust_code):
-        return _load(name, split, fields, made, derived, missing, registry, catalogs, rehash, name)
+        data = _load(name, split, fields, made, derived, missing, registry, catalogs, rehash, name)
+    return data if rule is None else _divide(data, find_card(name, catalogs).card, rule)
+
+
+def _divide(data: Any, card: DatasetCard, rule: Selection) -> Any:
+    import datasets
+
+    groups = [_group(card, str(sample)) for sample in data["sample_id"]]
+    out = {}
+    for name in rule.parts:
+        part = replace(rule, part=name)
+        out[name] = data.select([i for i, group in enumerate(groups) if part.takes(group)])
+    return datasets.DatasetDict(out)
+
+
+def _load_several(
+    names: Sequence[str], split: str, *, catalogs: list[Path] | None, needs: list[str],
+    parts: Mapping[str, float] | None, **how: Any,
+) -> Any:  # fmt: skip
+    """The samples of several datasets as one table, or as one table per part."""
+    import datasets
+
+    if not names:
+        raise ValueError("name one dataset or more")
+    if wrong := [n for n in names if is_file_name(n) or n.count("/") == 2]:
+        raise ValueError(f"{wrong}: a list takes datasets, not protocols")
+    cards = [find_card(name, catalogs).card for name in names]
+    if len({card.name for card in cards}) < len(cards):
+        raise ValueError(f"a dataset is in the list twice: {[*names]}")
+    loaded = [
+        load_dataset(name, split, catalogs=catalogs, needs=needs, parts=parts, **how)
+        for name in names
+    ]
+    keys = [None] if parts is None else [*parts]
+    out = {
+        key: _join([data if key is None else data[key] for data in loaded], cards, needs)
+        for key in keys
+    }
+    return out[None] if parts is None else datasets.DatasetDict(out)
+
+
+def _join(tables: list[Any], cards: list[DatasetCard], needs: list[str]) -> Any:
+    import datasets
+
+    names = [f"{card.name}@{card.version}" for card in cards]
+    fields = list(dict.fromkeys(needs)) or [
+        c for c in tables[0].column_names
+        if c != "sample_id" and all(c in t.column_names for t in tables)
+    ]  # fmt: skip
+    if not fields:
+        raise DataNotFoundError(f"{names} have no field in common")
+    for name, table in zip(names, tables, strict=True):
+        if lost := [f for f in fields if f not in table.column_names]:
+            raise DataNotFoundError(f"{name} has no {lost}; it has {table.column_names[1:]}")
+    casts: dict[str, Any] = {}
+    for key in fields:
+        types = {
+            n: c.layers[key].type for n, c in zip(names, cards, strict=True) if key in c.layers
+        }
+        if len(set(types.values())) > 1:
+            raise ValueError(f"{key!r} is not the same label in these datasets: {types}")
+        kinds = [table.features[key] for table in tables]
+        if any(kind != kinds[0] for kind in kinds):
+            numbers = all(
+                isinstance(k, datasets.Value) and k.dtype.startswith(("int", "uint", "float"))
+                for k in kinds
+            )
+            if not numbers:
+                raise ValueError(f"{key!r} is stored in different ways: {kinds}")
+            casts[key] = datasets.Value("float64")
+    ready = []
+    for name, table in zip(names, tables, strict=True):
+        table = table.select_columns(["sample_id", *fields])
+        for key, kind in casts.items():
+            table = table.cast_column(key, kind)
+        ready.append(table.add_column("dataset", [name] * len(table)))
+    return datasets.concatenate_datasets(ready)
 
 
 def _load(

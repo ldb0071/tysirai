@@ -435,6 +435,8 @@
   "load_dataset": [
    "name",
    "split",
+   "*parts",
+   "*seed",
    "*registry",
    "*catalogs",
    "*needs",

@@ -89,6 +89,39 @@ To choose the fields, the samples and the parts yourself, write a small YAML fil
 `tysirai.load_dataset("my.yaml", split="train")`. The form is in
 [A protocol of your own](../reference/dataset-cards.md#16-a-protocol-of-your-own).
 
+### 2.1 Several datasets, and random parts
+
+A list of datasets gives one table. `needs` names the fields; without it, the samples have the
+fields that all the datasets have. The column `dataset` says where a sample comes from:
+
+```python
+faces = tysirai.load_dataset(["org/A@v1", "org/B@v1"], split="all", needs=["image", "age"])
+faces.column_names  # ["sample_id", "image", "age", "dataset"]
+```
+
+`parts` divides one dataset, or each dataset of a list, at random:
+
+```python
+data = tysirai.load_dataset(
+    ["org/A@v1", "org/B@v1"],
+    split="all",
+    needs=["image", "age"],
+    parts={"train": 0.8, "test": 0.2},
+    seed=1,
+)
+data["train"], data["test"]
+```
+
+1. The same seed gives the same parts on every computer. The sizes are close to the shares, not
+   equal to them.
+2. A person or a patient that the card of a dataset names is never in two parts. The same person
+   in two datasets is not known: compare the datasets with `tysirai data overlap` (Section 7) for
+   photos that are in both.
+3. A label with the same name and another type, such as a real age and an age group, is an error.
+   With the same type, read the `scheme` of each card: an estimated age is not a known age.
+4. In a training recipe, list the datasets under `train` with the split as text,
+   `all?parts=train:0.8,test:0.2&seed=1&part=train`. These are the same samples.
+
 ## 3. Configuration
 
 ```yaml
