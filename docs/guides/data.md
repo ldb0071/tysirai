@@ -13,6 +13,7 @@ pip install "tysirai[data]"
 tysirai data scan /data/datasets        # or several folders
 tysirai data scan                       # the data_roots of the configuration
 tysirai data list                       # the catalog, the terms, the splits available locally
+tysirai data show tysirai/UTKFace       # one dataset: fields, splits, protocols, local copies
 ```
 
 Every card lists the files of a known copy (a variant) with their relative paths

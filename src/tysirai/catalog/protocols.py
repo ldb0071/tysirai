@@ -32,9 +32,11 @@ __all__ = [
     "PROTOCOLS_FILE",
     "ProtocolFileError",
     "ProtocolSource",
+    "dataset_entries",
     "find_protocol",
     "fold_codes",
     "needed",
+    "read_protocols",
     "test_sets",
     "version_codes",
 ]
@@ -137,6 +139,31 @@ def _entry(entries: dict[str, Any], name: str, path: Path, seen: tuple[str, ...]
     return _merged(inherited, own)
 
 
+def read_protocols(found: Found) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The entries of the `protocols.yaml` of a dataset as they are written, and its fields made
+    from other fields; both are empty when the card has no such file."""
+    card = found.card
+    path = found.catalog / card.short_name / PROTOCOLS_FILE
+    if card.files is None or not path.is_file():
+        return {}, {}
+    data = _yaml(path)
+    if data.get("protocols") != "protocols/1":
+        raise ProtocolFileError(f"{path}: expected protocols: protocols/1")
+    if data.get("dataset") != f"{card.name}@{card.version}":
+        raise ProtocolFileError(
+            f"{path} is of {data.get('dataset')}, not of {card.name}@{card.version}"
+        )
+    return {key: value for key, value in data.items() if "@" in key}, data.get("fields") or {}
+
+
+def dataset_entries(found: Found) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    """The protocols of the `protocols.yaml` of a dataset, each with what it extends, and the
+    fields made from other fields."""
+    path = found.catalog / found.card.short_name / PROTOCOLS_FILE
+    entries, fields = read_protocols(found)
+    return {name: _entry(entries, name, path, ()) for name in entries}, fields
+
+
 def find_protocol(name: str, cards: dict[str, Found]) -> ProtocolSource | None:
     """The protocol `org/dataset/age@v2`, or of `age@v2` when one
     dataset has it. None when no `protocols.yaml` has the name."""
@@ -147,17 +174,9 @@ def find_protocol(name: str, cards: dict[str, Found]) -> ProtocolSource | None:
         path = found.catalog / card.short_name / PROTOCOLS_FILE
         if card.files is None or dataset not in ("", card.name) or not path.is_file():
             continue
-        data = _yaml(path)
-        if data.get("protocols") != "protocols/1":
-            raise ProtocolFileError(f"{path}: expected protocols: protocols/1")
-        if data.get("dataset") != f"{card.name}@{card.version}":
-            raise ProtocolFileError(
-                f"{path} is of {data.get('dataset')}, not of {card.name}@{card.version}"
-            )
-        entries = {key: value for key, value in data.items() if "@" in key}
+        entries, fields = read_protocols(found)
         if short in entries:
             entry = _entry(entries, short, path, ())
-            fields = data.get("fields") or {}
             hits.append(ProtocolSource(found, f"{card.name}/{short}", entry, fields))
         elif dataset:
             raise ProtocolFileError(f"{card.name} has no protocol {short!r}; it has {[*entries]}")

@@ -36,6 +36,21 @@
    "run_ids"
   ],
   "data": [],
+  "data download": [
+   "--alternative",
+   "--json",
+   "--to",
+   "--yes",
+   "name"
+  ],
+  "data extract": [
+   "--alternative",
+   "--from",
+   "--json",
+   "--to",
+   "--yes",
+   "name"
+  ],
   "data list": [
    "--json"
   ],
@@ -56,8 +71,13 @@
   ],
   "data scan": [
    "--json",
+   "--protocol",
    "--verify",
    "paths"
+  ],
+  "data show": [
+   "--json",
+   "name"
   ],
   "describe": [
    "--json",
@@ -212,6 +232,7 @@
    "--json",
    "--n",
    "--out",
+   "--precision",
    "--resume",
    "--shard",
    "--solver",
@@ -251,6 +272,7 @@
    "--stop-after",
    "--track",
    "--trust-code",
+   "--workers",
    "recipe"
   ],
   "ui": [
@@ -276,6 +298,9 @@
    "latest"
   ],
   "GET /api/datasets": [],
+  "GET /api/datasets/{name:path}": [
+   "name"
+  ],
   "GET /api/health": [],
   "GET /api/items/{name:path}": [
    "name"
@@ -390,6 +415,7 @@
    "*registry",
    "*catalogs",
    "*needs",
+   "*missing",
    "*rehash"
   ],
   "sample": [
@@ -404,7 +430,8 @@
    "*resume",
    "*shard",
    "*trust_code",
-   "*progress"
+   "*progress",
+   "*precision"
   ],
   "train": [
    "*args",
@@ -465,6 +492,19 @@
    "*latex",
    "*runs"
   ],
+  "data_download": [
+   "name",
+   "to",
+   "yes",
+   "alternative"
+  ],
+  "data_extract": [
+   "name",
+   "source",
+   "to",
+   "yes",
+   "alternative"
+  ],
   "data_list": [],
   "data_make": [
    "name",
@@ -481,7 +521,11 @@
   ],
   "data_scan": [
    "paths",
-   "verify"
+   "verify",
+   "protocol"
+  ],
+  "data_show": [
+   "name"
   ],
   "describe": [
    "path",
@@ -643,7 +687,8 @@
    "*resume",
    "*shard",
    "*trust_code",
-   "*progress"
+   "*progress",
+   "*precision"
   ],
   "save_design": [
    "document",
@@ -679,6 +724,7 @@
    "*trust_code",
    "*seed",
    "*track",
+   "*workers",
    "*allow_withdrawn",
    "*overrides",
    "*progress"

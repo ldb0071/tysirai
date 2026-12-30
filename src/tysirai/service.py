@@ -899,6 +899,94 @@ def data_list() -> list[dict[str, Any]]:
     return rows
 
 
+def data_show(name: str) -> dict[str, Any]:
+    """One dataset (`org/name@v2`; without a version, the latest): its `fields`, `splits`,
+    `protocols` and `alternatives`, the `copies` that the last scan recorded, the splits that no
+    copy has (`absent`) and the commands that get them (`get`). Reads no file of the data."""
+    from tysirai.catalog.cards import CardError
+    from tysirai.catalog.names import load_names
+    from tysirai.catalog.protocols import ProtocolFileError, dataset_entries
+    from tysirai.catalog.scanner import Registry, ScanError
+    from tysirai.catalog.tiers import CatalogError, find_card
+    from tysirai.eval.protocol import ProtocolError, dataset_protocols
+
+    failed = (CardError, ProtocolError, ProtocolFileError, ScanError, OSError, ValueError)
+    with _raised(failed=failed):
+        try:
+            found = find_card(name)
+        except CatalogError as exc:
+            raise NotFoundError(str(exc)) from exc
+        card, names, registry = found.card, load_names(), Registry()
+        ref = f"{card.name}@{card.version}"
+        entries, made = dataset_entries(found)
+        of_catalog = dataset_protocols(_catalog_protocols().values(), names)
+        absent = [s for s in card.splits if not registry.find(card.name, card.version, s)]
+    others = card.alternatives
+    fields: list[dict[str, Any]] = [
+        {"name": key, "type": kind, "from": "card"} for key, kind in card.samples.media.items()
+    ]
+    for key, layer in card.layers.items():
+        fields.append(
+            {"name": key, "type": layer.type, "from": "card", "sensitive": layer.sensitive}
+        )
+    for key, listed in card.alternative_lists.items():
+        fields.append(
+            {
+                "name": others[key].field,
+                "type": "image",
+                "from": f"alternative {key}",
+                "samples": len(listed.samples),
+            }
+        )
+    for key, about in made.items():
+        fields.append({"name": key, "type": "image", "from": f"field {about.get('from')}"})
+    copies = [
+        {
+            "variant": copy.variant,
+            "root": copy.root,
+            "there": Path(copy.root).is_dir(),
+            "splits_ok": copy.splits_ok,
+            "missing": len(copy.missing),
+            "changed": len(copy.changed),
+            "scanned": copy.scanned,
+        }
+        for copy in registry.copies.values()
+        if copy.name in names.all(card.name) and copy.version == card.version
+    ]
+    here = {c["variant"] for c in copies if c["there"] and not c["missing"] and not c["changed"]}
+    get = []
+    if absent and card.files is not None and card.files.archives:
+        get.append(f"tysirai data download {ref} --to FOLDER")
+    for key, item in others.items():
+        if key not in here and item.archives:
+            get.append(f"tysirai data download {ref} --alternative {key} --to FOLDER")
+    return {
+        "name": ref,
+        "title": card.title,
+        "status": card.governance.status,
+        "license": card.license.name,
+        "allowed_uses": card.governance.allowed_uses,
+        "source": card.acquire.source,
+        "splits": {key: split.size for key, split in card.splits.items()},
+        "fields": fields,
+        "protocols": [
+            *({"name": key, "draft": e.get("status") == "draft"} for key, e in entries.items()),
+            *(
+                {"name": p["name"], "draft": False}
+                for p in of_catalog.get(card.name, [])
+                if names.same_version(ref, p["dataset"])
+            ),
+        ],
+        "alternatives": {
+            key: {"what": item.what, "url": item.url, "here": key in here}
+            for key, item in others.items()
+        },
+        "copies": copies,
+        "absent": absent,
+        "get": get,
+    }
+
+
 # --- evaluation and training --------------------------------------------------------------
 
 
@@ -1747,21 +1835,31 @@ MAX_REPORTED = 200
 """Reported results in one answer of `literature`; the answer gives the total."""
 
 
+def _catalog_protocols() -> dict[str, Any]:
+    """The protocols of the `protocols/` folders of the catalogs, by name: the extra catalogs
+    first, as `load_protocol` searches, so a name is taken from the first."""
+    from tysirai.catalog.source import core_root
+    from tysirai.catalog.tiers import catalog_dirs
+    from tysirai.eval.protocol import Protocol
+
+    protocols: dict[str, Protocol] = {}
+    for each in [*catalog_dirs(core=False), core_root()]:
+        for path in sorted((each / "protocols").glob("*/*.yaml")):
+            protocol = Protocol.load(path)
+            protocols.setdefault(protocol.ref, protocol)
+    return protocols
+
+
 def _items() -> list[dict[str, Any]]:
     """The searchable records of the catalogs: datasets, protocols, boards and board models."""
     from tysirai.catalog.names import load_names
     from tysirai.catalog.source import core_root
-    from tysirai.catalog.tiers import catalog_dirs, list_cards
+    from tysirai.catalog.tiers import list_cards
     from tysirai.eval.protocol import Protocol, dataset_protocols, protocol_path
     from tysirai.runs.leaderboard import load_board
 
     root = core_root()
-    protocols: dict[str, Protocol] = {}
-    # the extra catalogs first, as `load_protocol` searches: a name is taken from the first
-    for each in [*catalog_dirs(core=False), root]:
-        for path in sorted((each / "protocols").glob("*/*.yaml")):
-            protocol = Protocol.load(path)
-            protocols.setdefault(protocol.ref, protocol)
+    protocols = _catalog_protocols()
     specs = [load_board(path) for path in sorted((root / "boards").glob("*.yaml"))]
     boards: dict[str, list[str]] = {}
     for spec in specs:

@@ -660,6 +660,59 @@ def data_list(
     console.print(table)
 
 
+@data_app.command("show")
+def data_show(
+    name: Annotated[str, typer.Argument(help="Dataset, e.g. tysirai/UTKFace@v2.")],
+    as_json: Annotated[bool, typer.Option("--json", help="Machine-readable output.")] = False,
+) -> None:
+    """Show one dataset: its fields, splits and protocols, and what is on this computer."""
+    try:
+        about = service.data_show(name)
+    except ServiceError as exc:
+        _fail(exc)
+    if as_json:
+        typer.echo(json.dumps(about, indent=2))
+        return
+
+    def section(title: str, rows: list[tuple[str, str]]) -> None:
+        if rows:
+            console.print(f"\n[bold]{title}[/]")
+            width = max(len(left) for left, _ in rows)
+            for left, right in rows:
+                line = f"  {left.ljust(width)}  {right}".rstrip()
+                console.print(escape(line), soft_wrap=True)
+
+    def origin(field: dict[str, Any]) -> str:
+        kind, _, source = field["from"].partition(" ")
+        if kind == "field":
+            return f"made from {source}, in a protocol"
+        if kind == "alternative":
+            return (
+                f"{field['type']}, not from the authors ({source}), "
+                f"for {field['samples']:,} samples"
+            )
+        return field["type"] + (", sensitive" if field.get("sensitive") else "")
+
+    console.print(f"[bold]{escape(about['name'])}[/]  {escape(about['title'])}", soft_wrap=True)
+    if about["status"] != "active":
+        console.print(f"[bold red]{escape(about['status'])}[/]")
+    console.print(f"license: {escape(about['license'])}", soft_wrap=True)
+    section("Fields", [(f["name"], origin(f)) for f in about["fields"]])
+    section("Splits", [(k, f"{size:,} samples") for k, size in about["splits"].items()])
+    section("Protocols", [(p["name"], "draft" if p["draft"] else "") for p in about["protocols"]])
+    copies = []
+    for copy in about["copies"]:
+        bad = [f"{copy[k]} {k}" for k in ("missing", "changed") if copy[k]]
+        state = ", ".join(bad) or "complete"
+        copies.append((copy["variant"], f"{copy['root']}  {state if copy['there'] else 'gone'}"))
+    section("On this computer, at the last scan", copies or [("nothing", "")])
+    if about["absent"]:
+        console.print(f"  splits without a copy: {escape(', '.join(about['absent']))}")
+        console.print(f"  official page: {escape(about['source'])}", soft_wrap=True)
+    for command in about["get"]:
+        console.print(f"  to get it: {escape(command)}", soft_wrap=True)
+
+
 def _overrides(set_args: list[str] | None) -> dict[str, Any]:
     """`--set NODE.ARG=VALUE` options as `{"node.arg": value}`; the value is read as JSON when
     it parses (true, 3, [1, 2]), else as text."""

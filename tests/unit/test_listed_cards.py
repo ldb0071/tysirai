@@ -422,6 +422,45 @@ def test_the_images_of_an_alternative(catalog: Path, tmp_path: Path) -> None:
         resolve_split("lab/Toy@v2", "all", needs=needs, missing="drop")
 
 
+def test_show_one_dataset(catalog: Path, tmp_path: Path) -> None:
+    item = make_crops(catalog, tmp_path)
+    archive = {"url": "https://example.net/c.zip", "size": 1, "sha256": "0" * 64}
+    item |= {"archives": {"c.zip": archive}}
+    make_card(catalog, alternatives={"cropped": item})
+    file = catalog / "Toy/protocols.yaml"
+    data = yaml.safe_load(file.read_text(encoding="utf-8"))
+    with pytest.raises(service.ServiceError, match="loop@v1"):
+        service.data_show("lab/Toy")
+    del data["loop@v1"]
+    data["fields"] = {"face": {"from": "image", "graph": "g.json", "output": "faces"}}
+    data["whole@v1"]["status"] = "draft"
+    write(file, data)
+
+    about = service.data_show("lab/Toy")
+    assert (about["name"], about["splits"]) == ("lab/Toy@v2", {"all": 6})
+    assert {f["name"]: f["from"] for f in about["fields"]} == {
+        "image": "card",
+        "age": "card",
+        "gender": "card",
+        "image_cropped": "alternative cropped",
+        "face": "field image",
+    }
+    assert [p["name"] for p in about["protocols"] if p["draft"]] == ["whole@v1"]
+    assert (about["copies"], about["absent"]) == ([], ["all"])
+    get = "tysirai data download lab/Toy@v2 --alternative cropped --to FOLDER"
+    assert about["get"] == [get]  # the card itself has no archives
+
+    service.data_scan([tmp_path / "data"])
+    about = service.data_show("lab/Toy@v2")
+    assert {c["variant"]: c["there"] for c in about["copies"]} == {"files": True, "cropped": True}
+    assert (about["absent"], about["get"]) == ([], [])
+    shown = CliRunner().invoke(app, ["data", "show", "lab/Toy@v2"])
+    assert shown.exit_code == 0 and "for 5 samples" in shown.output
+    assert not any(Path(name).stem in shown.output for name in FILES)  # the names are hidden
+    with pytest.raises(service.NotFoundError):
+        service.data_show("lab/Absent@v1")
+
+
 def test_a_fault_in_an_alternative(catalog: Path, tmp_path: Path) -> None:
     item = make_crops(catalog, tmp_path)
     for change, message in (

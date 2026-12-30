@@ -29,6 +29,7 @@ command. Exit codes: 0 success, 1 invalid graph or model, 2 usage error.
 | `tysirai data extract NAME --from DOWNLOAD` | Show what the archives give in the folder tree of the card (`files.yaml`); `--yes` writes it, into `--to FOLDER` or beside the archives. `--alternative` takes the archives of an alternative. No file is replaced or deleted. | [Dataset cards](dataset-cards.md) |
 | `tysirai data make NAME --from DOWNLOAD --out FOLDER` | Write a dataset from its official files, when its card has a maker, check the result and record it. | [Dataset cards](dataset-cards.md) |
 | `tysirai data list` | List the datasets of the catalogs, their terms, and the splits available locally. | [Datasets](../guides/data.md) |
+| `tysirai data show NAME` | Show one dataset: its fields, splits and protocols, what the last scan found on this computer, and how to get what is missing. Reads no file of the data. | [Datasets](../guides/data.md) |
 | `tysirai catalog status` | Show the catalog setting, the version in use and the latest version. | [Datasets](../guides/data.md) |
 | `tysirai catalog refresh` | Fetch the latest version of the catalog (or the pinned one) and use it. | [Datasets](../guides/data.md) |
 | `tysirai evaluate MODEL --protocol P` | Evaluate a model on a protocol; the run is written to the run store, or reused. `--shard I/N` makes one shard of the run, for one GPU each. `--check` only checks that the evaluation can run. `--samples FOLDER` scores the samples of `tysirai sample` on a generation protocol. | [Evaluation and runs](../guides/evaluation.md) |
