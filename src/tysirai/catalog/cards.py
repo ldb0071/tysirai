@@ -48,7 +48,7 @@ from pydantic import (
     model_validator,
 )
 
-from tysirai.catalog.listed import TREE_FILE, Alternative, DatasetFiles, EarlierVersion, Listed, read_listed
+from tysirai.catalog.listed import TREE_FILE, Alternative, DatasetFiles, EarlierVersion, Listed, read_alternative, read_listed
 from tysirai.core.schema import load_yaml
 from tysirai.hosts.integrity import IntegrityError, check_relative
 from tysirai.hosts.names import RefError, check_version, parse_ref
@@ -654,6 +654,8 @@ class DatasetCard(_Strict):
     _clusters: ClusterList | None = PrivateAttr(default=None)
     _overlap_reports: list[Path] = PrivateAttr(default_factory=list)
     _listed: Listed | None = PrivateAttr(default=None)
+    _others: dict[str, Listed] = PrivateAttr(default_factory=dict)
+    _media: dict[str, str] | None = PrivateAttr(default=None)
 
     @model_serializer(mode="wrap")
     def _without_no_files(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
@@ -695,6 +697,13 @@ class DatasetCard(_Strict):
         elif self.sha256 or self.same_samples:
             problems.append("sha256 and same_samples: only in a card of the format 3")
         fields = set(self.samples.media) | set(self.layers)
+        taken_names = [*fields, *(a.field for a in self.alternatives.values() if a.field)]
+        if len(set(taken_names)) != len(taken_names):
+            problems.append("alternatives: a field has the name of another one")
+        if "files" in self.alternatives:
+            problems.append("alternatives: files is the name of the official copy")
+        if self.files is None and any(a.files for a in self.alternatives.values()):
+            problems.append("alternatives: field and files need a card of the format 3")
         for key, variant in self.variants.items():
             unknown = sorted(set(variant.splits) - set(self.splits))
             if unknown:
@@ -767,15 +776,31 @@ class DatasetCard(_Strict):
         """The tree and the list of a card of the format 3, read by `load`."""
         return self._listed
 
+    @property
+    def alternative_lists(self) -> dict[str, Listed]:
+        """The tree and the list of each alternative with images, read by `load`."""
+        return self._others
+
+    @property
+    def media(self) -> dict[str, str]:
+        """The media that a copy gives: `samples.media`, or the field of an alternative."""
+        return self.samples.media if self._media is None else self._media
+
     def with_copy(self, key: str, files: dict[str, str], splits: dict[str, list[str]]) -> Self:
         """This card of the format 3 with the files found on the disk (path to SHA-256) as its
-        variant `key`, so they are read like those of any card."""
+        variant `key`, so they are read like those of any card. `key` can be an alternative,
+        whose images are then in place of the media of the card."""
         assert self.files is not None
-        fields = [*self.samples.media, *self.layers]
+        media = dict(self.samples.media)
+        if key in self.alternatives:
+            media = {str(self.alternatives[key].field): "image"}
+        fields = [*media, *self.layers]
         variant = Variant(
             format=self.files.format, columns={f: f for f in fields}, files=files, splits=splits
         )
-        return self.model_copy(update={"variants": {key: variant}})
+        card = self.model_copy(update={"variants": {key: variant}})
+        card._media = media
+        return card
 
     @property
     def overlap_reports(self) -> list[Path]:
@@ -831,6 +856,13 @@ class DatasetCard(_Strict):
         card = cls.parse(data, source=str(path), folder=path.parent)
         if card.files is not None:
             card._listed = _read_files(card, path)
+            hidden = card.files.names == "hidden"
+            for key, item in card.alternatives.items():
+                if item.files is not None:
+                    try:
+                        card._others[key] = read_alternative(key, item, hidden, path.parent)
+                    except (OSError, EOFError, ValueError) as exc:
+                        raise CardError([f"alternatives.{key}: {exc}"], str(path)) from None
         card._overlap_reports = sorted((path.parent / OVERLAP_FOLDER).glob("*.json"))
         listed = path.with_name(CLUSTER_FILE)
         if listed.is_file():

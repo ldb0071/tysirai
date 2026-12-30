@@ -696,13 +696,21 @@ def _scan_protocol(roots: Sequence[Path], name: str, verify: bool) -> dict[str, 
     source = find_protocol(name, list_cards())
     if source is None:
         raise UsageError(f"no protocols.yaml of a dataset has {name!r}, e.g. org/dataset/age@v2")
+    card = source.found.card
+    media = set((source.entry.get("inputs") or {}).values())
+    if used := media & {a.field for a in card.alternatives.values()}:
+        # shortcut: only the official files are checked by protocol
+        raise UsageError(
+            f"{source.name} reads {', '.join(map(str, used))}: scan without --protocol"
+        )
+    assert card.listed is not None
     sets = needed(source)
     want = frozenset[str]().union(*sets.values())
     registry = None if verify else Registry()
     copies = []
-    for card, folder in listed_folders(list(roots), [source.found.card]):
+    for _, listed, folder in listed_folders(list(roots), [(card, card.listed)]):
         # shortcut: nothing is recorded, so a new copy is hashed again by the next scan
-        copy, found = check_listed(card, folder, registry, want)
+        copy, found = check_listed(card, listed, folder, registry, want)
         if found:
             tests = {k: {"needed": len(v), "found": len(v & found)} for k, v in sets.items()}
             copies.append(
@@ -810,16 +818,24 @@ def data_download(
 
 
 def data_extract(
-    name: str, source: Path, to: Path | None = None, yes: bool = False
+    name: str,
+    source: Path,
+    to: Path | None = None,
+    yes: bool = False,
+    alternative: str | None = None,
 ) -> dict[str, Any]:
     """The files that the archives in `source` would give in the folder `to` (default:
-    `source`), by the `files.yaml` of the card; with `yes` they are written."""
+    `source`), by the `files.yaml` of the card; with `yes` they are written. `alternative` takes
+    the archives of an alternative of the card."""
     from tysirai.data import archives
 
     _check_bool("yes", yes)
     with _archive_errors():
         target = Path(source if to is None else to)
-        plan = archives.plan_extract(archives.read(name), Path(source), target)
+        release = archives.read(name)
+        if alternative is not None:
+            release = release.alternative(alternative)
+        plan = archives.plan_extract(release, Path(source), target)
         if yes:
             archives.extract(plan)
     files = {

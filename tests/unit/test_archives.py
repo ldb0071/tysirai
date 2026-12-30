@@ -134,6 +134,8 @@ def test_an_alternative_is_only_used_by_name(tmp_path: Path, web: dict[str, byte
     shown = CliRunner().invoke(app, args)
     assert shown.exit_code == 0 and "Not the official files" in shown.output
     assert written(to) == {"crops.zip": other}
+    made = service.data_extract(name, to, tmp_path / "out", yes=True, alternative="cropped")
+    assert made["done"] and written(tmp_path / "out") == {"y": b"2"}
     with pytest.raises(service.ServiceError, match="has no alternative 'small'; it has: cropped"):
         service.data_download(name, to, alternative="small")
     with pytest.raises(service.ServiceError, match="no addresses"):

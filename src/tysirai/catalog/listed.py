@@ -54,6 +54,18 @@ class Archive(_Strict):
     sha256: Sha256
 
 
+class AlternativeFiles(_Strict):
+    """How the files of an alternative are recognized and which sample each belongs to."""
+
+    list: NonEmpty
+    """Like the list of the card, relative to it, with one more column: `sample`, the code of the
+    file of the card that shows the same sample, empty when there is none."""
+    sha256: Sha256
+    """Of the list, which is not in the `sha256` section of the card."""
+    tree: tuple[NonEmpty, ...] = Field(min_length=1)
+    """Path patterns, as in `files.yaml`."""
+
+
 class Alternative(_Strict):
     """Data of the dataset from somebody other than its authors (`alternatives` of a card), such
     as a copy of files that the official page no longer has. It is never used in place of the
@@ -75,6 +87,18 @@ class Alternative(_Strict):
     archives: dict[NonEmpty, Archive] = Field(default_factory=dict)
     """By file name, for `tysirai data download --alternative`; none when only the page is known."""
     checked: dt.date
+    field: NonEmpty | None = None
+    """The name of its images as a medium of the samples, for example `image_cropped`."""
+    files: AlternativeFiles | None = None
+
+    @model_validator(mode="after")
+    def _check(self) -> Alternative:
+        if (self.field is None) != (self.files is None):
+            raise ValueError("field and files are given together")
+        if self.files is not None:
+            for path in (self.files.list, *self.files.tree):
+                check_relative(path)
+        return self
 
 
 class EarlierVersion(_Strict):
@@ -157,8 +181,13 @@ class Listed:
     """Code of each file to its size."""
     splits: dict[str, frozenset[str]]
     """Split to the codes of its files."""
-    patterns: list[tuple[int, re.Pattern[str]]] = field(default_factory=list)
+    patterns: list[tuple[int, re.Pattern[str]]]
     """Of each place of the tree: the number of parts of the path, and its pattern."""
+    hidden: bool
+    key: str = "files"
+    """The variant name of a copy: `files`, or the name of the alternative."""
+    samples: dict[str, str] = field(default_factory=dict)
+    """Of an alternative: code of each file to the code of the file of the card with its sample."""
 
     def fits(self, path: str) -> bool:
         """Whether a path, relative to the folder of the copy, is a place of the tree."""
@@ -239,7 +268,9 @@ def read_listed(files: DatasetFiles, folder: Path, card: str, splits: dict[str, 
         raise ValueError(f"{TREE_FILE}: no tree")
     for entry in tree:
         check_relative(entry.path)
-    names, sizes, by_split = _read_list(files, folder, list(splits))
+    names, sizes, by_split, _ = _read_list(
+        folder / files.list, files.names == "hidden", list(splits)
+    )
     if files.format == "image-folder":  # one sample per file
         for split, size in splits.items():
             if len(by_split[split]) != size:
@@ -248,9 +279,27 @@ def read_listed(files: DatasetFiles, folder: Path, card: str, splits: dict[str, 
                     f"the card says {size}"
                 )
     return Listed(
-        tree, names, sizes, {k: frozenset(v) for k, v in by_split.items()},
-        [(entry.path.count("/") + 1, name_pattern(entry.path)) for entry in tree],
+        tree, names, sizes, {k: frozenset(v) for k, v in by_split.items()}, _patterns(tree),
+        files.names == "hidden",
     )  # fmt: skip
+
+
+def read_alternative(key: str, item: Alternative, hidden: bool, folder: Path) -> Listed:
+    """The tree and the list of an alternative with images; `hidden` is for the names of the card.
+    Raises `ValueError` or `OSError`."""
+    assert item.files is not None
+    path = folder / item.files.list
+    if hashlib.sha256(path.read_bytes()).hexdigest() != item.files.sha256:
+        raise ValueError(f"{item.files.list} does not match its SHA-256")
+    whole = f"alternative {key}"
+    names, sizes, by_split, samples = _read_list(path, hidden, [whole], linked=True)
+    tree = [TreeEntry(path=p, field=item.field) for p in item.files.tree]
+    codes = {whole: frozenset(by_split[whole])}
+    return Listed(tree, names, sizes, codes, _patterns(tree), hidden, key, samples)
+
+
+def _patterns(tree: list[TreeEntry]) -> list[tuple[int, re.Pattern[str]]]:
+    return [(entry.path.count("/") + 1, name_pattern(entry.path)) for entry in tree]
 
 
 def read_table(path: Path) -> tuple[list[str], list[list[str]]]:
@@ -265,22 +314,26 @@ def read_table(path: Path) -> tuple[list[str], list[list[str]]]:
 
 
 def _read_list(
-    files: DatasetFiles, folder: Path, splits: list[str]
-) -> tuple[dict[str, str], dict[str, int], dict[str, set[str]]]:
-    header, lines = read_table(folder / files.list)
-    hidden = files.names == "hidden"
-    columns = frozenset(header) - {"split"}
+    path: Path, hidden: bool, splits: list[str], linked: bool = False
+) -> tuple[dict[str, str], dict[str, int], dict[str, set[str]], dict[str, str]]:
+    """Of a list: code to name, code to size, split to codes, and code to `sample` if `linked`."""
+    header, lines = read_table(path)
+    if linked != ("sample" in header):
+        raise ValueError(f"{path.name}: the column sample is for the list of an alternative")
+    columns = frozenset(header) - {"split", "sample"}
     if columns not in _COLUMNS or len(set(header)) != len(header) or ("code" in columns) != hidden:
         want = "size, code" if hidden else "path, size, sha256"
-        raise ValueError(f"{files.list}: expected the columns {want}, and split if needed")
+        raise ValueError(f"{path.name}: expected the columns {want}, and split if needed")
     if "split" not in header and len(splits) != 1:
-        raise ValueError(f"{files.list}: a card with several splits needs the column split")
+        raise ValueError(f"{path.name}: a card with several splits needs the column split")
     names: dict[str, str] = {}
     sizes: dict[str, int] = {}
+    samples: dict[str, str] = {}
+    seen: set[str] = set()
     by_split: dict[str, set[str]] = {s: set() for s in splits}
     for number, line in enumerate(lines, start=2):
         row = dict(zip(header, line, strict=True))
-        where = f"{files.list}: line {number}"
+        where = f"{path.name}: line {number}"
         if not _SHA256.fullmatch(row["code" if hidden else "sha256"]) or not row["size"].isdigit():
             raise ValueError(f"{where}: not a size and a SHA-256")
         if hidden:
@@ -293,9 +346,14 @@ def _read_list(
             raise ValueError(f"{where}: the file is listed twice")
         names[code] = name
         sizes[code] = int(row["size"])
+        if sample := row.get("sample"):
+            if sample in seen:
+                raise ValueError(f"{where}: another file has the same sample")
+            seen.add(sample)
+            samples[code] = sample
         split = row.get("split", splits[0])
         if split and split not in by_split:
             raise ValueError(f"{where}: the card has no split {split!r}")
         if split:  # a file of no split, such as a file of labels, has an empty one
             by_split[split].add(code)
-    return names, sizes, by_split
+    return names, sizes, by_split, samples

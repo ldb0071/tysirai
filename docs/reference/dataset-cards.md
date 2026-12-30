@@ -566,3 +566,28 @@ sha256:                               # the files beside the card that belong to
    same_samples:
      v1: {splits: age/name-5splits@v1}
    ```
+8. An alternative (Section 14) with `field` and `files` can be read. Its list has one more column,
+   `sample`: the code of the file of the card that shows the same sample, empty when there is none.
+
+   ```yaml
+   alternatives:
+     cropped:
+       # what, url, by, archives, ... as in Section 14
+       field: image_cropped
+       files:
+         list: manifests/cropped.tsv.gz
+         sha256: 77ab...
+         tree: ["Crops/{age}_*.chip.jpg"]
+   ```
+
+   ```bash
+   tysirai data download org/name@v2 --alternative cropped --to downloads --yes
+   tysirai data extract org/name@v2 --alternative cropped --from downloads --to data/name --yes
+   tysirai data scan data/name
+   ```
+
+   `load_dataset("org/name@v2", split="all", needs=["image_cropped"], missing="drop")` gives these
+   images in place of the official ones, with the ids and the labels of the official files, which
+   must be on the disk too. `missing="drop"` leaves out the samples without such an image; they are
+   an error otherwise. A protocol writes `inputs: {images: image_cropped}` and
+   `data: {missing: drop}`, and its run says how many samples were left out.

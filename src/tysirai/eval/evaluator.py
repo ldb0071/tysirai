@@ -222,7 +222,7 @@ def _predict_answers(
 ) -> list[str]:
     """One answer per question of a VQA batch: each model input gets its media, the images as
     a list of tensors (sizes differ), the `text` media as a list of strings."""
-    kinds = card.samples.media
+    kinds = card.media
     inputs: dict[str, Any] = {}
     for name, media in protocol.inputs.items():
         if kinds.get(media) == "text":
@@ -844,7 +844,9 @@ def _leak_check(
         rule = tested.samples.id
         if known is None:
             return None
-        return any(rule.format(path=rel) in known for src in srcs for rel in src.files)
+        return any(
+            rule.format(path=src.sample_of(rel)) in known for src in srcs for rel in src.files
+        )
 
     reasons = []
     local, record = _trained_on(model), _training_record(model) or {}
@@ -1223,6 +1225,10 @@ def evaluate(
     store = store if store is not None else RunStore()
     sources = resolve_sources(protocol, registry, catalogs)
     _check_arrays(model, protocol, sources, say)  # also before a stored run is given again
+    for entry, srcs in sources:
+        if left_out := sum(src.left_out for src in srcs):
+            what = ", ".join(sorted(protocol.media))
+            say(f"{entry.name}: {left_out} samples have no {what} and are left out")
     names = known_names()  # read once, so that every check of this run knows the same names
     for _, srcs in sources:
         card = srcs[0].card
@@ -1335,6 +1341,7 @@ def resolve_sources(
                 registry=registry,
                 catalogs=catalogs,
                 needs=protocol.media | protocol.layers,
+                missing=entry.missing or "error",
             )
             for split in entry.splits
         ]

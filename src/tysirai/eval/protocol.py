@@ -326,6 +326,9 @@ class DatasetEntry(_Strict):
     numeric metrics."""
     trials: Trials | None = None
     """Verification metrics: the trials scored on this dataset."""
+    missing: Literal["drop"] | None = None
+    """`drop`: the samples without the images of an alternative of the card are left out; without
+    it they are an error."""
 
     @model_validator(mode="after")
     def _pinned(self) -> DatasetEntry:
@@ -714,6 +717,8 @@ class Protocol(_Strict):
                 del entry["benchmark"]
             if entry["fold"] is None:  # added to the entries after tysirai 0.1.6
                 del entry["fold"]
+            if entry["missing"] is None:  # added to the entries after tysirai 0.1.9
+                del entry["missing"]
             if entry["trials"] is None:  # added to the entries after tysirai 0.1.0
                 del entry["trials"]
         return data
@@ -734,7 +739,8 @@ class Protocol(_Strict):
                 problems.extend(f"{entry.name}: {p}" for p in _benchmark_problems(entry))
             for layer in sorted(self.layers - set(card.layers)):
                 problems.append(f"{entry.name}: {card.name} has no layer {layer!r}")
-            missing = sorted(self.media - set(card.samples.media))
+            others = {a.field for a in card.alternatives.values()}
+            missing = sorted(self.media - set(card.samples.media) - others)
             if missing:
                 problems.append(f"{entry.name}: {card.name} has no media {missing}")
         return problems
@@ -1124,8 +1130,9 @@ def _of_dataset(source: ProtocolSource) -> Protocol:
     ref = source.name
     problems = [f"unknown field {key!r}" for key in sorted(set(entry) - _ENTRY_FIELDS)]
     sets = test_sets(source)
-    if entry.pop("data").get("missing", "error") != "error":
-        problems.append("data.missing: only error is supported yet")
+    missing = entry.pop("data").get("missing", "error")
+    if missing not in ("error", "drop"):
+        problems.append("data.missing: only error and drop are supported yet")
     score = dict(entry.pop("score", None) or {})
     if score.pop("folds", "mean") != "mean":
         problems.append("score.folds: only mean is supported yet")
@@ -1158,7 +1165,7 @@ def _of_dataset(source: ProtocolSource) -> Protocol:
             "groups": {"test": {"title": "Test sets"}},
             "datasets": [
                 {"name": key, "dataset": f"{card.name}@{card.version}", "split": splits,
-                 "group": "test"}
+                 "group": "test", "missing": None if missing == "error" else missing}
                 for key, splits in sets.items()
             ],
         },

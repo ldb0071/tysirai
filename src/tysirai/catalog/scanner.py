@@ -36,7 +36,7 @@ from typing import Any
 from filelock import FileLock
 
 from tysirai.catalog.cards import DatasetCard, Variant
-from tysirai.catalog.listed import file_code
+from tysirai.catalog.listed import Listed, file_code
 from tysirai.hosts.config import home
 from tysirai.hosts.integrity import sha256_file
 
@@ -274,16 +274,17 @@ def check_copy(
 
 def check_listed(
     card: DatasetCard,
+    listed: Listed,
     root: Path,
     registry: Registry | None = None,
     only: frozenset[str] | None = None,
 ) -> tuple[Copy, set[str]]:
-    """Check the files under `root` against the list of a card of the format 3; `only` are the
-    codes of the files that are needed. Also returns the codes found."""
-    assert card.files is not None and card.listed is not None
-    listed, hidden = card.listed, card.files.names == "hidden"
+    """Check the files under `root` against `listed`, the list of a card of the format 3 or of one
+    of its alternatives; `only` are the codes of the files that are needed. Also returns the codes
+    found."""
+    hidden = listed.hidden
     want = frozenset(listed.names) if only is None else only
-    copy = Copy(card.name, card.version, LISTED, str(root))
+    copy = Copy(card.name, card.version, listed.key, str(root))
     paths = list(listed.found(root))
     if not hidden:
         known = set(listed.names.values())
@@ -329,7 +330,12 @@ def scan(
     file matches its SHA-256: file names such as `data/test-00000-of-00001.parquet` are shared
     by many datasets, so a name alone does not identify a copy.
     """
-    trees = [card for card in cards if card.listed is not None]
+    trees = [
+        (card, listed)
+        for card in cards
+        if card.listed is not None
+        for listed in (card.listed, *card.alternative_lists.values())
+    ]
     by_name: dict[str, list[tuple[DatasetCard, str, Variant, str]]] = defaultdict(list)
     for card in cards:
         for key, variant in card.variants.items():
@@ -352,8 +358,8 @@ def scan(
                         base,
                     )
     copies = []
-    for card, base in listed_folders(roots, trees):
-        copy, found = check_listed(card, base, None if verify else registry)
+    for card, listed, base in listed_folders(roots, trees):
+        copy, found = check_listed(card, listed, base, None if verify else registry)
         if found:
             copies.append(copy)
     for card, key, variant, base in candidates.values():
@@ -364,19 +370,18 @@ def scan(
 
 
 def listed_folders(
-    roots: list[Path], cards: list[DatasetCard]
-) -> list[tuple[DatasetCard, Path]]:
-    """The folders under `roots` with files at the places of the tree of a card of the format 3."""
-    if not cards:
+    roots: list[Path], trees: list[tuple[DatasetCard, Listed]]
+) -> list[tuple[DatasetCard, Listed, Path]]:
+    """The folders under `roots` with files at the places of one of the `trees`."""
+    if not trees:
         return []
-    out: dict[tuple[str, str, Path], tuple[DatasetCard, Path]] = {}
+    out: dict[tuple[str, str, str, Path], tuple[DatasetCard, Listed, Path]] = {}
     for root in [Path(r).resolve() for r in roots]:
         for folder, _dirs, names in os.walk(root, onerror=_raise):
             for path in (Path(folder) / name for name in names):
-                for card in cards:
-                    assert card.listed is not None
-                    if (base := card.listed.folder_of(path)) is not None:
-                        out[(card.name, card.version, base)] = (card, base)
+                for card, listed in trees:
+                    if (base := listed.folder_of(path)) is not None:
+                        out[(card.name, card.version, listed.key, base)] = (card, listed, base)
     return list(out.values())
 
 

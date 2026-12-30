@@ -619,12 +619,16 @@ def data_extract(
     to: Annotated[
         Path | None, typer.Option("--to", help="Folder to write into (default: that of --from).")
     ] = None,
+    alternative: Annotated[
+        str | None,
+        typer.Option("--alternative", help="The archives of an alternative of the card."),
+    ] = None,
     yes: Annotated[bool, _YES] = False,
     as_json: Annotated[bool, typer.Option("--json", help="Machine-readable output.")] = False,
 ) -> None:
     """Extract the archives of a dataset into the folder tree of its card; replace nothing."""
     try:
-        result = service.data_extract(name, source, to, yes)
+        result = service.data_extract(name, source, to, yes, alternative)
     except ServiceError as exc:
         _fail(exc)
     _show_archives(result, "extract", as_json)

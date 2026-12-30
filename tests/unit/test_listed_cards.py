@@ -364,7 +364,78 @@ def test_load_dataset(catalog: Path, tmp_path: Path) -> None:
     assert len(data) == 6
 
 
-def test_the_protocol_of_an_evaluation(catalog: Path) -> None:
+def make_crops(catalog: Path, tmp_path: Path) -> dict[str, Any]:
+    """The alternative `cropped`: crops of all samples but the last, and one of no sample."""
+    crops = {f"Crops/{Path(p).name}": b"crop of " + FILES[p] for p in list(FILES)[:-1]}
+    codes = {name: file_code(name, sha(data)) for name, data in crops.items()}
+    rows = [
+        f"{len(crops[name])}\t{codes[name]}\t{code(path)}"
+        for name, path in zip(crops, FILES, strict=False)
+    ]
+    crops["Crops/77_0_y.jpg"] = b"of nobody"
+    rows.append(f"9\t{file_code('Crops/77_0_y.jpg', sha(b'of nobody'))}\t")
+    listed = write(catalog / "Toy/manifests/cropped.tsv", "\n".join(["size\tcode\tsample", *rows]))
+    for name, data in crops.items():
+        write(tmp_path / "data/crops" / name, data)
+    files = {"list": "manifests/cropped.tsv", "sha256": listed, "tree": ["Crops/{age}_*"]}
+    return {
+        "what": "crops",
+        "url": "https://example.net",
+        "by": "somebody",
+        "same_as_official": "unknown",
+        "checked": "2026-12-30",
+        "field": "image_cropped",
+        "files": files,
+    }
+
+
+def test_the_images_of_an_alternative(catalog: Path, tmp_path: Path) -> None:
+    make_card(catalog, alternatives={"cropped": make_crops(catalog, tmp_path)})
+    copies = {c["variant"]: c for c in service.data_scan([tmp_path / "data"])["copies"]}
+    assert copies["cropped"]["splits_ok"] == ["alternative cropped"]
+    assert copies["cropped"]["root"] == str((tmp_path / "data/crops").resolve())
+
+    assert list(resolve_split("lab/Toy@v2", "all").files) == sorted(FILES)  # never by itself
+    needs, last = ["image_cropped", "age"], list(FILES)[-1]
+    with pytest.raises(DataNotFoundError, match=r"1 of the 6 samples .* have no 'image_cropped'"):
+        resolve_split("lab/Toy@v2", "all", needs=needs)
+    source = resolve_split("lab/Toy@v2", "all", needs=needs, missing="drop")
+    assert (source.size, source.left_out, source.copy.variant) == (5, 1, "cropped")
+    samples = [source.sample_of(rel) for rel in source.files]
+    assert samples == sorted(set(FILES) - {last})
+    assert source.card.model_dump() == DatasetCard.load(catalog / "Toy").model_dump()
+    assert source.ids_of("lab/Toy@v2", "all") == set(FILES)  # the leak check knows the samples
+    fold = resolve_split("lab/Toy@v2", "age/toy@v1#1", needs=needs)  # it has every crop
+    assert (fold.size, fold.left_out) == (1, 0)
+    with pytest.raises(DataNotFoundError, match="not of several"):
+        resolve_split("lab/Toy@v2", "all", needs=["image", "image_cropped"], missing="drop")
+
+    pytest.importorskip("datasets")
+    data = load_dataset("lab/Toy@v2", split="all", needs=needs, missing="drop")
+    assert data.column_names == ["sample_id", "image_cropped", "age", "gender"]
+    row = data.remove_columns("image_cropped")[0]
+    assert row == {"sample_id": "part1/20_0_x0.jpg", "age": 20, "gender": "a"}
+
+    (tmp_path / "data/crops/Crops/20_0_x0.jpg").unlink()
+    service.data_scan([tmp_path / "data"])
+    with pytest.raises(DataNotFoundError, match=r"\(4 of 5\)\. Run: tysirai data download"):
+        resolve_split("lab/Toy@v2", "all", needs=needs, missing="drop")
+
+
+def test_a_fault_in_an_alternative(catalog: Path, tmp_path: Path) -> None:
+    item = make_crops(catalog, tmp_path)
+    for change, message in (
+        ({"field": "age"}, "name of another one"),
+        ({"files": None}, "given together"),
+        ({"files": item["files"] | {"sha256": "0" * 64}}, "does not match its SHA-256"),
+        ({"files": item["files"] | {"list": "manifests/release.tsv.gz"}}, "SHA-256"),
+    ):
+        folder = make_card(catalog, alternatives={"cropped": item | change})
+        with pytest.raises(CardError, match=message):
+            DatasetCard.load(folder)
+
+
+def test_the_protocol_of_an_evaluation(catalog: Path, tmp_path: Path) -> None:
     file = catalog / "Toy/protocols.yaml"
     data = yaml.safe_load(file.read_text(encoding="utf-8"))
     face = {"from": "image", "graph": "face.json", "output": "faces", "when": "once"}
@@ -381,6 +452,8 @@ def test_the_protocol_of_an_evaluation(catalog: Path) -> None:
     }
     data["age@v1"] |= entry
     data["photo@v1"] = {"extends": "age@v1", "inputs": {"images": "image"}}
+    crop = {"extends": "age@v1", "inputs": {"images": "image_cropped"}, "data": {"missing": "drop"}}
+    data["crop@v1"] = crop
     data["odd@v1"] = {"extends": "age@v1", "colour": "red"}
     write(file, data | {"fields": {"face": face}})
     write(catalog / "Toy/face.json", "{}")
@@ -397,6 +470,14 @@ def test_the_protocol_of_an_evaluation(catalog: Path) -> None:
     ]
     assert protocol.check_datasets() == []
     assert load_protocol("photo@v1").prefix is None
+    assert "missing" not in protocol.identity()["datasets"][0]
+    cropped = load_protocol("crop@v1")
+    assert [d.missing for d in cropped.datasets] == ["drop", "drop"] and cropped.prefix is None
+    assert "has no media ['image_cropped']" in cropped.check_datasets()[0]
+    make_card(catalog, alternatives={"cropped": make_crops(catalog, tmp_path)})
+    assert cropped.check_datasets() == []
+    with pytest.raises(UsageError, match="scan without --protocol"):
+        service.data_scan([tmp_path / "data"], protocol="crop@v1")
     with pytest.raises(ProtocolError, match="unknown field 'colour'"):
         load_protocol("odd@v1")
     with pytest.raises(ProtocolError, match="not found"):

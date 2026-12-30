@@ -187,7 +187,13 @@ def score_file(
     for entry in protocol.datasets:
         srcs = [
             resolve_split(  # the predictions are given: the media are not read
-                entry.dataset, s, registry=registry, catalogs=listed, needs=protocol.layers
+                entry.dataset,
+                s,
+                registry=registry,
+                catalogs=listed,
+                # but the samples without them are not scored
+                needs=protocol.layers | (protocol.media if entry.missing else set()),
+                missing=entry.missing or "error",
             )
             for s in entry.splits
         ]

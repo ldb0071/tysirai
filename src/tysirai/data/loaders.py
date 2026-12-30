@@ -31,10 +31,10 @@ import warnings
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from string import Formatter
-from typing import Any
+from typing import Any, Literal
 
 from tysirai.catalog.cards import DatasetCard
 from tysirai.catalog.listed import file_code
@@ -58,6 +58,7 @@ __all__ = [
     "split_ids",
 ]
 
+_Codes = dict[str, tuple[str, str]]
 LabelReader = Callable[[Path, list[str]], dict[str, dict[str, Any]]]
 """`(copy folder, image files) -> {file: {field: value}}`, one entry per image file; a value
 under the column of an image (a PIL image) replaces the file as the image."""
@@ -164,6 +165,14 @@ class SplitSource:
     """Of a card of the format 3: the card as it was found, for the splits of `ids_of`."""
     known: dict[str, str] = field(default_factory=dict)
     """Of a card of the format 3: code of each sample of the copy to its path."""
+    samples: dict[str, str] = field(default_factory=dict)
+    """Of an alternative: each file to the path of its sample, which gives the id and the labels."""
+    left_out: int = 0
+    """Samples of the split that the alternative does not have (`missing="drop"`)."""
+
+    def sample_of(self, rel: str) -> str:
+        """The path in the id of the sample that a file shows."""
+        return self.samples.get(rel, rel)
 
     def ids_of(self, dataset: str, split: str) -> set[str] | None:
         """The ids of the samples of the copy that are in `split` of `dataset` (`name@version`, a
@@ -179,9 +188,9 @@ class SplitSource:
 
     @property
     def size(self) -> int:
-        """The number of samples: the size in the card, or of a fold of a benchmark, which is of
-        a folder of images, the number of its files."""
-        known = self.card.splits.get(self.split)
+        """The number of samples: the size in the card, or, for a fold of a benchmark and for an
+        alternative, which are images, the number of files."""
+        known = None if self.samples else self.card.splits.get(self.split)
         return len(self.files) if known is None else known.size
 
 
@@ -192,12 +201,15 @@ def resolve_split(
     registry: Registry | None = None,
     catalogs: list[Path] | None = None,
     needs: Iterable[str] = (),
+    missing: Literal["error", "drop"] = "error",
     stacklevel: int = 2,
 ) -> SplitSource:
     """The card and the registered copy of a split, without reading or checking the files.
 
     `needs` names the media and the layers that will be read: a copy that its card says to be
-    `without` one of them is passed over.
+    `without` one of them is passed over. The field of an alternative of the card, such as
+    `image_cropped`, gives its images in place of the official ones; `missing="drop"` then leaves
+    out the samples that it does not have, which are an error otherwise.
 
     Raises `CatalogError` for an unknown name and `DataNotFoundError` when no complete local
     copy of the split is registered, or none has the fields of `needs`.
@@ -222,8 +234,9 @@ def resolve_split(
     needed = set(needs)
     if card.files is not None:
         return _resolve_listed(
-            found, split, registry if registry is not None else Registry(), frozenset(needed)
-        )
+            found, split, registry if registry is not None else Registry(), frozenset(needed),
+            missing,
+        )  # fmt: skip
     if split not in card.splits:
         known = sorted(card.splits)
         raise DataNotFoundError(
@@ -263,8 +276,22 @@ def resolve_split(
     )  # fmt: skip
 
 
+def _codes_of(registry: Registry, card: DatasetCard, key: str) -> Iterator[tuple[Copy, _Codes]]:
+    """The copies `key` of a card of the format 3 that are on the disk, with the path and the
+    SHA-256 of each file by its code."""
+    for copy in registry.copies.values():
+        same = (copy.name, copy.version, copy.variant) == (card.name, card.version, key)
+        if same and Path(copy.root).is_dir():
+            files = copy.files.items()
+            yield copy, {file_code(rel, r.sha256): (rel, r.sha256) for rel, r in files}
+
+
 def _resolve_listed(
-    found: Found, split: str, registry: Registry, needs: frozenset[str]
+    found: Found,
+    split: str,
+    registry: Registry,
+    needs: frozenset[str],
+    missing: Literal["error", "drop"],
 ) -> SplitSource:
     """A split of a card of the format 3, or a fold of a benchmark. The copy needs only the files
     that are read, so a copy with a part of the release is enough for some folds."""
@@ -278,20 +305,63 @@ def _resolve_listed(
     except ProtocolFileError as exc:
         raise DataNotFoundError(str(exc)) from None
     most = 0
-    for copy in registry.copies.values():
-        if (copy.name, copy.version, copy.variant) != (card.name, card.version, LISTED):
-            continue
-        have = {file_code(rel, r.sha256): (rel, r.sha256) for rel, r in copy.files.items()}
+    for copy, have in _codes_of(registry, card, LISTED):
         most = max(most, len(want & have.keys()))
-        if want <= have.keys() and Path(copy.root).is_dir():
+        if want <= have.keys():
             files = dict(sorted(have[code] for code in want))
-            return SplitSource(
+            source = SplitSource(
                 card.with_copy(LISTED, files, {split: list(files)}), copy, split, files, needs,
                 found, {code: rel for code, (rel, _) in have.items()},
             )  # fmt: skip
+            asked = [k for k, a in card.alternatives.items() if a.field in needs]
+            if not asked:
+                return source
+            if len(asked) > 1 or needs & set(card.samples.media):
+                raise DataNotFoundError(f"{ref}: ask for the images of one source, not of several")
+            return _resolve_alternative(source, asked[0], want, registry, missing)
     raise DataNotFoundError(
         f"no local copy of {ref} has all the files of {split!r} ({most} of {len(want)}). Obtain "
         f"the data ({card.acquire.source}), then run: tysirai data scan FOLDER"
+    )
+
+
+def _resolve_alternative(
+    source: SplitSource,
+    key: str,
+    want: frozenset[str],
+    registry: Registry,
+    missing: Literal["error", "drop"],
+) -> SplitSource:
+    """The samples `want` of `source` with the images of the alternative `key`. The official files
+    are needed too: their names give the ids and the labels."""
+    card, split = source.card, source.split
+    ref, name = f"{card.name}@{card.version}", card.alternatives[key].field
+    crops = {file: s for file, s in card.alternative_lists[key].samples.items() if s in want}
+    left_out = len(want) - len(crops)
+    if left_out and missing != "drop":
+        raise DataNotFoundError(
+            f"{left_out} of the {len(want)} samples of {ref} {split!r} have no {name!r}; to leave "
+            "them out: missing='drop', in a protocol data: {missing: drop}"
+        )
+    most = 0
+    for copy, have in _codes_of(registry, card, key):
+        most = max(most, len(crops.keys() & have.keys()))
+        if crops and crops.keys() <= have.keys():
+            order = sorted((source.known[s], *have[file]) for file, s in crops.items())
+            files = {rel: sha for _, rel, sha in order}
+            return replace(
+                source,
+                card=card.with_copy(key, files, {split: list(files)}),
+                copy=copy,
+                files=files,
+                samples={rel: sample for sample, rel, _ in order},
+                left_out=left_out,
+            )
+    raise DataNotFoundError(
+        f"no local copy of the alternative {key!r} of {ref} has all the files of {split!r} "
+        f"({most} of {len(crops)}). Run: tysirai data download {ref} --alternative {key} --to "
+        f"FOLDER, tysirai data extract {ref} --alternative {key} --from FOLDER, then tysirai data "
+        "scan FOLDER"
     )
 
 
@@ -425,23 +495,24 @@ def _read_images(source: SplitSource, paths: list[Path]) -> Any:
             )
     elif card.listed is not None:
         try:
-            labels = {rel: card.listed.labels(rel, card.layers) for rel in rels}
+            labels = {rel: card.listed.labels(source.sample_of(rel), card.layers) for rel in rels}
         except ValueError as exc:
             raise DataNotFoundError(f"{card.name}: {exc}") from None
     columns: dict[str, list[Any]] = {
         "sample_id": [
-            card.samples.id.format(split=split, row=i, path=r) for i, r in enumerate(rels)
+            card.samples.id.format(split=split, row=i, path=source.sample_of(r))
+            for i, r in enumerate(rels)
         ]
     }
     for name, column in variant.columns.items():
-        if name in card.samples.media:
+        if name in card.media:
             given = [labels.get(rel, {}).get(column) for rel in rels]
             columns[name] = [str(p) if g is None else g for g, p in zip(given, paths, strict=True)]
         else:
             columns[name] = [labels.get(rel, {}).get(column) for rel in rels]
     data = datasets.Dataset.from_dict(columns)
-    for name in card.samples.media:
-        if card.samples.media[name] == "image" and name in variant.columns:
+    for name, kind in card.media.items():
+        if kind == "image" and name in variant.columns:
             data = data.cast_column(name, datasets.Image())
     return data.select_columns(["sample_id", *variant.columns])
 
@@ -494,10 +565,14 @@ def load_dataset(
     registry: Registry | None = None,
     catalogs: list[Path] | None = None,
     needs: Iterable[str] = (),
+    missing: Literal["error", "drop"] = "error",
     rehash: bool = False,
 ) -> Any:
     """One split of a dataset as a `datasets.Dataset` with `sample_id` and the card fields that
     the copy has. With `needs`, a copy without one of these fields is passed over.
+
+    `needs=["image_cropped"]` asks for the field of an alternative of the card, in place of the
+    official images; `missing="drop"` leaves out the samples that it does not have.
 
     The files of the split are checked against the card first; `rehash=True` hashes every file
     instead of trusting the registry for files whose size and time did not change.
@@ -507,6 +582,7 @@ def load_dataset(
     """
     registry = registry if registry is not None else Registry()
     source = resolve_split(
-        name, split, registry=registry, catalogs=catalogs, needs=needs, stacklevel=2
-    )
+        name, split, registry=registry, catalogs=catalogs, needs=needs, missing=missing,
+        stacklevel=2,
+    )  # fmt: skip
     return read_split(source, registry, rehash=rehash)

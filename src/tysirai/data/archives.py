@@ -35,7 +35,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from tysirai.catalog.cards import CARD_FILE
-from tysirai.catalog.listed import TREE_FILE, Alternative, Archive, name_pattern, read_tree
+from tysirai.catalog.listed import Alternative, Archive, name_pattern, read_tree
 from tysirai.catalog.tiers import CatalogError, catalog_dirs
 from tysirai.core.schema import load_yaml
 from tysirai.hosts.integrity import IntegrityError, check_relative, sha256_file
@@ -106,7 +106,8 @@ class Release:
             known = ", ".join(self.alternatives) or "none"
             raise ArchiveError(f"{self.name} has no alternative {name!r}; it has: {known}")
         item = self.alternatives[name]
-        return replace(self, source=item.url, archives=item.archives)
+        entries = [Entry(name=key, use="extract") for key in item.archives]
+        return replace(self, source=item.url, archives=item.archives, entries=entries)
 
 
 @dataclass
@@ -273,7 +274,7 @@ def _check(path: Path, archive: Archive, advice: str) -> None:
 def plan_extract(release: Release, source: Path, target: Path) -> Plan:
     """The files to write, by archive: `(name inside, path in the target, size)`."""
     if not release.entries:
-        raise ArchiveError(f"{release.name}: the card has no {TREE_FILE} with archives")
+        raise ArchiveError(f"{release.name}: the card names no archives to extract")
     if not source.is_dir():
         raise ArchiveError(f"not a folder: {source}")
     plan = Plan(release, target)
@@ -285,7 +286,9 @@ def plan_extract(release: Release, source: Path, target: Path) -> Plan:
         )
         entry, parts = next(found, (None, {}))
         if entry is None or entry.use == "keep":
-            plan.skipped[archive.name] = f"not in {TREE_FILE}" if entry is None else "stays packed"
+            plan.skipped[archive.name] = (
+                "not one of these archives" if entry is None else "stays packed"
+            )
             continue
         known = release.archives.get(archive.name)
         if known is not None and archive.stat().st_size != known.size:

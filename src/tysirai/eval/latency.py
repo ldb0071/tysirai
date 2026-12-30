@@ -109,7 +109,14 @@ def benchmark_latency(
         raise EvaluationError(f"{protocol.ref} has no dataset {dataset!r}")
     registry = registry if registry is not None else Registry()
     srcs = [
-        resolve_split(entry.dataset, s, registry=registry, catalogs=catalogs, needs=protocol.media)
+        resolve_split(
+            entry.dataset,
+            s,
+            registry=registry,
+            catalogs=catalogs,
+            needs=protocol.media,
+            missing=entry.missing or "error",
+        )
         for s in entry.splits
     ]
     data = _read_all(srcs, registry)
