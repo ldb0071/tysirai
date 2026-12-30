@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -299,6 +300,7 @@ def test_all_problems_are_in_one_message(scored: Any, store: RunStore) -> None:
         ({"weights": [1]}, "2 runs and 1 weights"),
         ({"weights": [1, 0]}, "above 0"),
         ({"weights": [1, float("nan")]}, "above 0"),
+        ({"weights": [1e-300, 1e300]}, "at most 1e\\+09 times"),
         ({"missing": "zero"}, "missing"),
     ],
 )
@@ -318,6 +320,17 @@ def test_a_board_does_not_take_it(scored: Any, store: RunStore) -> None:
     run = combine_runs([scored("a", _probs(0)), scored("b", _probs(1))], store=store, name="m")
     found, why = build._choose("m", None, [run], "toy/single@v1", [])  # type: ignore[arg-type]
     assert found is None and why is not None and "combines" in why
+
+
+def test_scipy_is_named_when_it_is_missing(
+    scored: Any, store: RunStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tysirai import service
+
+    runs = [scored("a", _probs(0)), scored("b", _probs(1))]
+    monkeypatch.setitem(sys.modules, "scipy.stats", None)
+    with pytest.raises(service.ServiceError, match="tysirai\\[report\\]"):
+        service.runs_combine([r.id for r in runs])
 
 
 def test_the_command(scored: Any, store: RunStore) -> None:

@@ -39,6 +39,8 @@ __all__ = ["CombineError", "Missing", "combine_runs", "summary"]
 
 Missing = Literal["none", "others"]
 """What a sample gets that a member did not answer: no answer, or the mean of the others."""
+MOST = 1e9
+"""The largest ratio of two weights: above it, a run changes nothing in the mean."""
 Records = list[dict[str, Any]]
 
 
@@ -175,6 +177,8 @@ def _wrong_call(runs: Sequence[Run], weights: Sequence[float] | None, missing: s
         problems.append(f"{len(runs)} runs and {len(weights)} weights: give one for each run")
     if weights is not None and not all(math.isfinite(w) and w > 0 for w in weights):
         problems.append("the weights are finite numbers above 0")
+    elif weights and max(weights) / MOST > min(weights):
+        problems.append(f"a weight is at most {MOST:g} times another: leave that run out")
     if missing not in get_args(Missing):
         problems.append(f"missing: {missing!r} is not one of {', '.join(get_args(Missing))}")
     return problems

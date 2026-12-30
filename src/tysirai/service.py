@@ -1393,6 +1393,8 @@ def runs_combine(
         return {**module.summary(made, found), "reused": made.reused}
     except module.CombineError as exc:
         raise UsageError(str(exc), exc.errors) from exc
+    except ImportError as exc:  # scipy, for the intervals and the comparison
+        raise ServiceError(f'{exc}: pip install "tysirai[report]"') from exc
     except (RunError, OSError, ValueError) as exc:
         raise ServiceError(str(exc) or type(exc).__name__) from exc
 
