@@ -597,7 +597,51 @@ def test_the_labels_of_several_classes_are_spread_over_the_folds(tmp_path: Path)
     y[:, 2] = 0
     y[rng.permutation(400)[:15], 2] = 1
     spec = folded(tmp_path, labels="multilabel", select="auroc_mean")
-    assert [int(y[held, 2].sum()) for _, held in _folds(y, spec, None)] == [3] * 5
+    folds = _folds(y, spec, None)
+    assert [int(y[held, 2].sum()) for _, held in folds] == [3] * 5
+    order = np.argsort(y.sum(axis=0))  # the rarest class of each row, or -1
+    rarest = np.array([next((k for k in order if row[k]), -1) for row in y])
+    for k in (-1, 0, 1, 2):
+        counts = [int((rarest[held] == k).sum()) for _, held in folds]
+        assert max(counts) - min(counts) <= 1 and min(counts) > 0
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_classes_that_all_have_fewer_rows_than_folds(tmp_path: Path, grouped: bool) -> None:
+    from tysirai.train.probe import _folds
+
+    y = np.repeat(np.arange(10), 4)
+    groups = [f"p{i // 2}" for i in range(40)] if grouped else None
+    folds = _folds(y, folded(tmp_path), groups)
+    assert [len(held) for _, held in folds] == [8] * 5
+    assert sorted(np.concatenate([held for _, held in folds])) == list(range(40))
+    with pytest.raises(ValueError, match="4 rows"):
+        _folds(y[:4], folded(tmp_path), None)
+
+
+@pytest.mark.parametrize(
+    ("scores", "end"),
+    [([0.8, 0.9, 0.9], "largest"), ([0.9, 0.9, 0.8], "smallest"), ([0.9, 0.9, 0.9], None),
+     ([0.8, 0.9, 0.8], None)],
+)  # fmt: skip
+def test_a_best_c_at_an_end_of_the_list_warns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scores: list[float], end: str | None
+) -> None:
+    from tysirai.train import probe
+
+    spec = folded(tmp_path, C=[0.1, 1.0, 10.0])
+    found = iter(scores * 2)  # for each of the two folds
+    losses = iter(([1.0, 2.0, 3.0] if end == "smallest" else [3.0, 2.0, 1.0]) * 2)
+    monkeypatch.setattr(probe, "_score", lambda *args: next(found))
+    monkeypatch.setattr(probe, "_log_loss", lambda *args: next(losses))
+    x = np.random.default_rng(0).normal(size=(12, 2))
+    y = np.arange(12) % 3
+    halves = [(np.arange(6), np.arange(6, 12)), (np.arange(6, 12), np.arange(6))]
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        probe._choose(spec, x, y, x, y, halves)
+    said = [str(w.message) for w in seen if "of the list" in str(w.message)]
+    assert len(said) == (end is not None) and all(f"the {end} of the list" in s for s in said)
 
 
 def test_a_class_with_fewer_rows_than_folds_is_named(

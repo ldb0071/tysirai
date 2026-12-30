@@ -422,7 +422,8 @@ def _folds(
     y: np.ndarray, recipe: ProbeRecipe, groups: list[str] | None
 ) -> list[tuple[np.ndarray, np.ndarray]]:
     """The training rows and the held-out rows of each fold, drawn with `seed`: every row is held
-    out once, the classes are spread evenly, and a group is in one fold."""
+    out once, the classes are spread evenly (unless each has fewer rows than there are folds), and
+    a group is in one fold."""
     from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold
 
     assert recipe.folds is not None
@@ -433,9 +434,10 @@ def _folds(
         strata = np.where(y.any(axis=1), rare.argmin(axis=1) + 1, 0)
     else:
         strata = y
-    most = max(np.bincount(strata).tolist())
-    if most < recipe.folds:
-        raise ValueError(f"folds: {recipe.folds}, but no class has more than {most} rows")
+    if len(y) < recipe.folds:
+        raise ValueError(f"folds: {recipe.folds}, but there are {len(y)} rows")
+    if max(np.bincount(strata).tolist()) < recipe.folds:  # scikit-learn refuses to spread these
+        strata = np.zeros(len(y), dtype=np.int64)
     options: dict[str, Any] = {"shuffle": True, "random_state": recipe.seed}
     if groups is None:
         drawn = StratifiedKFold(recipe.folds, **options).split(strata, strata)
@@ -511,7 +513,8 @@ def _choose(
     if recipe.folds is not None and len(ties) > 1 and not number:
         first = int(ties[np.argmin([_mean(losses[i]) for i in ties])])
     chosen = recipe.C[first]
-    if len(ties) == 1 < len(set(recipe.C)) and chosen in (min(recipe.C), max(recipe.C)):
+    # when every C has the same score, the scores say nothing about a longer list
+    if len(ties) < len(means) and chosen in (min(recipe.C), max(recipe.C)):
         end = "smallest" if chosen == min(recipe.C) else "largest"
         warnings.warn(
             f"the best C, {chosen:g}, is the {end} of the list: a longer list may be better",
