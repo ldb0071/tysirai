@@ -928,6 +928,57 @@ def data_prepare(
             raise NotFoundError(str(exc)) from exc
 
 
+def protocol_check(name: str) -> dict[str, Any]:
+    """What a protocol of a dataset gives, `org/dataset/age@v2` or the YAML file of an own one:
+    the fields a sample has (`returns`), its `sets` with the number of samples (None without a
+    copy of the data) and the split of each, for a training recipe, the `scored` sets, and why
+    the data cannot be read (`data`) or a model cannot be evaluated (`evaluate`), None when it
+    can."""
+    from tysirai.catalog.protocols import ProtocolFileError, parts_of, test_sets
+    from tysirai.catalog.scanner import ScanError
+    from tysirai.data.loaders import DataNotFoundError, resolve_split
+    from tysirai.eval.protocol import ProtocolError, find_source, load_protocol, returned
+
+    with _exchange_errors():
+        source = find_source(name)
+        if source is None:
+            raise NotFoundError(f"no protocols.yaml of a dataset has {name!r}")
+        card, fields, sets = source.found.card, returned(source), parts_of(source)
+        known = {*card.samples.media, *card.layers, *source.fields}
+        known |= {a.field for a in card.alternatives.values() if a.field}
+        if lost := [field for field in fields if field not in known]:
+            raise UsageError(f"{source.name}: {card.name} has no field {lost}; it has {[*known]}")
+        reason = data = None
+        try:
+            scored = [*test_sets(source)]
+            load_protocol(name)
+        except (ProtocolError, ProtocolFileError) as exc:
+            scored, reason = [], str(exc)
+        needs = {str(source.fields[f]["from"]) if f in source.fields else f for f in fields}
+        dropped = source.entry["data"].get("missing") == "drop"
+        sizes: dict[str, int | None] = dict.fromkeys(sets)
+        try:
+            for key, splits in sets.items():
+                sizes[key] = sum(
+                    resolve_split(
+                        f"{card.name}@{card.version}", split, catalogs=[source.found.catalog],
+                        needs=needs, missing="drop" if dropped else "error",
+                    ).size
+                    for split in splits
+                )  # fmt: skip
+        except (DataNotFoundError, ScanError) as exc:
+            data = str(exc)
+    return {
+        "protocol": source.name,
+        "dataset": f"{card.name}@{card.version}",
+        "returns": ["sample_id", *fields],
+        "sets": {k: {"samples": sizes[k], "split": v} for k, v in sets.items()},
+        "scored": scored,
+        "data": data,
+        "evaluate": reason,
+    }
+
+
 def protocol_export(name: str, out: Path, yes: bool = False) -> dict[str, Any]:
     """What an export of the protocol `name` (`org/dataset/age@v2`) would have: the `files` with
     their sizes, the `names` of the data (`hidden` or `readable`), the `test_sets`, the `metrics`,

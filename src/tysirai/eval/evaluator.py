@@ -68,6 +68,7 @@ import torch
 from tysirai.catalog.cards import ArraySpec
 from tysirai.catalog.names import Names, known_names
 from tysirai.catalog.scanner import Registry, ScanError, verify_files
+from tysirai.catalog.selection import split_name
 from tysirai.catalog.source import CatalogUnavailableError
 from tysirai.catalog.source import in_use as catalog_in_use
 from tysirai.catalog.source import revision as catalog_revision
@@ -763,13 +764,19 @@ def _check_training_data(
     card = getattr(model, "card", None)
     for local in _trained_on(model) or []:
         # a whole split of the tested card: every scored sample of that split was trained on
-        whole = local["ids"] is None and any(s.split == local["split"] for s in srcs)
-        if whole and _same_data(local, srcs[0].card, names):
+        base, chosen = split_name(local["split"])
+        whole = local["ids"] is None and any(
+            s.split == base and not (chosen is not None and chosen.apart(s.selection)) for s in srcs
+        )
+        # with a list of files, the samples of a selection are compared below
+        listed = srcs[0].found is not None and (chosen or srcs[0].selection)
+        if whole and not listed and _same_data(local, srcs[0].card, names):
             raise EvaluationError(
                 f"{entry.name}: split {local['split']} is the training data of the model "
                 "(the splits recorded by its training)"
             )
-        if local["ids"] is None and _same_data(local, srcs[0].card, names):
+        apart = chosen is not None and all(chosen.apart(s.selection) for s in srcs)
+        if local["ids"] is None and not apart and _same_data(local, srcs[0].card, names):
             _refuse_leak(
                 entry.name, ids, srcs[0].ids_of(local["dataset"], local["split"]) or set(),
                 f"split {local['split']} of {local['dataset']}, recorded by its training",
@@ -874,15 +881,17 @@ def _leak_check(
 
     def shares(split: dict[str, Any]) -> bool | None:
         """Whether a split of the tested card has samples that are scored; None: not known."""
+        base, chosen = split_name(split["split"])
+        if chosen is not None and all(chosen.apart(src.selection) for src in srcs):
+            return False
         if srcs[0].found is None:  # ids are unique in a card, so another split shares no sample
-            return any(src.split == split["split"] for src in srcs)
+            return any(src.split == base for src in srcs)
         known = srcs[0].ids_of(split["dataset"], split["split"])
         rule = tested.samples.id
         if known is None:
             return None
-        return any(
-            rule.format(path=src.sample_of(rel)) in known for src in srcs for rel in src.files
-        )
+        ids = ((src, rule.format(path=src.sample_of(rel))) for src in srcs for rel in src.files)
+        return any(i in known and (src.chosen is None or i in src.chosen) for src, i in ids)
 
     reasons = []
     local, record = _trained_on(model), _training_record(model) or {}

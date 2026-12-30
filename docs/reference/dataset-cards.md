@@ -634,3 +634,60 @@ sha256:                               # the files beside the card that belong to
     was exported, and that no card, benchmark or protocol of the same name is different here. It
     writes `<TYSIRAI_HOME>/protocols/<org>/<name>/<protocol>/`; to remove the protocol, delete
     this folder. The other person then scans their own copy of the data.
+
+## 16. A protocol of your own
+
+You can write a protocol in a YAML file, in any folder, for a dataset of the catalog. It says which
+samples are used, how they are divided and which fields a sample has:
+
+```yaml
+protocols: protocols/1
+dataset: org/name@v2
+
+my-age@v1:
+  data:
+    split: all                          # or benchmark: age/name-5splits@v1 with fold: each
+    where: {age: [18, 90]}              # optional
+    parts: {train: 0.8, test: 0.2}      # optional
+    seed: 1
+  inputs: {images: image}               # the fields of a sample, and the label
+  target: age
+```
+
+```bash
+tysirai protocol check my.yaml
+```
+
+```python
+import tysirai
+
+train = tysirai.load_dataset("my.yaml", split="train")
+train.column_names  # ["sample_id", "image", "age"]
+```
+
+1. `where` keeps the samples with these values: `[lowest, highest]` or one number for a numeric
+   layer, one name or a list of names for the others. A sample without the label is left out.
+2. `parts` divides the samples by a hash of the seed and of the sample id, so everybody gets the
+   same parts and the order of the files does not matter. The sizes are close to the shares, not
+   equal to them. When the card has a cluster (patient, subject), a cluster is never divided.
+   Copies of one image in a dataset without clusters can be in two parts.
+3. Without `parts`, the name of the set is the split (`all`), or `fold0`, `fold1` and so on. With
+   parts and all folds it is `fold0-train`.
+4. `inputs` can name a field made from another one, of the dataset or of a section `fields` in your
+   file (Section 15), after `tysirai data prepare my.yaml --field face`.
+5. An evaluation needs also `task`, `prediction` and `metrics`, which `extends: age@v2` takes from
+   a protocol of the dataset. `split` then takes the place of its benchmark, and `null` removes a
+   value. The part `test` is scored, or the one that `part` names:
+   `tysirai evaluate MODEL --protocol my.yaml`.
+6. `protocol check` shows the split of each part as text, such as
+   `all?parts=train:0.8,test:0.2&seed=1&part=train`. Use this text as the split of a training
+   recipe: the leak check then knows that the parts have no common sample. With `where`, it can
+   refuse a model that was trained on other values of the same files, never the opposite.
+7. With several protocols in the file, name one: `my.yaml#my-age@v1`. The name of a protocol of the
+   dataset is refused, so a file never changes an official protocol.
+8. `tysirai protocol export my.yaml --out my.zip --yes` gives it to somebody else, as in Section 15,
+   for a card of the format 3. After `tysirai protocol import my.zip` it is known by its name,
+   `org/name/my-age@v1`, which `runs score` and `compare` need.
+
+A protocol of a dataset is loaded in the same way: `load_dataset("org/name/age@v2", split="fold0")`
+gives only its fields.

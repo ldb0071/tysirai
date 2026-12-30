@@ -19,7 +19,7 @@ from typing import Any
 import torch
 from filelock import FileLock
 
-from tysirai.catalog.protocols import imported, read_protocols
+from tysirai.catalog.protocols import imported, is_file_name, own_protocol, read_protocols
 from tysirai.catalog.scanner import Registry
 from tysirai.catalog.tiers import Found, find_card
 from tysirai.data.loaders import DataNotFoundError, SplitSource, read_split, resolve_split
@@ -70,9 +70,16 @@ def prepare(
     progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Make the field `field` for every sample of the dataset `name` and keep it in the cache
-    folder. Samples that are there are not made again."""
-    found = find_card(name, catalogs)
-    card, known = found.card, made_fields(found)
+    folder. Samples that are there are not made again. `name` can be the YAML file of a protocol,
+    whose own fields are then known too."""
+    if is_file_name(name):
+        own = own_protocol(name, catalogs)
+        found = own.found
+        known = {k: made_field(found, k, about) for k, about in own.fields.items()}
+    else:
+        found = find_card(name, catalogs)
+        known = made_fields(found)
+    card, catalogs = found.card, [found.catalog]
     ref = f"{card.name}@{card.version}"
     if field not in known:
         raise DataNotFoundError(
@@ -83,11 +90,12 @@ def prepare(
     device = device or default_device()
     torch_device = as_device(device)
     # an alternative does not have every sample; the others are counted in `left_out`
+    here = [s for s in card.splits if card.files or registry.find(card.name, card.version, s)]
     sources = [
         resolve_split(
             ref, split, registry=registry, catalogs=catalogs, needs=[made.source], missing="drop"
         )
-        for split in card.splits
+        for split in here or card.splits
     ]
     before, input_name = _load(made)
     model = before.model.to(torch_device).eval()
@@ -162,10 +170,12 @@ def _images(
                 yield {name: {"bytes": png, "path": None}}
 
 
-def attach(data: Any, made: MadeField, source: SplitSource, missing: str, keep_source: bool) -> Any:
+def attach(
+    data: Any, made: MadeField, source: SplitSource, missing: str, keep_source: bool, name: str
+) -> Any:
     """`data` with the prepared field in place of the one it is made from (beside it when
     `keep_source`). A sample where the model found nothing has its full image, in the size of the
-    others, or is left out when `missing` is `drop`."""
+    others, or is left out when `missing` is `drop`. `name` is what the user asked for."""
     import datasets
 
     ids = [str(i) for i in data["sample_id"]]
@@ -180,7 +190,7 @@ def attach(data: Any, made: MadeField, source: SplitSource, missing: str, keep_s
     if absent := sum(sid not in cache for sid in ids):
         raise DataNotFoundError(
             f"{absent} of the {len(ids)} samples of {ref} {source.split!r} have no prepared "
-            f"{made.name!r}. Run: tysirai data prepare {ref} --field {made.name}"
+            f"{made.name!r}. Run: tysirai data prepare {name} --field {made.name}"
         )
     if ids:
         first = cache.get(ids[:1])[ids[0]][0]

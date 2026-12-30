@@ -133,7 +133,7 @@ def make_protocols(catalog: Path) -> None:
             "age@v1": {"data": {"benchmark": "age/toy@v1", "fold": "each"}},
             "age@v2": {"extends": "age@v1", "data": {"fold": 1}},
             "whole@v1": {"data": {"split": "all"}},
-            "both@v1": {"extends": "age@v1", "data": {"split": "all"}},
+            "both@v1": {"extends": "age@v1", "data": {"split": "all", "benchmark": "age/toy@v1"}},
             "loop@v1": {"extends": "loop@v1"},
         },
     )

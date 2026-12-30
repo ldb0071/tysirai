@@ -56,7 +56,14 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, model_validator
 
 from tysirai.catalog.names import Names
-from tysirai.catalog.protocols import ProtocolFileError, ProtocolSource, find_protocol, test_sets
+from tysirai.catalog.protocols import (
+    ProtocolFileError,
+    ProtocolSource,
+    find_protocol,
+    is_file_name,
+    own_protocol,
+    test_sets,
+)
 from tysirai.catalog.source import core_root, current, revision
 from tysirai.catalog.tiers import CatalogError, Found, find_card
 from tysirai.core.schema import load_yaml
@@ -759,7 +766,8 @@ class Protocol(_Strict):
                 problems.append(f"{entry.name}: {exc}")
                 continue
             for split in entry.splits:
-                if card.files is None and split not in card.splits:  # else `_of_dataset` checked
+                base = split.partition("?")[0]
+                if card.files is None and base not in card.splits:  # else `_of_dataset` checked
                     problems.append(f"{entry.name}: {card.name} has no split {split!r}")
             if entry.benchmark is not None:
                 problems.extend(f"{entry.name}: {p}" for p in _benchmark_problems(entry))
@@ -1126,13 +1134,24 @@ def scored_by(dataset: str, split: str) -> list[str]:
 
 def find_source(name: str, catalogs: list[Path] | None = None) -> ProtocolSource | None:
     """The entry of a `protocols.yaml` with this name: `org/dataset/age@v2`, or `age@v2` when one
-    dataset has it."""
+    dataset has it. Or the entry of a file of a person: `my.yaml`, `my.yaml#my-age@v1`."""
+    if is_file_name(name):
+        return own_protocol(name, catalogs)
     from tysirai.catalog.tiers import catalog_dirs, imported_catalogs, list_cards
 
     if name.count("/") == 2:  # the dataset is named, so only its card is read
         found = find_card(name.rpartition("/")[0], catalogs)
         return find_protocol(name, {found.card.name: found})
     return find_protocol(name, list_cards([*catalog_dirs(catalogs), *imported_catalogs()]))
+
+
+def returned(source: ProtocolSource) -> list[str]:
+    """The fields that a sample of a protocol of a dataset has: its inputs and its target."""
+    entry = source.entry
+    fields = [*(entry.get("inputs") or {}).values(), entry.get("target"), entry.get("target_std")]
+    if not (named := list(dict.fromkeys(str(f) for f in fields if f))):
+        raise ProtocolError(["inputs: name the fields that a sample has"], source.name)
+    return named
 
 
 def _dataset_protocol(name: str, catalogs: list[Path] | None) -> Protocol:
@@ -1145,7 +1164,7 @@ def _dataset_protocol(name: str, catalogs: list[Path] | None) -> Protocol:
         protocol = _of_dataset(source)
     except (CatalogError, ProtocolFileError) as exc:
         raise ProtocolError([str(exc)]) from None
-    core = source.found.catalog == core_catalog()
+    core = source.found.catalog == core_catalog() and source.file is None
     protocol._catalog = current()[1] if core else "local folder"
     protocol._catalog_revision = revision(protocol._catalog)
     return protocol
@@ -1191,6 +1210,12 @@ def _of_dataset(source: ProtocolSource) -> Protocol:
     for key in ("status", "old_names"):
         entry.pop(key, None)
     name, _, version = ref.rpartition("@")
+    entry.setdefault("title", ref.rpartition("/")[2])
+    entry.setdefault("preprocessing", "the data as stored in the copy")
+    if entry.get("metrics"):
+        entry.setdefault("primary", entry["metrics"][0])
+    if len(card.tasks) == 1:
+        entry.setdefault("task", card.tasks[0])
     protocol = Protocol.parse(
         {
             **entry,
@@ -1264,7 +1289,7 @@ def load_protocol(name: str, catalogs: list[Path] | None = None) -> Protocol:
     `org/dataset/age@v2` (or `age@v2` when one dataset has it), is in the `protocols.yaml` beside
     its card.
     """
-    if name.count("/") != 1:
+    if is_file_name(name) or name.count("/") != 1:
         return _dataset_protocol(name, catalogs)
     from tysirai.catalog.tiers import catalog_dirs
 

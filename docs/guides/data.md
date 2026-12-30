@@ -85,6 +85,10 @@ The `governance` of a card is acted on in three ways:
 The other fields (`access`, `allowed_uses`, `personal_data`) are stated, not enforced: no command
 of TysirAI uploads the samples of a dataset.
 
+To choose the fields, the samples and the parts yourself, write a small YAML file and load it:
+`tysirai.load_dataset("my.yaml", split="train")`. The form is in
+[A protocol of your own](../reference/dataset-cards.md#16-a-protocol-of-your-own).
+
 ## 3. Configuration
 
 ```yaml

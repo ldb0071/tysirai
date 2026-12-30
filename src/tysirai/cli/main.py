@@ -1333,7 +1333,9 @@ def doctor_command(
     _print_checks(checks, as_json)
 
 
-protocol_app = typer.Typer(help="Give a protocol to somebody else.", no_args_is_help=True)
+protocol_app = typer.Typer(
+    help="Check a protocol, or give it to somebody else.", no_args_is_help=True
+)
 app.add_typer(protocol_app, name="protocol")
 
 
@@ -1345,7 +1347,7 @@ def _show_export(about: dict[str, Any], as_json: bool) -> None:
     readable = ", anybody with the file can read them" if about["names"] == "readable" else ""
     lines = [
         f"{about['protocol']}  of {about['dataset']}",
-        f"  test samples  {sets}",
+        f"  files it reads {sets}",
         f"  metrics       {', '.join(about['metrics'])}",
         *([f"  model         {about['model']}"] if about["model"] else []),
         *([f"  not in tysirai {', '.join(about['requires'])}"] if about["requires"] else []),
@@ -1353,6 +1355,37 @@ def _show_export(about: dict[str, Any], as_json: bool) -> None:
         f"  file names    {about['names']}{readable}",
         "  files, no data and no code",
         *(f"    {name}  {size:,} bytes" for name, size in about["files"].items()),
+    ]
+    for line in lines:
+        console.print(escape(line), soft_wrap=True)
+
+
+@protocol_app.command("check")
+def protocol_check(
+    name: Annotated[
+        str, typer.Argument(help="Your YAML file, my.yaml, or e.g. tysirai/UTKFace/age@v2.")
+    ],
+    as_json: Annotated[bool, typer.Option("--json", help="Machine-readable output.")] = False,
+) -> None:
+    """Show what a protocol gives: its fields, its sets of samples, and what it still needs."""
+    try:
+        about = service.protocol_check(name)
+    except ServiceError as exc:
+        _fail(exc)
+    if as_json:
+        typer.echo(json.dumps(about, indent=2))
+        return
+    lines = [
+        f"{about['protocol']}  of {about['dataset']}",
+        f"  a sample has  {', '.join(about['returns'])}",
+    ]
+    for key, item in about["sets"].items():
+        size = "size not known" if item["samples"] is None else f"{item['samples']:,} samples"
+        scored = "  scored by evaluate" if key in about["scored"] else ""
+        lines += [f"  {key:<13} {size}{scored}", *(f"    split {s}" for s in item["split"])]
+    lines += [
+        f"  load_dataset  {about['data'] or 'ready'}",
+        f"  evaluate      {'not ready: ' + about['evaluate'] if about['evaluate'] else 'ready'}",
     ]
     for line in lines:
         console.print(escape(line), soft_wrap=True)

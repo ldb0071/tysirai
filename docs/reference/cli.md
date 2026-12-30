@@ -30,6 +30,7 @@ command. Exit codes: 0 success, 1 invalid graph or model, 2 usage error.
 | `tysirai data make NAME --from DOWNLOAD --out FOLDER` | Write a dataset from its official files, when its card has a maker, check the result and record it. | [Dataset cards](dataset-cards.md) |
 | `tysirai data list` | List the datasets of the catalogs, their terms, and the splits available locally. | [Datasets](../guides/data.md) |
 | `tysirai data prepare NAME --field FIELD` | Make a field that the `protocols.yaml` of the dataset makes from another one, such as `face`, for every sample, and keep it in the cache folder. A second call makes only what is missing. | [Dataset cards](dataset-cards.md) |
+| `tysirai protocol check NAME` | Show what a protocol gives, `my.yaml` or `org/dataset/age@v2`: the fields of a sample, the sets with their sizes, and what an evaluation still needs. | [Dataset cards](dataset-cards.md) |
 | `tysirai protocol export NAME --out FILE.zip [--yes]` | Write a protocol of a `protocols.yaml`, its card, its benchmark and its lists into one zip file, without data and code. Without `--yes`, only show what would be in it. | [Dataset cards](dataset-cards.md) |
 | `tysirai protocol import FILE.zip` | Read such a file into `<TYSIRAI_HOME>/protocols/`. No catalog is changed. | [Dataset cards](dataset-cards.md) |
 | `tysirai data show NAME` | Show one dataset: its fields, splits and protocols, what the last scan found on this computer, and how to get what is missing. Reads no file of the data. | [Datasets](../guides/data.md) |

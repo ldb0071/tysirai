@@ -185,6 +185,10 @@
    "name"
   ],
   "protocol": [],
+  "protocol check": [
+   "--json",
+   "name"
+  ],
   "protocol export": [
    "--json",
    "--out",
@@ -652,6 +656,9 @@
   ],
   "modules_list": [],
   "nodes_list": [],
+  "protocol_check": [
+   "name"
+  ],
   "protocol_export": [
    "name",
    "out",

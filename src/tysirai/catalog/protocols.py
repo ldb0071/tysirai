@@ -15,7 +15,8 @@ Built on: pydantic, PyYAML.
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -24,7 +25,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from tysirai.catalog.cards import DatasetCard
 from tysirai.catalog.listed import Line, NonEmpty, Sha256, read_table
-from tysirai.catalog.tiers import Found, imported_catalogs
+from tysirai.catalog.selection import Selection, split_name
+from tysirai.catalog.tiers import Found, find_card, imported_catalogs
 from tysirai.core.schema import load_yaml
 from tysirai.hosts.integrity import IntegrityError, check_relative
 
@@ -37,6 +39,8 @@ __all__ = [
     "fold_codes",
     "imported",
     "needed",
+    "own_protocol",
+    "parts_of",
     "read_benchmark",
     "read_protocols",
     "test_sets",
@@ -61,6 +65,13 @@ class Data(_Strict):
     benchmark: NonEmpty | None = None
     fold: Literal["each"] | int | None = None
     missing: Literal["error", "drop", "none", "mask"] = "error"
+    where: dict[NonEmpty, Any] = Field(default_factory=dict)
+    """Only the samples with these values: `{age: [18, 90], gender: female}`."""
+    parts: dict[NonEmpty, float] = Field(default_factory=dict)
+    """A division of the samples by shares: `{train: 0.8, test: 0.2}`."""
+    seed: int = 0
+    part: NonEmpty | None = None
+    """The part that is scored; `test` when it is left out."""
 
 
 class Parts(_Strict):
@@ -106,6 +117,8 @@ class ProtocolSource:
     entry: dict[str, Any]
     fields: dict[str, Any]
     """The fields made from other fields, which every entry of the file can use."""
+    file: Path | None = None
+    """The file of a person that has the entry (`my.yaml`), in no catalog."""
 
 
 def _yaml(path: Path) -> dict[str, Any]:
@@ -138,6 +151,11 @@ def _entry(entries: dict[str, Any], name: str, path: Path, seen: tuple[str, ...]
         return _merged({}, own)
     inherited = _entry(entries, str(base), path, (*seen, name))
     inherited.pop("old_names", None)
+    if isinstance(own.get("data"), dict) and isinstance(inherited.get("data"), dict):
+        # one says which samples in place of the other
+        gone = {"split": ("benchmark", "fold"), "benchmark": ("split",)}
+        for key in (k for k, others in gone.items() if own["data"].get(k) for k in others):
+            inherited["data"].pop(key, None)
     return _merged(inherited, own)
 
 
@@ -184,6 +202,49 @@ def dataset_entries(found: Found) -> tuple[dict[str, dict[str, Any]], dict[str, 
     return out, made
 
 
+_FILE = re.compile(r"(.+\.ya?ml)(?:#(.+))?", re.IGNORECASE)
+_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*@v\d+")
+
+
+def is_file_name(name: str) -> bool:
+    """Whether a protocol is named by a file, `my.yaml` or `my.yaml#my-age@v1`."""
+    return _FILE.fullmatch(name) is not None
+
+
+def own_protocol(name: str, catalogs: list[Path] | None = None) -> ProtocolSource:
+    """The protocol of a file that a person wrote, `my.yaml`, or `my.yaml#my-age@v1` when the file
+    has several. It has the form of a `protocols.yaml`, for a dataset of any catalog; an entry can
+    extend one of the dataset, and use its fields."""
+    match = _FILE.fullmatch(name)
+    if match is None:
+        raise ProtocolFileError(f"{name!r} is not a YAML file")
+    path, short = Path(match[1]), match[2]
+    data = _yaml(path)
+    if data.pop("protocols", None) != "protocols/1":
+        raise ProtocolFileError(f"{path}: the first line must be protocols: protocols/1")
+    found = find_card(str(data.pop("dataset", "")), catalogs)
+    fields = data.pop("fields", None) or {}
+    if wrong := [key for key in data if not _NAME.fullmatch(key)]:
+        raise ProtocolFileError(
+            f"{path}: {wrong}: a protocol has a name with a version, for example my-age@v1"
+        )
+    theirs: dict[str, Any] = {}
+    made: dict[str, Any] = {}
+    for each in (found, *imported(found.card)):
+        entries, more = read_protocols(each)
+        theirs, made = entries | theirs, more | made
+    if twice := sorted((theirs.keys() & data.keys()) | (made.keys() & fields.keys())):
+        raise ProtocolFileError(f"{path}: {found.card.name} has {twice} already: use another name")
+    if short is None:
+        if len(data) != 1:
+            raise ProtocolFileError(f"{path} has {[*data]}: name one, {path.name}#NAME")
+        (short,) = data
+    if short not in data:
+        raise ProtocolFileError(f"{path} has no protocol {short!r}; it has {[*data]}")
+    entry = _entry(theirs | data, short, path, ())
+    return ProtocolSource(found, f"{found.card.name}/{short}", entry, made | fields, path)
+
+
 def find_protocol(name: str, cards: dict[str, Found]) -> ProtocolSource | None:
     """The protocol `org/dataset/age@v2`, or of `age@v2` when one
     dataset has it. None when no `protocols.yaml` has the name."""
@@ -216,20 +277,39 @@ def find_protocol(name: str, cards: dict[str, Found]) -> ProtocolSource | None:
     return hits[0] if hits else None
 
 
-def test_sets(source: ProtocolSource) -> dict[str, list[str]]:
-    """The test sets of a protocol, each with the splits or the fold of a benchmark it reads."""
+def _data(source: ProtocolSource) -> tuple[Data, Selection | None]:
     name, card = source.name, source.found.card
     try:
         data = Data.model_validate(source.entry.get("data"))
+        rule = Selection.read(data.where, data.parts, data.seed)
     except ValidationError as exc:
+        what = "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors())
+        raise ProtocolFileError(f"{name}: data: {what}") from None
+    except ValueError as exc:
         raise ProtocolFileError(f"{name}: data: {exc}") from None
     if (data.split is None) == (data.benchmark is None):
         raise ProtocolFileError(f"{name}: data: give either split or benchmark")
+    if data.part is not None and data.part not in data.parts:
+        raise ProtocolFileError(f"{name}: data: part: {data.part!r} is not in {[*data.parts]}")
+    if unknown := [layer for layer in data.where if layer not in card.layers]:
+        raise ProtocolFileError(
+            f"{name}: data: where: {card.name} has no layer {unknown}; it has {[*card.layers]}"
+        )
+    return data, rule if rule.where or rule.parts else None
+
+
+def _bases(source: ProtocolSource, data: Data) -> dict[str, list[str]]:
+    """The test sets before anything is chosen of them."""
+    name, card = source.name, source.found.card
     if data.benchmark is None:
         splits = [data.split] if isinstance(data.split, str) else list(data.split or [])
         if unknown := [s for s in splits if s not in card.splits]:
-            raise ProtocolFileError(f"{name}: {card.name} has no split {unknown}")
+            raise ProtocolFileError(
+                f"{name}: {card.name} has no split {unknown}; it has {[*card.splits]}"
+            )
         return {"-".join(splits): splits}
+    if card.files is None:
+        raise ProtocolFileError(f"{name}: data: a benchmark needs a card of the format 3")
     count = len(_folds(source.found, data.benchmark))
     if data.fold == "each":
         return {f"fold{i}": [f"{data.benchmark}#{i}"] for i in range(count)}
@@ -238,8 +318,38 @@ def test_sets(source: ProtocolSource) -> dict[str, list[str]]:
     return {f"fold{data.fold}": [f"{data.benchmark}#{data.fold}"]}
 
 
+def parts_of(source: ProtocolSource) -> dict[str, list[str]]:
+    """Every set of samples of a protocol, each with the splits it reads: the parts, or the test
+    sets when the data is not divided."""
+    data, rule = _data(source)
+    sets = _bases(source, data)
+    if rule is None:
+        return sets
+    out = {}
+    for name, splits in sets.items():
+        for part in rule.parts or (None,):
+            key = name if part is None else part if len(sets) == 1 else f"{name}-{part}"
+            out[key] = [f"{split}?{replace(rule, part=part)}" for split in splits]
+    return out
+
+
+def test_sets(source: ProtocolSource) -> dict[str, list[str]]:
+    """The test sets of a protocol, each with the splits or the fold of a benchmark it reads."""
+    data, _ = _data(source)
+    sets = parts_of(source)
+    if not data.parts:
+        return sets
+    part = data.part or "test"
+    if part not in data.parts:
+        raise ProtocolFileError(
+            f"{source.name}: data: part: name the part that is scored, one of {[*data.parts]}"
+        )
+    return {k: v for k, v in sets.items() if k == part or k.endswith(f"-{part}")}
+
+
 def needed(source: ProtocolSource) -> dict[str, frozenset[str]]:
-    """The codes of the files of each test set of a protocol."""
+    """The codes of the files of each test set of a protocol; those of the whole split when only
+    some of its samples are chosen."""
     return {
         name: frozenset().union(*(fold_codes(source.found, split) for split in splits))
         for name, splits in test_sets(source).items()
@@ -250,6 +360,7 @@ def fold_codes(found: Found, split: str) -> frozenset[str]:
     """The codes of the files of a split of a card of the format 3, or of the test part of a fold
     of a benchmark (`age/utkface-5splits@v2#0`)."""
     assert found.card.listed is not None
+    split = split_name(split)[0]
     if split in found.card.listed.splits:
         return found.card.listed.splits[split]
     ref, _, fold = split.partition("#")
@@ -267,7 +378,7 @@ def fold_codes(found: Found, split: str) -> frozenset[str]:
 def version_codes(found: Found, version: str, split: str) -> frozenset[str]:
     """The codes of `split` of the version `version` of a dataset: that of the card, or one that
     the card names in `same_samples`. Without a version, the first of them that has the split."""
-    card = found.card
+    card, split = found.card, split_name(split)[0]
     versions = [version] if version else [card.version, *card.same_samples]
     for name in versions:
         if name == card.version:

@@ -103,8 +103,8 @@ class Export:
 
 
 def write_export(name: str, out: Path | None = None, catalogs: list[Path] | None = None) -> Export:
-    """The export of the protocol `name` (`org/dataset/age@v2`), written to the file `out` when
-    it is given. A file that exists is not replaced."""
+    """The export of the protocol `name` (`org/dataset/age@v2`, or the YAML file of an own one),
+    written to the file `out` when it is given. A file that exists is not replaced."""
     from tysirai import __version__
 
     if out is not None and out.exists():
@@ -114,7 +114,7 @@ def write_export(name: str, out: Path | None = None, catalogs: list[Path] | None
         raise ExchangeError(
             f"{name}: no protocols.yaml of a dataset has it, and only such a protocol is exported"
         )
-    protocol = load_protocol(source.name, [source.found.catalog])
+    protocol = load_protocol(name, [source.found.catalog])
     card = source.found.card
     assert card.files is not None
     folder, short = source.found.catalog / card.short_name, card.short_name

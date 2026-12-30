@@ -34,13 +34,23 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from string import Formatter
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from tysirai.catalog.cards import DatasetCard
 from tysirai.catalog.listed import file_code
-from tysirai.catalog.protocols import ProtocolFileError, fold_codes, version_codes
+from tysirai.catalog.protocols import (
+    ProtocolFileError,
+    fold_codes,
+    is_file_name,
+    parts_of,
+    version_codes,
+)
 from tysirai.catalog.scanner import LISTED, Copy, Registry, verify_split
+from tysirai.catalog.selection import Selection, split_name
 from tysirai.catalog.tiers import Found, find_card
+
+if TYPE_CHECKING:
+    from tysirai.eval.protocol import MadeField
 
 __all__ = [
     "DataNotFoundError",
@@ -169,6 +179,10 @@ class SplitSource:
     """Of an alternative: each file to the path of its sample, which gives the id and the labels."""
     left_out: int = 0
     """Samples of the split that the alternative does not have (`missing="drop"`)."""
+    selection: Selection | None = None
+    """What is chosen of the split (`tysirai.catalog.selection`)."""
+    chosen: frozenset[str] | None = None
+    """The ids of the chosen samples."""
 
     def sample_of(self, rel: str) -> str:
         """The path in the id of the sample that a file shows."""
@@ -181,15 +195,19 @@ class SplitSource:
             return None
         try:
             codes = version_codes(self.found, dataset.partition("@")[2], split)
-            rule = self.card.samples.id
-            return {rule.format(path=self.known[c]) for c in codes & self.known.keys()}
+            rule, (_, chosen) = self.card.samples.id, split_name(split)
+            ids = {rule.format(path=self.known[c]) for c in codes & self.known.keys()}
+            # by the parts alone: with `where`, these are more samples than the split has
+            return {i for i in ids if chosen is None or chosen.takes(_group(self.card, i))}
         except (ProtocolFileError, LookupError):  # LookupError: an id that needs more than a path
             return None
 
     @property
     def size(self) -> int:
-        """The number of samples: the size in the card, or, for a fold of a benchmark and for an
-        alternative, which are images, the number of files."""
+        """The number of samples: those that are chosen, or the size in the card, or, for
+        a fold of a benchmark and for an alternative, which are images, the number of files."""
+        if self.chosen is not None:
+            return len(self.chosen)
         known = None if self.samples else self.card.splits.get(self.split)
         return len(self.files) if known is None else known.size
 
@@ -211,9 +229,24 @@ def resolve_split(
     `image_cropped`, gives its images in place of the official ones; `missing="drop"` then leaves
     out the samples that it does not have, which are an error otherwise.
 
+    A split can have a selection after its name (`tysirai.catalog.selection`); its files are then
+    checked and its labels read here, to know the samples.
+
     Raises `CatalogError` for an unknown name and `DataNotFoundError` when no complete local
     copy of the split is registered, or none has the fields of `needs`.
     """
+    if "?" in split:
+        registry = registry if registry is not None else Registry()
+        try:
+            base, rule = split_name(split)
+        except ValueError as exc:
+            raise DataNotFoundError(str(exc)) from None
+        assert rule is not None
+        whole = resolve_split(
+            name, base, registry=registry, catalogs=catalogs, needs={*needs, *rule.where},
+            missing=missing, stacklevel=stacklevel + 1,
+        )  # fmt: skip
+        return replace(whole, selection=rule, chosen=_choose(whole, rule, registry))
     found = find_card(name, catalogs)
     card = found.card
     if not found.pinned:
@@ -274,6 +307,31 @@ def resolve_split(
         card, copy, split, {rel: variant.files[rel] for rel in variant.splits[split]},
         frozenset(needed),
     )  # fmt: skip
+
+
+def _group(card: DatasetCard, sample_id: str) -> str:
+    """What a part never divides: the cluster of the sample, or the sample."""
+    try:
+        return sample_id if card.cluster is None else card.cluster.of(sample_id)
+    except ValueError as exc:
+        raise DataNotFoundError(f"{card.name}: {exc}") from None
+
+
+def _choose(source: SplitSource, rule: Selection, registry: Registry) -> frozenset[str]:
+    data = _read_split(source, registry, rehash=False)
+    if lost := sorted(set(rule.where) - set(data.column_names)):
+        raise DataNotFoundError(f"{source.card.name}: this copy has no {lost}")
+    rows = data.select_columns(["sample_id", *rule.where])
+    ids = [
+        str(row["sample_id"])
+        for row in rows
+        if rule.fits(row) and rule.takes(_group(source.card, str(row["sample_id"])))
+    ]
+    if not ids:
+        raise DataNotFoundError(
+            f"{source.card.name}: no sample of {source.split!r} fits {rule}: check the values"
+        )
+    return frozenset(ids)
 
 
 def _codes_of(registry: Registry, card: DatasetCard, key: str) -> Iterator[tuple[Copy, _Codes]]:
@@ -406,6 +464,9 @@ def read_split(source: SplitSource, registry: Registry, *, rehash: bool = False)
     A run never leaves samples out by itself, since its score would be of another set: when an
     array or a scan of `source.needs` is missing in some samples, this is an error."""
     data = _read_split(source, registry, rehash=rehash)
+    if source.chosen is not None:
+        ids = data["sample_id"]
+        data = data.select([i for i, sid in enumerate(ids) if str(sid) in source.chosen])
     for name in sorted(source.needs & set(source.card.samples.arrays) & set(data.column_names)):
         if count := data.data.column(name).null_count:
             raise DataNotFoundError(
@@ -571,6 +632,10 @@ def load_dataset(
     """One split of a dataset as a `datasets.Dataset` with `sample_id` and the card fields that
     the copy has. With `needs`, a copy without one of these fields is passed over.
 
+    In place of a dataset, `name` can be a protocol of a dataset (`org/dataset/age@v2`) or the YAML
+    file of one (`my.yaml`): `split` is then one of its parts or test sets, and only the fields of
+    its `inputs` and its `target` are given.
+
     `needs=["image_cropped"]` asks for the field of an alternative of the card, in place of the
     official images; `missing="drop"` leaves out the samples that it does not have.
     `needs=["face"]` asks for a field that the dataset makes from another one, after `tysirai data
@@ -583,19 +648,68 @@ def load_dataset(
     of the split is registered, and `ScanError` when a file of the copy changed.
     """
     registry = registry if registry is not None else Registry()
-    fields, made = set(needs), None
+    if is_file_name(name) or name.count("/") == 2:
+        if needs or missing != "error":
+            raise ValueError(f"{name}: a protocol says itself what it reads: no needs, no missing")
+        return _load_protocol(name, split, registry, catalogs, rehash)
+    fields, made = set(needs), {}
     if fields and (found := find_card(name, catalogs)).card.files is not None:
-        from tysirai.data.fields import attach, made_fields  # needs torch
+        from tysirai.data.fields import made_fields  # needs torch
 
-        asked = [field for key, field in made_fields(found).items() if key in fields]
-        if len(asked) > 1:
-            names = [field.name for field in asked]
-            raise DataNotFoundError(f"{name}: ask for one field made from another, not {names}")
-        made = asked[0] if asked else None
+        made = made_fields(found)
+    return _load(name, split, fields, made, missing, registry, catalogs, rehash, name)
+
+
+def _load(
+    name: str, split: str, fields: set[str], known: dict[str, MadeField],
+    missing: Literal["error", "drop"], registry: Registry, catalogs: list[Path] | None,
+    rehash: bool, asked_as: str,
+) -> Any:  # fmt: skip
+    asked = [field for key, field in known.items() if key in fields]
+    if len(asked) > 1:
+        names = [field.name for field in asked]
+        raise DataNotFoundError(f"{name}: ask for one field made from another, not {names}")
+    made = asked[0] if asked else None
     kept = made is not None and made.source in fields
     source = resolve_split(
-        name, split, registry=registry, catalogs=catalogs, missing=missing, stacklevel=2,
+        name, split, registry=registry, catalogs=catalogs, missing=missing, stacklevel=3,
         needs=fields if made is None else fields - {made.name} | {made.source},
     )  # fmt: skip
     data = read_split(source, registry, rehash=rehash)
-    return data if made is None else attach(data, made, source, missing, kept)
+    if made is None:
+        return data
+    from tysirai.data.fields import attach
+
+    return attach(data, made, source, missing, kept, asked_as)
+
+
+def _load_protocol(
+    name: str, part: str, registry: Registry, catalogs: list[Path] | None, rehash: bool
+) -> Any:
+    """One set of samples of a protocol, with the fields that it names and no other."""
+    import datasets
+
+    from tysirai.eval.protocol import find_source, made_field, returned
+
+    source = find_source(name, catalogs)
+    if source is None:
+        raise DataNotFoundError(f"protocol {name} not found")
+    sets, fields = parts_of(source), returned(source)
+    if part not in sets:
+        raise DataNotFoundError(f"{name} has no {part!r}; it has {[*sets]}")
+    card = source.found.card
+    ref, where = f"{card.name}@{card.version}", [source.found.catalog]
+    made = {k: made_field(source.found, k, about) for k, about in source.fields.items()}
+    missing: Literal["error", "drop"] = (
+        "drop" if source.entry["data"].get("missing") == "drop" else "error"
+    )
+    asked_as = ref if source.file is None else str(source.file)
+    read = [
+        _load(ref, split, set(fields), made, missing, registry, where, rehash, asked_as)
+        for split in sets[part]
+    ]
+    if lost := [f for f in fields if f not in read[0].column_names]:
+        raise DataNotFoundError(f"{name}: {ref} has no field {lost}")
+    return datasets.concatenate_datasets(
+        [data.select_columns(["sample_id", *fields]) for data in read]
+    )
