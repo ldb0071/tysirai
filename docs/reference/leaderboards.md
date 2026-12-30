@@ -349,7 +349,12 @@ snapshot tag, so a new snapshot appears without a change of code. Its tabs:
    and a link to the dataset card. On the age board, also the MAE by group of the test set,
    with a selector: the age groups (`mae_by_group` of the row) and each layer of
    `mae_by_layer` (gender, race), each cell with the images scored in the group. The view is
-   hidden when no row of the test set has groups.
+   hidden when no row of the test set has groups. On a single-label board (brain,
+   histopathology, retina), also a chart of the error on the 5%, 10%, ... 100% of the samples that
+   each model is surest of (`error_at_coverage` of the row), with a table of the values. The build
+   computes them from the stored predictions, so no model runs again; the chart is hidden for an
+   edition built before them. The first eight models of the board have a color each, the others
+   are grey.
 3. **Datasets**: the test sets of the protocol from `datasets` of `board.json`: name (a link
    to the card on Hugging Face), title, group, split, samples, whether it is averaged, paper,
    year, source, license, and whether the terms allow redistribution and commercial use.

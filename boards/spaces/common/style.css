@@ -52,11 +52,38 @@ th[aria-sort="descending"] button.sort::after { content: " \2193"; }
 th[aria-sort="ascending"] button.sort::after { content: " \2191"; }
 td.num { text-align: right; }
 
-#plot svg { width: 100%; max-width: 980px; height: auto; }
-#plot .grid { stroke: var(--line); }
-#plot .tick, #plot .label { fill: var(--muted); font-size: 11px; }
-#plot .axis { fill: var(--fg); font-size: 13px; }
+#plot svg, #curves-plot svg { width: 100%; max-width: 980px; height: auto; }
+#plot .grid, #curves-plot .grid { stroke: var(--line); }
+#plot .tick, #plot .label, #curves-plot .tick { fill: var(--muted); font-size: 11px; }
+#plot .axis, #curves-plot .axis { fill: var(--fg); font-size: 13px; }
 #plot .dot { fill: var(--accent); fill-opacity: 0.85; }
 th:has(a.card-link) button.sort { width: auto; padding-right: 2px; }
 th a.card-link { padding-right: 10px; font-weight: normal; text-decoration: none; }
 #dataset-card { align-self: center; }
+
+/* The error curves (#965). The order of the colors keeps neighbours apart for color-blind readers,
+   on the light and the dark background; 0 is a model without a color of its own. */
+:root {
+  --curve-0: color-mix(in srgb, var(--muted) 45%, var(--bg)); --curve-1: #257de0; --curve-2: #f47230; --curve-3: #00b894; --curve-4: #f2a600;
+  --curve-5: #ee7fac; --curve-6: #008a17; --curve-7: #6a4ce2; --curve-8: #ec4647;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --curve-1: #338ced; --curve-2: #e76624; --curve-3: #00a888; --curve-4: #d28e05;
+    --curve-5: #e24d8b; --curve-6: #0aac23; --curve-7: #9887ef; --curve-8: #eb6263;
+  }
+}
+.curve-0, .key-0 { --own: var(--curve-0); }
+.curve-1, .key-1 { --own: var(--curve-1); }
+.curve-2, .key-2 { --own: var(--curve-2); }
+.curve-3, .key-3 { --own: var(--curve-3); }
+.curve-4, .key-4 { --own: var(--curve-4); }
+.curve-5, .key-5 { --own: var(--curve-5); }
+.curve-6, .key-6 { --own: var(--curve-6); }
+.curve-7, .key-7 { --own: var(--curve-7); }
+.curve-8, .key-8 { --own: var(--curve-8); }
+.curve { fill: none; stroke: var(--own); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.curve:hover { stroke-width: 4; }
+.pointer { stroke: var(--muted); pointer-events: none; }
+#curves-legend { display: flex; flex-wrap: wrap; gap: 4px 18px; font-variant-numeric: tabular-nums; }
+.key::before { content: ""; display: inline-block; width: 16px; height: 3px; margin-right: 6px; vertical-align: middle; background: var(--own); }

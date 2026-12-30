@@ -169,7 +169,9 @@ Samples with the same confidence are taken together with their mean error, so th
 files does not count. A sample without a prediction comes last and is wrong, and `coverage@err5`
 never counts it as answered. Only the order of the confidences matters: a model can have a bad
 `ece` and a good `aurc`. `metrics.json` also has `error_at_coverage`, the error on the 5%, 10%, ...
-100% of the samples with the highest confidence.
+100% of the samples with the highest confidence, when the protocol lists one of these metrics. The
+build of a single-label board computes it for every run, and the page of the board draws it
+([Leaderboards](leaderboards.md)).
 
 `coverage@err5` finds its limit **on the test set**. It describes the model, and it is not a promise
 for new images: choose the limit for real use on validation data. A stored run is scored again with

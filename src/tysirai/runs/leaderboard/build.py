@@ -45,6 +45,9 @@ value of each question; a question outside the part of the metric has none. When
 metric is a VQA metric, the runs must have read the same data (card, variant and files), so
 that the rows pair the same questions.
 
+The scores of a single-label dataset have `error_at_coverage`, the error on the 5%, 10%, ... 100%
+of the samples with the highest confidence, which the page of the board draws.
+
 Each row lists the training datasets of its card (`training`) and flags a training dataset
 that is a test dataset of the board without a declared benchmark part (`test_overlap`).
 
@@ -87,7 +90,7 @@ from tysirai.core.taxonomy import TaxonomyError, TaxonomyRecord, taxonomy_record
 from tysirai.eval.metrics.card import card_for, in_family, pack_values, per_sample_of
 from tysirai.eval.metrics.detection import image_curves, normalized, resampled_ap
 from tysirai.eval.metrics.multiclass import fill_missing as fill_multiclass
-from tysirai.eval.metrics.multiclass import quadratic_kappa
+from tysirai.eval.metrics.multiclass import quadratic_kappa, score_multiclass
 from tysirai.eval.metrics.multilabel import class_aurocs, metric_name
 from tysirai.eval.metrics.multilabel import fill_missing as fill_multilabel
 from tysirai.eval.metrics.selective import SELECTIVE, selective
@@ -497,7 +500,10 @@ def _row(
         missing = sorted(d.name for d in part.protocol.datasets if d.name not in scores)
         if missing:
             raise BoardError([f"{name}: run {run.id} has no scores for {missing}"])
-        datasets |= {d.name: scores[d.name] for d in part.protocol.datasets}
+        datasets |= {
+            d.name: _with_curve(run, part.protocol, d.name, scores[d.name])
+            for d in part.protocol.datasets
+        }
     ranked = [p for p in parts if p.entry.average]
     metrics = [
         m for m in ranked[0].protocol.metrics if all(m in p.protocol.metrics for p in ranked)
@@ -563,6 +569,25 @@ def _row(
         # None: not trained by TysirAI, or without a record
         "seeds": None if None in seeds else sorted({s for own in seeds for s in own or []}),
     }
+
+
+def _with_curve(
+    run: Run, protocol: Protocol, dataset: str, scores: dict[str, Any]
+) -> dict[str, Any]:
+    """The `scores` of a single-label dataset with `error_at_coverage`, computed from the
+    predictions for a run whose protocol has no metric that saves it (#965)."""
+    if protocol.multiclass is None or "error_at_coverage" in scores:
+        return scores
+    records = run.predictions(dataset)
+    found = score_multiclass(
+        [r["prediction"] for r in records],
+        [int(r["label"]) for r in records],
+        k=len(protocol.multiclass.classes),
+        metrics=["aurc"],
+        primary="aurc",
+        resamples=0,
+    )
+    return {**scores, "error_at_coverage": found.curve}
 
 
 def _made_with(runs: Sequence[Run]) -> dict[str, list[str | None]]:
