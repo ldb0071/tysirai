@@ -519,6 +519,70 @@ def data_make(
     )
 
 
+def _show_archives(result: dict[str, Any], verb: str, as_json: bool) -> None:
+    """The plan or the result of a download or an extraction."""
+    if as_json:
+        typer.echo(json.dumps(result, indent=2))
+        return
+    console.print(f"{escape(result['dataset'])}, license: {escape(result['license'])}")
+    for name in result["ready"]:
+        console.print(f"  {escape(name)}: already there")
+    for name, item in result["todo"].items():
+        count = "" if verb == "download" else f"{item['files']} files, "
+        console.print(f"  {escape(name)}: {count}{item['size'] / 1e6:,.0f} MB")
+    for name, why in result["skipped"].items():
+        console.print(f"  {escape(name)}: left alone, {escape(why)}")
+    for name in result["missing"]:
+        console.print(f"  [bold red]{escape(name)}: missing[/]")
+    folder = escape(result["folder"])
+    if not result["done"]:
+        console.print(f"Nothing is written yet. Add --yes to {verb} into {folder}")
+    elif not result["missing"]:
+        console.print(f"complete: {folder}")
+
+
+_YES = typer.Option("--yes", help="Do it; without it, only the plan is shown.")
+
+
+@data_app.command("download")
+def data_download(
+    name: Annotated[
+        str, typer.Argument(help="Dataset, e.g. tysirai/UTKFace@v2, or file://CARD_FOLDER.")
+    ],
+    to: Annotated[Path, typer.Option("--to", help="Folder for the archives.")],
+    yes: Annotated[bool, _YES] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Machine-readable output.")] = False,
+) -> None:
+    """Download the archives of a dataset from its official addresses, checked against its card."""
+    try:
+        result = service.data_download(name, to, yes)
+    except ServiceError as exc:
+        _fail(exc)
+    _show_archives(result, "download", as_json)
+
+
+@data_app.command("extract")
+def data_extract(
+    name: Annotated[
+        str, typer.Argument(help="Dataset, e.g. tysirai/UTKFace@v2, or file://CARD_FOLDER.")
+    ],
+    source: Annotated[Path, typer.Option("--from", help="Folder of the archives.")],
+    to: Annotated[
+        Path | None, typer.Option("--to", help="Folder to write into (default: that of --from).")
+    ] = None,
+    yes: Annotated[bool, _YES] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Machine-readable output.")] = False,
+) -> None:
+    """Extract the archives of a dataset into the folder tree of its card; replace nothing."""
+    try:
+        result = service.data_extract(name, source, to, yes)
+    except ServiceError as exc:
+        _fail(exc)
+    _show_archives(result, "extract", as_json)
+    if result["missing"]:
+        raise typer.Exit(1)
+
+
 @data_app.command("list")
 def data_list(
     as_json: Annotated[bool, typer.Option("--json", help="Machine-readable output.")] = False,

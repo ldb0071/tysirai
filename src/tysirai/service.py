@@ -743,6 +743,67 @@ def data_make(name: str, source: Path, out: Path, variant: str | None = None) ->
         return make_variant(name, variant, source, out).summary()
 
 
+def data_download(name: str, to: Path, yes: bool = False) -> dict[str, Any]:
+    """The archives of a dataset (`org/name@v1`, or a card folder as `file://PATH`) that are not
+    in the folder `to` yet; with `yes` they are downloaded and checked against the card
+    (`tysirai.data.archives`)."""
+    from tysirai.data import archives
+
+    _check_bool("yes", yes)
+    with _archive_errors():
+        plan = archives.plan_download(archives.read(name), Path(to))
+        if yes:
+            archives.download(plan)
+    files = {n: {"files": 1, "size": a.size} for n, a in plan.todo.items()}
+    return _archive_plan(plan, files, yes)
+
+
+def data_extract(
+    name: str, source: Path, to: Path | None = None, yes: bool = False
+) -> dict[str, Any]:
+    """The files that the archives in `source` would give in the folder `to` (default:
+    `source`), by the `files.yaml` of the card; with `yes` they are written."""
+    from tysirai.data import archives
+
+    _check_bool("yes", yes)
+    with _archive_errors():
+        target = Path(source if to is None else to)
+        plan = archives.plan_extract(archives.read(name), Path(source), target)
+        if yes:
+            archives.extract(plan)
+    files = {
+        Path(a).name: {"files": len(f), "size": sum(size for *_, size in f)}
+        for a, f in plan.todo.items()
+    }
+    return _archive_plan(plan, files, yes)
+
+
+@contextmanager
+def _archive_errors() -> Iterator[None]:
+    from tysirai.catalog.tiers import CatalogError
+    from tysirai.data.archives import ArchiveError
+    from tysirai.hosts.config import ConfigError
+    from tysirai.hosts.names import RefError
+
+    with _raised(usage=(RefError,), failed=(ArchiveError, CatalogError, ConfigError, OSError)):
+        yield
+
+
+def _archive_plan(plan: Any, files: dict[str, Any], done: bool) -> dict[str, Any]:
+    return {
+        "dataset": plan.release.name,
+        "license": plan.release.license,
+        "source": plan.release.source,
+        "folder": str(plan.folder),
+        "todo": files,
+        "ready": plan.ready,
+        "skipped": plan.skipped,
+        "missing": plan.missing,
+        "size": plan.size,
+        "done": done or not files,
+    }
+
+
 def data_list() -> list[dict[str, Any]]:
     """The datasets of the catalogs, their terms, and the splits available locally."""
     from tysirai.catalog.cards import CardError

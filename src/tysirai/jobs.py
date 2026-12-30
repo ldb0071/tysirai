@@ -60,6 +60,8 @@ KINDS: dict[str, tuple[str, ...]] = {
     "data_scan": ("paths",),
     "data_overlap": ("out",),
     "data_make": ("source", "out"),
+    "data_download": ("to",),
+    "data_extract": ("source", "to"),
     "runs_merge": ("source",),
     "runs_score": (),
     "catalog_refresh": (),

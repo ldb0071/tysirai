@@ -1,0 +1,193 @@
+"""Download and extraction of the archives of a dataset, on small synthetic archives."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import sys
+import tarfile
+import types
+import zipfile
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from tysirai import service
+from tysirai.data import archives
+
+RULE = {"name": "part{n}.zip", "use": "extract", "into": "p{n}"}
+
+
+def zipped(files: dict[str, bytes]) -> bytes:
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as z:
+        for name, data in files.items():
+            z.writestr(name, data)
+    return out.getvalue()
+
+
+def card(tmp_path: Path, listed: dict[str, bytes], *entries: dict[str, Any]) -> str:
+    folder = tmp_path / "Toy"
+    folder.mkdir(exist_ok=True)
+    files = {
+        name: {
+            "url": f"https://example.org/{name}",
+            "size": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+        }
+        for name, data in listed.items()
+    }
+    data = {
+        "card": "dataset-card/3",
+        "name": "lab/Toy",
+        "version": "v1",
+        "license": {"name": "MIT"},
+        "acquire": {"source": "https://example.org"},
+        "files": {"archives": files},
+    }
+    (folder / "card.yaml").write_text(yaml.safe_dump(data), encoding="utf-8")
+    tree = {"files": "files/1", "card": "lab/Toy@v1", "archives": list(entries or [RULE])}
+    (folder / "files.yaml").write_text(yaml.safe_dump(tree), encoding="utf-8")
+    return f"file://{folder.as_posix()}"
+
+
+def written(folder: Path) -> dict[str, bytes]:
+    return {
+        p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*") if p.is_file()
+    }
+
+
+@pytest.fixture
+def web(monkeypatch: pytest.MonkeyPatch) -> dict[str, bytes]:
+    """The files of the website, given by a stand-in for gdown."""
+    site: dict[str, bytes] = {}
+    fake = types.ModuleType("gdown")
+
+    class DownloadError(Exception):
+        pass
+
+    def get(url: str, output: str, **_: Any) -> None:
+        name = url.rsplit("/", 1)[1]
+        if name not in site:
+            raise DownloadError("404")
+        Path(output).write_bytes(site[name])
+
+    fake.download = get  # type: ignore[attr-defined]
+    fake.exceptions = types.SimpleNamespace(DownloadError=DownloadError)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "gdown", fake)
+    return site
+
+
+def test_download(tmp_path: Path, web: dict[str, bytes]) -> None:
+    a, b = zipped({"x": b"1"}), zipped({"x": b"2"})
+    name, to = card(tmp_path, {"part1.zip": a, "part2.zip": b}), tmp_path / "in"
+    web["part1.zip"] = a
+    plan = service.data_download(name, to)
+    assert list(plan["todo"]) == ["part1.zip", "part2.zip"] and not plan["done"]
+    assert plan["size"] == len(a) + len(b) and not to.exists()  # a plan writes nothing
+    with pytest.raises(service.ServiceError, match=r"part2\.zip was not downloaded"):
+        service.data_download(name, to, yes=True)
+    web["part2.zip"] = b"another file"
+    with pytest.raises(service.ServiceError, match="not the file of the card"):
+        service.data_download(name, to, yes=True)
+    assert set(written(to)) == {"part1.zip", "part2.zip.unchecked"}  # never its real name
+    (to / "part2.zip.unchecked").unlink()
+    web["part2.zip"] = b
+    assert service.data_download(name, to, yes=True)["done"]
+    assert written(to) == {"part1.zip": a, "part2.zip": b}
+    (to / "part1.zip").write_bytes(b"mine")
+    with pytest.raises(service.ServiceError, match="never replaced"):
+        service.data_download(name, to, yes=True)
+    assert (to / "part1.zip").read_bytes() == b"mine"
+
+
+def test_extract(tmp_path: Path) -> None:
+    a = zipped({"s/f.txt": b"one", "__MACOSX/f": b"", "s/.DS_Store": b""})
+    tar = io.BytesIO()
+    with tarfile.open(fileobj=tar, mode="w:gz") as t:
+        info = tarfile.TarInfo("deep/g.txt")
+        info.size = 3
+        t.addfile(info, io.BytesIO(b"two"))
+    source, to = tmp_path / "in", tmp_path / "out"
+    source.mkdir()
+    (source / "part1.zip").write_bytes(a)
+    (source / "more.tar.gz").write_bytes(tar.getvalue())
+    (source / "partx.zip").write_bytes(a)  # a part has no letters
+    name = card(
+        tmp_path,
+        {"part1.zip": a, "part2.zip": a},
+        RULE | {"strip": "s"},
+        {"name": "more*", "use": "extract", "flat": True},
+    )
+    plan = service.data_extract(name, source, to)
+    assert plan["todo"] == {
+        "more.tar.gz": {"files": 1, "size": 3},
+        "part1.zip": {"files": 1, "size": 3},
+    }
+    assert plan["missing"] == ["part2.zip"] and "partx.zip" in plan["skipped"]
+    assert not to.exists()
+    service.data_extract(name, source, to, yes=True)
+    assert written(to) == {"p1/f.txt": b"one", "g.txt": b"two"}
+    again = service.data_extract(name, source, to, yes=True)
+    assert again["todo"] == {} and again["ready"] == ["more.tar.gz", "part1.zip"]
+    (to / "g.txt").write_bytes(b"mine!")
+    with pytest.raises(service.ServiceError, match="never replaced"):
+        service.data_extract(name, source, to, yes=True)
+    assert (to / "g.txt").read_bytes() == b"mine!"
+
+
+@pytest.mark.parametrize("inside", ["../f", "/f", "a/../../f", "C:/f", "f:stream"])
+def test_a_path_outside_the_folder_is_refused(tmp_path: Path, inside: str) -> None:
+    source = tmp_path / "in"
+    source.mkdir()
+    (source / "part1.zip").write_bytes(zipped({inside: b"x"}))
+    with pytest.raises(service.ServiceError, match="unsafe or unexpected path"):
+        service.data_extract(card(tmp_path, {}), source, tmp_path / "out", yes=True)
+    assert not (tmp_path / "out").exists()
+
+
+def test_bad_archives_are_refused(tmp_path: Path) -> None:
+    source, to = tmp_path / "in", tmp_path / "out"
+    source.mkdir()
+    name = card(tmp_path, {}, {"name": "*", "use": "extract"})
+    with pytest.raises(service.ServiceError, match="no archive in"):
+        service.data_extract(name, source, to)
+    (source / "a.zip").write_bytes(zipped({"f": b"1"}))
+    (source / "b.zip").write_bytes(zipped({"F": b"2"}))  # one file on Windows and macOS
+    with pytest.raises(service.ServiceError, match="both have F"):
+        service.data_extract(name, source, to)
+    (source / "b.zip").unlink()
+    with tarfile.open(source / "c.tar", "w") as t:
+        link = tarfile.TarInfo("l")
+        link.type, link.linkname = tarfile.SYMTYPE, "/etc"
+        t.addfile(link)
+    with pytest.raises(service.ServiceError, match="links or devices"):
+        service.data_extract(name, source, to)
+    (source / "c.tar").unlink()
+    raw = bytearray(zipped({"f": b"content of the file"}))
+    raw[raw.index(b"content")] ^= 1
+    (source / "a.zip").write_bytes(raw)
+    with pytest.raises(service.ServiceError, match=r"a\.zip is damaged"):
+        service.data_extract(name, source, to, yes=True)
+    assert written(to) == {}  # neither the file nor its part
+
+
+def test_a_wrong_card_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(service.ServiceError, match="no addresses"):
+        service.data_download(card(tmp_path, {}), tmp_path / "in")
+    with pytest.raises(service.ServiceError, match="cannot read the archives"):
+        service.data_download(card(tmp_path, {"../x.zip": b"x"}), tmp_path / "in")
+    with pytest.raises(service.ServiceError, match="not parts of the name"):
+        service.data_extract(card(tmp_path, {}, RULE | {"into": "{day}"}), tmp_path)
+    with pytest.raises(service.UsageError):
+        service.data_download("Toy", tmp_path / "in")
+
+
+def test_a_name_is_found_in_the_catalogs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    card(tmp_path, {"part1.zip": b"x"})
+    monkeypatch.setattr(archives, "catalog_dirs", lambda core=True: [tmp_path])
+    assert service.data_download("lab/Toy@v1", tmp_path / "in")["dataset"] == "lab/Toy@v1"
+    with pytest.raises(service.ServiceError, match=r"the catalogs have \['v1'\]"):
+        service.data_download("lab/Toy@v2", tmp_path / "in")

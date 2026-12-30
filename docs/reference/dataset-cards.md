@@ -451,3 +451,53 @@ arrays:
    `training.json`. A training or an evaluation on a card with other `beams`, `heights`, `rows` or
    `pose`, or without a `sensor`, is refused. The columns, the azimuth and the range can differ: they choose the part and
    the size of the image.
+
+## 14. Download and extract the archives
+
+Two commands work for every dataset whose card folder describes the archives. Each shows its plan
+first and changes nothing without `--yes`.
+
+```bash
+tysirai data download org/name@v2 --to downloads                    # what is missing, its size, the license
+tysirai data download org/name@v2 --to downloads --yes
+tysirai data extract org/name@v2 --from downloads --to data/name --yes
+tysirai data scan data/name
+```
+
+The card gives the address, size and SHA-256 of each archive:
+
+```yaml
+files:
+  archives:
+    part1.tar.gz: {url: https://example.org/part1.tar.gz, size: 873860912, sha256: 257a...}
+```
+
+`files.yaml`, beside the card, says where the files go:
+
+```yaml
+files: files/1
+card: org/name@v2
+archives:
+  - {name: "part{n}.tar.gz", use: extract}
+  - {name: "{day}_labels.zip", use: extract, into: "labels/{day}", flat: true}
+  - {name: "raw_*.zip", use: keep}
+```
+
+| Field | Content |
+|---|---|
+| `name` | The file name. A `{part}` is made of digits, `_` and `-`; `*` is anything. The first entry that fits is used. |
+| `use` | `extract`, or `keep` for an archive that stays packed. |
+| `into` | Folder for the content; it can use the parts of the name. |
+| `strip` | First folder inside the archive that is left out. |
+| `flat` | `true`: only the file names count, the folders inside the archive are left out. |
+
+1. No file is replaced or deleted. A file with another content stops the command.
+2. A download gets its name only when its SHA-256 is that of the card. A second call continues
+   after a stop, for both commands.
+3. A path outside the folder, a link in an archive, and two archives with the same file are refused.
+4. An extracted file that is already there is compared by its size; `tysirai data scan` checks the
+   content.
+5. A dataset behind a form or an account has no addresses. Download it by hand; the extraction
+   works the same.
+6. The cards of `tysirai/catalog` have no `files` section yet. Until then, give a card folder:
+   `file://PATH`. Only these two commands read the section.
