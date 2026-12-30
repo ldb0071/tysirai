@@ -239,10 +239,32 @@ def own_protocol(name: str, catalogs: list[Path] | None = None) -> ProtocolSourc
         if len(data) != 1:
             raise ProtocolFileError(f"{path} has {[*data]}: name one, {path.name}#NAME")
         (short,) = data
+    entries = theirs | data
     if short not in data:
+        entries |= _labels(entries, data, path)
+    if short not in entries or short in theirs:
         raise ProtocolFileError(f"{path} has no protocol {short!r}; it has {[*data]}")
-    entry = _entry(theirs | data, short, path, ())
+    entry = _entry(entries, short, path, ())
     return ProtocolSource(found, f"{found.card.name}/{short}", entry, made | fields, path)
+
+
+def _labels(entries: dict[str, Any], own: dict[str, Any], path: Path) -> dict[str, Any]:
+    """The protocols of the single labels of the entries whose `target` has several:
+    `people@v1` with `target: {age: {metrics: [mae]}}` gives `people-age@v1`."""
+    out: dict[str, Any] = {}
+    for name in own:
+        target = _entry(entries, name, path, ()).get("target")
+        if not isinstance(target, dict):
+            continue
+        base, _, version = name.rpartition("@")
+        for label, how in target.items():
+            if not isinstance(how, dict | None):
+                raise ProtocolFileError(f"{path}: {name}: target.{label}: write its metrics")
+            one = f"{base}-{label}@{version}"
+            if one in entries or one in out:
+                raise ProtocolFileError(f"{path}: {name}: the name {one} is used twice")
+            out[one] = {"extends": name, "target": label, **(how or {})}
+    return out
 
 
 def find_protocol(name: str, cards: dict[str, Found]) -> ProtocolSource | None:
@@ -291,7 +313,7 @@ def _data(source: ProtocolSource) -> tuple[Data, Selection | None]:
         raise ProtocolFileError(f"{name}: data: give either split or benchmark")
     if data.part is not None and data.part not in data.parts:
         raise ProtocolFileError(f"{name}: data: part: {data.part!r} is not in {[*data.parts]}")
-    if unknown := [layer for layer in data.where if layer not in card.layers]:
+    if unknown := [n for n in data.where if n not in card.layers and n not in source.fields]:
         raise ProtocolFileError(
             f"{name}: data: where: {card.name} has no layer {unknown}; it has {[*card.layers]}"
         )

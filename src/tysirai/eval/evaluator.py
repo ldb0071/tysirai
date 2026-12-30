@@ -66,6 +66,7 @@ import numpy as np
 import torch
 
 from tysirai.catalog.cards import ArraySpec
+from tysirai.catalog.derived import trusting_code
 from tysirai.catalog.names import Names, known_names
 from tysirai.catalog.scanner import Registry, ScanError, verify_files
 from tysirai.catalog.selection import split_name
@@ -158,6 +159,8 @@ def _to_tensor(value: Any) -> torch.Tensor:
         return value
     from torchvision.transforms.functional import pil_to_tensor
 
+    if isinstance(value, np.ndarray):  # what a function of a protocol file gave
+        return torch.from_numpy(value)
     if isinstance(value, dict | bytes | bytearray):  # a video column (`tysirai.data.loaders`)
         from tysirai.data.video import decode_video
 
@@ -376,7 +379,26 @@ def _run_prefix(
             for crop, ok, image in zip(crops, found, tensors, strict=True)
         ]
         crops = torch.stack([c.cpu() for c in crops])
+    if then := getattr(protocol.prefix, "then", None):
+        crops = _changed(crops, [spec.make() for spec in then])
     return crops, found
+
+
+def _changed(crops: Any, functions: list[Callable[..., Any]]) -> Any:
+    """Each image after the functions of a protocol file, which get and give a PIL image."""
+    from torchvision.transforms.functional import to_pil_image
+
+    out = []
+    for crop in crops:
+        if crop.dtype != torch.uint8 or crop.ndim != 3 or crop.shape[0] != 3:
+            raise EvaluationError("a function of a protocol takes the RGB image of a model")
+        value = to_pil_image(crop.cpu())
+        for function in functions:
+            value = function(value)
+        if value is None:
+            raise EvaluationError("a function of a protocol gave no image")
+        out.append(_to_tensor(value))
+    return torch.stack(out) if len({t.shape for t in out}) == 1 else out
 
 
 def full_image(image: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
@@ -1251,6 +1273,42 @@ def evaluate(
     run: those of `tysirai sample` with the settings of the protocol are scored, and the missing
     ones are drawn.
     """
+    with trusting_code(trust_code):  # the functions of a protocol file
+        return _evaluate(
+            model,
+            protocol,
+            device=device,
+            batch_size=batch_size,
+            limit=limit,
+            store=store,
+            registry=registry,
+            catalogs=catalogs,
+            trust_code=trust_code,
+            progress=progress,
+            datasets=datasets,
+            overrides=overrides,
+            shard=shard,
+            samples=samples,
+        )
+
+
+def _evaluate(
+    model: GraphModel | str,
+    protocol: Protocol | str,
+    *,
+    device: str | None = None,
+    batch_size: int = 64,
+    limit: int | None = None,
+    store: RunStore | None = None,
+    registry: Registry | None = None,
+    catalogs: list[Path] | None = None,
+    trust_code: bool = False,
+    progress: Callable[[str], None] | None = None,
+    datasets: Sequence[str] | None = None,
+    overrides: Mapping[str, Any] | None = None,
+    shard: tuple[int, int] | None = None,
+    samples: str | Path | None = None,
+) -> Run | None:
     say = progress or (lambda message: None)
     if isinstance(protocol, str):
         protocol = load_protocol(protocol, catalogs)
@@ -1411,6 +1469,7 @@ def resolve_sources(
                 catalogs=catalogs,
                 needs=protocol.media | protocol.layers,
                 missing=entry.missing or "error",
+                fields=entry.fields,
             )
             for split in entry.splits
         ]
@@ -1853,7 +1912,7 @@ def _evaluate_into(
                 sample_input = {input_name: first.unsqueeze(0)}
             else:  # the model input of a prefixed protocol is the prefix output, never the media
                 with torch.inference_mode():
-                    crops = prefix(**{input_name: [first]})[protocol.prefix.output]
+                    crops, _ = _run_prefix(prefix, protocol, [first], None, None)
                 if isinstance(crops, torch.Tensor) and len(crops):
                     sample_input = {input_name: crops[:1].to(torch_device).clone()}
         cluster = srcs[0].card.cluster

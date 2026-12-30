@@ -831,32 +831,46 @@ def evaluate_command(
     part = _shard(shard)
     names = [d.strip() for d in datasets.split(",") if d.strip()] if datasets else None
     try:
+        targets = service.protocol_names(protocol)  # one for each label of a protocol file
         if check:  # the same for every shard
-            checks = service.check_evaluation(
-                name, protocol, device=device, batch_size=batch_size, limit=limit,
-                trust_code=trust_code, datasets=names, overrides=overrides or None,
-                allow_withdrawn=allow_withdrawn,
-            )  # fmt: skip
+            checks = [
+                found
+                for one in targets
+                for found in service.check_evaluation(
+                    name, one, device=device, batch_size=batch_size, limit=limit,
+                    trust_code=trust_code, datasets=names, overrides=overrides or None,
+                    allow_withdrawn=allow_withdrawn,
+                )
+            ]  # fmt: skip
             _print_checks(checks, as_json)
-        result = service.evaluate(
-            name, protocol, device=device, batch_size=batch_size, limit=limit,
-            trust_code=trust_code, progress=say,
-            datasets=names, overrides=overrides or None, shard=part,
-            allow_withdrawn=allow_withdrawn, samples=samples,
-        )  # fmt: skip
+        results = [
+            service.evaluate(
+                name, one, device=device, batch_size=batch_size, limit=limit,
+                trust_code=trust_code, progress=say,
+                datasets=names, overrides=overrides or None, shard=part,
+                allow_withdrawn=allow_withdrawn, samples=samples,
+            )
+            for one in targets
+        ]  # fmt: skip
     except ServiceError as exc:
         _fail(exc)
-    if not result["complete"]:  # a shard, the run not complete yet
-        if as_json:
-            typer.echo(json.dumps({"shard": shard, "complete": False}, indent=2))
-        return
     if as_json:
-        typer.echo(
-            json.dumps(
-                {"id": result["id"], "reused": result["reused"], **result["metrics"]}, indent=2
-            )
-        )
+        shown = [
+            {"id": r["id"], "reused": r["reused"], **r["metrics"]}
+            if r["complete"]
+            else {"shard": shard, "complete": False}  # a shard, the run not complete yet
+            for r in results
+        ]
+        typer.echo(json.dumps(shown[0] if len(shown) == 1 else shown, indent=2))
         return
+    for one, result in zip(targets, results, strict=True):
+        if result["complete"]:
+            if len(targets) > 1:
+                console.print(escape(one), soft_wrap=True)
+            _show_scores(result)
+
+
+def _show_scores(result: dict[str, Any]) -> None:
     titles = {"word_accuracy": "Word accuracy", "one_minus_ned": "1 - NED", "mae": "MAE"}
     titles |= {"epsilon_error": "Epsilon-error", "class_accuracy": "Accuracy", "one_off": "One-off"}
     averages = result["metrics"]["averages"]
@@ -1365,11 +1379,14 @@ def protocol_check(
     name: Annotated[
         str, typer.Argument(help="Your YAML file, my.yaml, or e.g. tysirai/UTKFace/age@v2.")
     ],
+    trust_code: Annotated[
+        bool, typer.Option("--trust-code", help="Allow the functions of Python files it names.")
+    ] = False,
     as_json: Annotated[bool, typer.Option("--json", help="Machine-readable output.")] = False,
 ) -> None:
     """Show what a protocol gives: its fields, its sets of samples, and what it still needs."""
     try:
-        about = service.protocol_check(name)
+        about = service.protocol_check(name, trust_code=trust_code)
     except ServiceError as exc:
         _fail(exc)
     if as_json:
@@ -1383,6 +1400,7 @@ def protocol_check(
         size = "size not known" if item["samples"] is None else f"{item['samples']:,} samples"
         scored = "  scored by evaluate" if key in about["scored"] else ""
         lines += [f"  {key:<13} {size}{scored}", *(f"    split {s}" for s in item["split"])]
+    lines += [f"  label         {label}" for label in about["labels"]]
     lines += [
         f"  load_dataset  {about['data'] or 'ready'}",
         f"  evaluate      {'not ready: ' + about['evaluate'] if about['evaluate'] else 'ready'}",

@@ -928,57 +928,95 @@ def data_prepare(
             raise NotFoundError(str(exc)) from exc
 
 
-def protocol_check(name: str) -> dict[str, Any]:
+def protocol_names(protocol: str) -> list[str]:
+    """The protocols to evaluate for `protocol`: one for each label of an entry of a file whose
+    target has several labels with their metrics, or `protocol` itself."""
+    from tysirai.eval.protocol import protocol_names as names
+
+    with _exchange_errors():
+        return names(protocol)
+
+
+def protocol_check(name: str, *, trust_code: bool = False) -> dict[str, Any]:
     """What a protocol of a dataset gives, `org/dataset/age@v2` or the YAML file of an own one:
     the fields a sample has (`returns`), its `sets` with the number of samples (None without a
-    copy of the data) and the split of each, for a training recipe, the `scored` sets, and why
-    the data cannot be read (`data`) or a model cannot be evaluated (`evaluate`), None when it
-    can."""
+    copy of the data) and the split of each, for a training recipe, the `scored` sets, the
+    protocol of each label (`labels`) when the target has several with metrics, and why the data
+    cannot be read (`data`) or a model cannot be evaluated (`evaluate`), None when it can. With
+    `trust_code`, the functions of Python files that the protocol names can run."""
+    from dataclasses import replace
+
+    from tysirai.catalog.derived import bases, closure, trusting_code
     from tysirai.catalog.protocols import ProtocolFileError, parts_of, test_sets
     from tysirai.catalog.scanner import Registry, ScanError
     from tysirai.data.loaders import DataNotFoundError, read_split, resolve_split
-    from tysirai.eval.protocol import ProtocolError, find_source, load_protocol, returned
+    from tysirai.eval.protocol import (
+        ProtocolError,
+        find_source,
+        load_protocol,
+        protocol_names,
+        returned,
+        split_fields,
+    )  # fmt: skip
 
-    with _exchange_errors():
+    with _exchange_errors(), trusting_code(trust_code):
         source = find_source(name)
         if source is None:
             raise NotFoundError(f"no protocols.yaml of a dataset has {name!r}")
         card, fields, sets = source.found.card, returned(source), parts_of(source)
+        models, derived = split_fields(source)
         known = {*card.samples.media, *card.layers, *source.fields}
         known |= {a.field for a in card.alternatives.values() if a.field}
-        if lost := [field for field in fields if field not in known]:
+        used = [*fields, *(s for spec in closure(fields, derived).values() for s in spec.source)]
+        if lost := [field for field in used if field not in known]:
             raise UsageError(f"{source.name}: {card.name} has no field {lost}; it has {[*known]}")
-        reason = data = protocol = None
+        data, reasons = None, []
+        scored: list[str] = []
+        protocols = []
+        names = protocol_names(name)
         try:
             scored = [*test_sets(source)]
-            protocol = load_protocol(name)
-            if problems := protocol.check_datasets([source.found.catalog]):
-                raise ProtocolError(problems, source.name)
-        except (ProtocolError, ProtocolFileError) as exc:
-            scored, reason = [], str(exc)
-        needs = {str(source.fields[f]["from"]) if f in source.fields else f for f in fields}
+        except ProtocolFileError as exc:
+            reasons.append(str(exc))
+        for one in names if scored else []:
+            try:
+                protocol = load_protocol(one)
+                if problems := protocol.check_datasets([source.found.catalog]):
+                    raise ProtocolError(problems, protocol.ref)
+                protocols.append(protocol)
+            except (ProtocolError, ProtocolFileError) as exc:
+                reasons.append(str(exc))
+        needs = {p.target for p in protocols if p.target}
+        for field in fields:  # a model makes its field from another one, which must be there
+            made = bases([field], derived) & models.keys()
+            needs |= {models[m].source for m in made} if made else {field}
         dropped = source.entry["data"].get("missing") == "drop"
         sizes: dict[str, int | None] = dict.fromkeys(sets)
         registry = Registry()
         try:
+            for spec in closure(fields, derived).values():
+                if spec.apply:
+                    spec.make()  # the function is there, and may run
             for key, splits in sets.items():
                 found = [
                     resolve_split(
                         f"{card.name}@{card.version}", split, catalogs=[source.found.catalog],
                         needs=needs, missing="drop" if dropped else "error", registry=registry,
+                        fields=derived,
                     )
                     for split in splits
                 ]  # fmt: skip
                 sizes[key] = sum(each.size for each in found)
-                if protocol is not None and protocol.is_multiclass and key in scored:
-                    for each in found:  # every label must be a class
+                classes = [p for p in protocols if p.is_multiclass and key in scored]
+                for each in found if classes else []:
+                    labels = closure([p.target for p in classes if p.target], derived)
+                    rows = read_split(replace(each, fields=labels), registry)  # no media
+                    for protocol in classes:  # every label must be a class
                         try:
-                            protocol.class_numbers(
-                                list(read_split(each, registry)[protocol.target])
-                            )
+                            protocol.class_numbers(list(rows[protocol.target]))
                         except ValueError as exc:
-                            reason = f"{key}: {exc}"
-        except (DataNotFoundError, ScanError) as exc:
+                            reasons.append(f"{key}: {exc}")
+        except (DataNotFoundError, ScanError, ValueError) as exc:
             data = str(exc)
     return {
         "protocol": source.name,
@@ -986,8 +1024,9 @@ def protocol_check(name: str) -> dict[str, Any]:
         "returns": ["sample_id", *fields],
         "sets": {k: {"samples": sizes[k], "split": v} for k, v in sets.items()},
         "scored": scored,
+        "labels": names if names != [name] else [],
         "data": data,
-        "evaluate": reason,
+        "evaluate": "; ".join(dict.fromkeys(reasons)) or None,
     }
 
 
@@ -1071,7 +1110,7 @@ def data_show(name: str) -> dict[str, Any]:
                 "name": key,
                 "type": "image",
                 "from": f"field {about.get('from')}",
-                "by": about.get("model") or about.get("graph"),
+                "by": about.get("model") or about.get("graph") or about.get("apply"),
             }
         )
     copies = [

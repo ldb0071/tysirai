@@ -55,6 +55,7 @@ import numpy as np
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, model_validator
 
+from tysirai.catalog.derived import Derived, bases, closure, locate
 from tysirai.catalog.names import Names
 from tysirai.catalog.protocols import (
     ProtocolFileError,
@@ -208,6 +209,8 @@ class Prefix(_Strict):
     """Boolean output `(B, N)` of a prefix that gives all the faces of an image (`N` slots):
     the slots that hold a face. The model then gets, per sample, its valid crops first,
     padded with black to the most faces of the batch, with and without the prefix cache."""
+    then: list[Derived] = Field(default_factory=list)
+    """The functions that change the output, one image at a time, before the model gets it."""
 
     @model_validator(mode="after")
     def _check(self) -> Prefix:
@@ -219,6 +222,8 @@ class Prefix(_Strict):
                 raise ValueError(f"model: expected org/name@v1, got {self.model!r}")
         if self.not_found == "image" and (self.found is None or self.valid is not None):
             raise ValueError("not_found: image needs `found`, and an output of one image")
+        if self.then and self.valid is not None:
+            raise ValueError("then: needs an output of one image")
         return self
 
 
@@ -356,6 +361,8 @@ class DatasetEntry(_Strict):
     """`drop`: the samples without the images of an alternative of the card are left out; without
     it they are an error. In a `protocols.yaml` it also leaves out the samples where the model of
     a made field found nothing; without it they are scored on the full image."""
+    fields: dict[str, Derived] = Field(default_factory=dict)
+    """The fields made from others that the protocol reads (`tysirai.catalog.derived`)."""
 
     @model_validator(mode="after")
     def _pinned(self) -> DatasetEntry:
@@ -738,6 +745,10 @@ class Protocol(_Strict):
                 del data[name]
         if data.get("prefix") and data["prefix"]["valid"] is None:  # added after tysirai 0.1.1
             del data["prefix"]["valid"]
+        if self.prefix is not None:  # `then` was added after tysirai 0.1.9
+            del data["prefix"]["then"]
+            if self.prefix.then:
+                data["prefix"]["then"] = [spec.content() for spec in self.prefix.then]
         if data.get("prefix") and data["prefix"]["not_found"] == "drop":  # added after 0.1.9
             del data["prefix"]["not_found"]
         for name in ("graph", "model"):  # `model` was added after tysirai 0.1.9
@@ -745,7 +756,10 @@ class Protocol(_Strict):
                 del data["prefix"][name]
         if data.get("generation") and data["generation"]["precision"] == "no":  # added in #974
             del data["generation"]["precision"]
-        for entry in data["datasets"]:
+        for entry, given in zip(data["datasets"], self.datasets, strict=True):
+            del entry["fields"]
+            if given.fields:  # added to the entries after tysirai 0.1.9
+                entry["fields"] = {k: spec.content() for k, spec in given.fields.items()}
             if entry["benchmark"] is None:  # added to the entries in tysirai 0.1
                 del entry["benchmark"]
             if entry["fold"] is None:  # added to the entries after tysirai 0.1.6
@@ -771,16 +785,19 @@ class Protocol(_Strict):
                     problems.append(f"{entry.name}: {card.name} has no split {split!r}")
             if entry.benchmark is not None:
                 problems.extend(f"{entry.name}: {p}" for p in _benchmark_problems(entry))
-            for layer in sorted(self.layers - set(card.layers)):
+            for layer in sorted(self.layers - set(card.layers) - set(entry.fields)):
                 problems.append(f"{entry.name}: {card.name} has no layer {layer!r}")
-            values = getattr(card.layers.get(self.target), "values", None) or {}
+            if (made := entry.fields.get(self.target)) is not None:
+                values = made.names or []
+            else:
+                stored = getattr(card.layers.get(self.target), "values", None) or {}
+                values = list(stored.values())
             classes = self.multiclass.classes if self.multiclass is not None and values else []
-            if unknown := [c for c in classes if c not in values.values()]:
+            if unknown := [c for c in classes if c not in values]:
                 problems.append(
-                    f"{entry.name}: classes: {self.target} has no {unknown}; it has "
-                    f"{[*values.values()]}"
+                    f"{entry.name}: classes: {self.target} has no {unknown}; it has {values}"
                 )
-            others = {a.field for a in card.alternatives.values()}
+            others = {a.field for a in card.alternatives.values()} | set(entry.fields)
             missing = sorted(self.media - set(card.samples.media) - others)
             if missing:
                 problems.append(f"{entry.name}: {card.name} has no media {missing}")
@@ -1172,7 +1189,7 @@ def returned(source: ProtocolSource) -> list[str]:
     """The fields that a sample of a protocol of a dataset has: its inputs and its target, which
     can be a list of labels."""
     entry, target = source.entry, source.entry.get("target")
-    labels = target if isinstance(target, list) else [target]
+    labels = list(target) if isinstance(target, list | dict) else [target]
     fields = [*(entry.get("inputs") or {}).values(), *labels, entry.get("target_std")]
     if not (named := list(dict.fromkeys(str(f) for f in fields if f))):
         raise ProtocolError(["inputs: name the fields that a sample has"], source.name)
@@ -1216,13 +1233,37 @@ def _of_dataset(source: ProtocolSource) -> Protocol:
     groups, by = score.pop("age_groups", None) or [], score.pop("by", None) or []
     problems += [f"score: unknown field {key!r}" for key in sorted(score)]
     inputs = dict(entry.pop("inputs", None) or {})
-    made = {key: name for key, name in inputs.items() if name in source.fields}
+    models, derived = split_fields(source)
+    then: list[Derived] = []
+    made = {}
+    for key, name in inputs.items():
+        chain = closure([name], derived)
+        first = bases([name], derived) & models.keys()
+        if first and all(len(spec.source) == 1 for spec in chain.values()):
+            made[key], then = *first, list(chain.values())  # the model, then its functions
+        elif first:
+            problems.append(f"inputs: {name}: a function of {sorted(first)} takes no other field")
+    labels = [entry.get("target"), entry.get("target_std"), *by]
+    used = [n for n in labels if isinstance(n, str)] + [
+        n for k, n in inputs.items() if k not in made
+    ]
+    fields = closure([*used, *_where(source)], derived)
+    if not isinstance(entry.get("target"), dict | list) and (
+        late := sorted(bases([*used, *_where(source)], derived) & models.keys())
+    ):
+        problems.append(f"{late}: a model makes it, so it can only be an input of an evaluation")
     if len(made) > 1:
         problems.append("inputs: only one field made from another one is supported yet")
-    if isinstance(entry.get("target"), list):
+    if isinstance(entry.get("target"), dict):
         problems.append(
-            f"target: an evaluation scores one label, not {entry['target']}; add one protocol per "
-            f"label, with extends: {ref.rpartition('/')[2]} and its own target"
+            f"target: an evaluation scores one label; the labels are the protocols "
+            f"{label_names(ref.rpartition('/')[2], entry['target'])}"
+        )
+    elif isinstance(entry.get("target"), list):
+        problems.append(
+            f"target: an evaluation scores one label, not {entry['target']}; write the "
+            f"prediction and the metrics of each label under target, or add one protocol per "
+            f"label, with extends: {ref.rpartition('/')[2]}"
         )
     field = prefix = None
     for key, name in made.items():
@@ -1235,6 +1276,7 @@ def _of_dataset(source: ProtocolSource) -> Protocol:
             if field.prefix.found is not None and field.prefix.valid is None:
                 rule = "drop" if missing == "drop" else "image"
                 prefix = field.prefix.model_copy(update={"not_found": rule})
+            prefix = prefix.model_copy(update={"then": then})
     if problems:
         raise ProtocolError(problems, ref)
     for key in ("status", "old_names"):
@@ -1262,7 +1304,8 @@ def _of_dataset(source: ProtocolSource) -> Protocol:
             "groups": {"test": {"title": "Test sets"}},
             "datasets": [
                 {"name": key, "dataset": f"{card.name}@{card.version}", "split": splits,
-                 "group": "test", "missing": None if missing == "error" else missing}
+                 "group": "test", "missing": None if missing == "error" else missing,
+                 "fields": fields}
                 for key, splits in sets.items()
             ],
         },
@@ -1286,6 +1329,60 @@ class MadeField:
     def path(self) -> Path | None:
         """The file of the graph; None for a published model."""
         return None if self.prefix.graph is None else self.folder / self.prefix.graph
+
+
+def label_names(name: str, target: Mapping[str, Any]) -> list[str]:
+    """The protocols of the labels of an entry `people@v1` whose target has several labels with
+    their metrics: `people-age@v1`, `people-gender@v1`."""
+    base, _, version = name.rpartition("@")
+    return [f"{base}-{label}@{version}" for label in target]
+
+
+def protocol_names(name: str) -> list[str]:
+    """The protocols that `tysirai evaluate` runs for `name`: those of its labels, when it is an
+    entry of a file whose target has several with their metrics, or itself."""
+    if not is_file_name(name):
+        return [name]
+    source = own_protocol(name)
+    target = source.entry.get("target")
+    if not isinstance(target, dict):
+        return [name]
+    return [f"{source.file}#{n}" for n in label_names(source.name.rpartition("/")[2], target)]
+
+
+def _where(source: ProtocolSource) -> list[str]:
+    return list((source.entry.get("data") or {}).get("where") or {})
+
+
+def split_fields(source: ProtocolSource) -> tuple[dict[str, MadeField], dict[str, Derived]]:
+    """The fields that a protocol can use: those that a model or a graph makes, and those that
+    `tysirai.catalog.derived` makes from others."""
+    return read_fields(source.found, source.fields, source.file)
+
+
+def read_fields(
+    found: Found, fields: Mapping[str, Any], file: Path | None = None
+) -> tuple[dict[str, MadeField], dict[str, Derived]]:
+    models, derived = {}, {}
+    folder = found.catalog / found.card.short_name if file is None else file.parent
+    for name, about in fields.items():
+        if not isinstance(about, dict):
+            raise ProtocolError([f"fields.{name}: a mapping is needed"], found.card.name)
+        if "graph" in about or "model" in about:
+            models[name] = made_field(found, name, about)
+            continue
+        try:
+            derived[name] = locate(Derived.model_validate(about), folder)
+        except ValidationError as exc:
+            problems = [f"fields.{name}: {e['msg']} {list(e['loc']) or ''}" for e in exc.errors()]
+            raise ProtocolError(problems, found.card.name) from None
+        except ValueError as exc:
+            raise ProtocolError([f"fields.{name}: {exc}"], found.card.name) from None
+    try:
+        closure(derived, derived)
+    except ValueError as exc:
+        raise ProtocolError([str(exc)], found.card.name) from None
+    return models, derived
 
 
 def made_field(found: Found, name: str, about: Mapping[str, Any]) -> MadeField:

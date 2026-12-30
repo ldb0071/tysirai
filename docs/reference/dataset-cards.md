@@ -683,8 +683,8 @@ train.column_names  # ["sample_id", "image", "age"]
    the order of the outputs of the model, which gives one probability per class. `metrics` are then
    those of single labels, such as `accuracy` and `auroc` ([protocols](protocols.md), Section 15).
    A sample without one of these labels stops the evaluation; `where` leaves it out.
-7. `target` can be a list of labels: a sample then has all of them. An evaluation scores one label,
-   so add one protocol for each, which extends the first. All of them can name outputs of one model:
+7. `target` can have several labels: a sample then has all of them. As a list, `[age, gender]`, they
+   are only loaded. With a mapping, each label also says how it is measured:
 
    ```yaml
    people@v1:
@@ -693,16 +693,21 @@ train.column_names  # ["sample_id", "image", "age"]
        where: {gender: [male, female]}
        parts: {train: 0.8, test: 0.2}
      inputs: {images: image}
-     target: [age, gender]              # load_dataset("my.yaml#people@v1", split="train")
-
-   gender@v1:                           # tysirai evaluate MODEL --protocol my.yaml#gender@v1
-     extends: people@v1
-     target: gender
-     classes: [male, female]            # class 0, class 1
-     task: facial-gender-classification
-     prediction: gender:probs
-     metrics: [accuracy, balanced_accuracy]
+     target:
+       age:
+         task: facial-age-estimation
+         prediction: age:years
+         metrics: [mae]
+       gender:
+         task: facial-gender-classification
+         prediction: gender:probs
+         classes: [male, female]          # class 0, class 1
+         metrics: [accuracy, balanced_accuracy]
    ```
+
+   `tysirai evaluate MODEL --protocol my.yaml#people@v1` makes one run per label. Each label is
+   also a protocol, `my.yaml#people-age@v1` and `my.yaml#people-gender@v1`, and Python, a training
+   recipe and `protocol export` take these names.
 8. `protocol check` shows the split of each part as text, such as
    `all?parts=train:0.8,test:0.2&seed=1&part=train`. Use this text as the split of a training
    recipe: the leak check then knows that the parts have no common sample. With `where`, it can
@@ -715,3 +720,50 @@ train.column_names  # ["sample_id", "image", "age"]
 
 A protocol of a dataset is loaded in the same way: `load_dataset("org/name/age@v2", split="fold0")`
 gives only its fields.
+
+### 16.1 Fields made from others
+
+The section `fields` of the same file makes new fields from those of the dataset. A new field can
+be an input, a label, a condition of `where` or the source of another new field:
+
+```yaml
+fields:
+  age_group: {from: age, bins: {child: [0, 17], adult: [18, 59], senior: [60, 116]}}
+  is_adult:  {from: age_group, map: {child: "no", adult: "yes", senior: "yes"}}
+  person:    {from: [gender, age_group], join: true}             # "female adult"
+  decade:    {from: age, apply: number.round@1, settings: {step: 10}}
+  small:     {from: image, apply: my_functions.py:to_gray, settings: {size: 112}}
+```
+
+| Key | What it does |
+|---|---|
+| `bins` | A number to the name of its interval. Both ends are included, so `17.5` is in no interval above. |
+| `map` | A value to another value. |
+| `join` | Several values to one text, with a space between them. |
+| `apply` | A function of TysirAI (`image.gray@1`, `image.resize@1`, `number.round@1`), or your own. It gets the values of `from` in their order, then `settings` as named arguments. |
+| `when` | For `apply` on an image or an array: `each` (default) runs the function each time a sample is read, `once` runs it one time and keeps the images in the cache folder. |
+
+A missing value, or a value that `bins` and `map` do not name, gives no value.
+
+Your own function is in a Python file beside the protocol file:
+
+```python
+from PIL import ImageOps
+
+
+def to_gray(image, size=112):  # an image is a PIL image, an array is a NumPy array
+    return ImageOps.grayscale(image).convert("RGB").resize((size, size))
+```
+
+1. The code runs only when you allow it: `--trust-code` of `tysirai evaluate` and
+   `tysirai protocol check`, `trust_code=True` of `load_dataset` and `evaluate`. Read a file of
+   somebody else first, since it can do all that you can do on your computer.
+2. The SHA-256 of the file is a part of the protocol and of the run. A change in the file, also in a
+   comment, makes other runs. The hash does not cover other files, so import only installed
+   packages.
+3. `protocol export` names the file and its hash, and does not put it in the zip. The other person
+   gets the file from you and puts it beside the imported `protocols.yaml`; another version of the
+   file is refused.
+4. A function can take a field made by a model, such as the face: the model runs first, then the
+   function. Such a field is an input, not a label or a condition.
+5. Augmentation is not a field: it belongs to the training recipe.

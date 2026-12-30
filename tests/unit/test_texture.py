@@ -147,6 +147,7 @@ def test_a_number_probe_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
         class prefix:
             not_found = "drop"
+            then = ()
             output, found, valid = "faces", "found", None
 
         inputs = ("images",)

@@ -194,6 +194,7 @@ def score_file(
                 # but the samples without them are not scored
                 needs=protocol.layers | (protocol.media if entry.missing else set()),
                 missing=entry.missing or "error",
+                fields=entry.fields,
             )
             for s in entry.splits
         ]

@@ -107,6 +107,7 @@ def samples(
                     catalogs=catalogs,
                     needs=protocol.media | protocol.layers,
                     missing=entry.missing or "error",
+                    fields=entry.fields,
                 )
                 for split in splits
             ]

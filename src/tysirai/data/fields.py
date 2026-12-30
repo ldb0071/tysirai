@@ -19,6 +19,7 @@ from typing import Any
 import torch
 from filelock import FileLock
 
+from tysirai.catalog.derived import Derived
 from tysirai.catalog.protocols import imported, is_file_name, own_protocol, read_protocols
 from tysirai.catalog.scanner import Registry
 from tysirai.catalog.tiers import Found, find_card
@@ -35,22 +36,28 @@ from tysirai.eval.evaluator import (
     run_prefix,
 )
 from tysirai.eval.prefix_cache import PrefixCache
-from tysirai.eval.protocol import MadeField, made_field
+from tysirai.eval.protocol import MadeField, read_fields, split_fields
 
-__all__ = ["attach", "made_fields", "prepare"]
+__all__ = ["attach", "known_fields", "made_fields", "prepare"]
 
 READ = 64
 """Samples read from the cache at once."""
 
 
-def made_fields(found: Found) -> dict[str, MadeField]:
-    """The fields of a dataset that are made from another one, by name."""
-    out: dict[str, MadeField] = {}
+def known_fields(found: Found) -> tuple[dict[str, MadeField], dict[str, Derived]]:
+    """The fields of a dataset that a model or a graph makes from another one, and those that
+    `tysirai.catalog.derived` makes, by name."""
+    models: dict[str, MadeField] = {}
+    derived: dict[str, Derived] = {}
     for each in (found, *imported(found.card)):
-        for name, about in read_protocols(each)[1].items():
-            if name not in out:
-                out[name] = made_field(each, name, about)
-    return out
+        one, other = read_fields(each, read_protocols(each)[1])
+        models, derived = one | models, other | derived
+    return models, derived
+
+
+def made_fields(found: Found) -> dict[str, MadeField]:
+    """The fields of a dataset that a model or a graph makes from another one, by name."""
+    return known_fields(found)[0]
 
 
 def _load(field: MadeField) -> tuple[PrefixGraph, str]:
@@ -75,7 +82,7 @@ def prepare(
     if is_file_name(name):
         own = own_protocol(name, catalogs)
         found = own.found
-        known = {k: made_field(found, k, about) for k, about in own.fields.items()}
+        known = split_fields(own)[0]
     else:
         found = find_card(name, catalogs)
         known = made_fields(found)

@@ -32,6 +32,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from tysirai.catalog.cards import CARD_FILE, CardError
+from tysirai.catalog.derived import bases, closure
 from tysirai.catalog.protocols import (
     PROTOCOLS_FILE,
     ProtocolFileError,
@@ -40,7 +41,7 @@ from tysirai.catalog.protocols import (
     read_benchmark,
 )
 from tysirai.catalog.tiers import CatalogError, find_card, imports_folder
-from tysirai.eval.protocol import Protocol, ProtocolError, find_source, load_protocol, made_field
+from tysirai.eval.protocol import Protocol, ProtocolError, find_source, load_protocol, split_fields
 from tysirai.files import replace
 from tysirai.hosts.integrity import IntegrityError, check_relative
 from tysirai.runs.plugins import plugins
@@ -74,7 +75,8 @@ class Manifest(BaseModel):
     tysirai: str
     """The version that wrote the file."""
     requires: list[str] = Field(default_factory=list)
-    """The metrics that packages of other people give; an import never installs them."""
+    """The metrics that packages of other people give, and the Python files with functions; an
+    import never installs or runs them."""
     files: dict[str, str]
 
 
@@ -121,9 +123,15 @@ def write_export(name: str, out: Path | None = None, catalogs: list[Path] | None
     lists = [item.files.list for item in card.alternatives.values() if item.files is not None]
     beside = (CARD_FILE, card.files.tree, card.files.list, *lists)
     paths = {f"{short}/{rel}": folder / rel for rel in beside}
-    used = {key: source.fields[key] for key in _inputs(source) if key in source.fields}
-    for key, about in used.items():
-        graph = made_field(source.found, key, about)
+    models, derived = split_fields(source)
+    made = closure(_used(source), derived)
+    used = {
+        key: source.fields[key]
+        for key in dict.fromkeys([*_used(source), *bases(_used(source), derived)])
+        if key in models
+    }
+    for key in used:
+        graph = models[key]
         if graph.path is not None:  # it can be one that several datasets share
             paths[f"{short}/{graph.prefix.graph}"] = graph.path
     refs = [source.entry["data"].get("benchmark"), *(v.splits for v in card.same_samples.values())]
@@ -132,6 +140,9 @@ def write_export(name: str, out: Path | None = None, catalogs: list[Path] | None
         names = [path.name, spec.parts.file, *([spec.exclude.file] if spec.exclude else [])]
         base = Path(f"benchmarks/{spec.name}").parent.as_posix()
         paths |= {f"{base}/{rel}": path.parent / rel for rel in names}
+    # a Python file is named with its hash, never inside
+    used |= {key: spec.content() | {"when": spec.when} for key, spec in made.items()}
+    code = [f"{s.apply} (SHA-256 {s.sha256[:12]})" for s in made.values() if s.apply and s.sha256]
     entry = {key: value for key, value in source.entry.items() if key != "old_names"}
     text = {
         "protocols": "protocols/1",
@@ -153,7 +164,8 @@ def write_export(name: str, out: Path | None = None, catalogs: list[Path] | None
             metric
             for package in plugins((), [(protocol.family, m) for m in protocol.metrics])
             for metric in package["metrics"]
-        ],
+        ]
+        + code,
         files={name: hashlib.sha256(data).hexdigest() for name, data in files.items()},
     )
     _check(manifest, files)  # what this writes, the other person can read
@@ -168,8 +180,13 @@ def write_export(name: str, out: Path | None = None, catalogs: list[Path] | None
     return Export(manifest, files, source, protocol)
 
 
-def _inputs(source: ProtocolSource) -> list[str]:
-    return [str(name) for name in (source.entry.get("inputs") or {}).values()]
+def _used(source: ProtocolSource) -> list[str]:
+    """Every field that the protocol names."""
+    entry = source.entry
+    by = (entry.get("score") or {}).get("by") or []
+    labels = [entry.get("target"), entry.get("target_std"), *by]
+    where = (entry.get("data") or {}).get("where") or {}
+    return [str(n) for n in [*(entry.get("inputs") or {}).values(), *labels, *where] if n]
 
 
 def _check(manifest: Manifest, files: dict[str, bytes]) -> None:
@@ -262,7 +279,7 @@ def _loaded(manifest: Manifest, folder: Path) -> tuple[ProtocolSource, Protocol]
     except (CardError, CatalogError, ProtocolError, ProtocolFileError) as exc:
         text = str(exc).replace(str(folder), "export")
         if manifest.requires:
-            text += f" (it needs the metrics {', '.join(manifest.requires)} of other packages)"
+            text += f" (it needs {', '.join(manifest.requires)})"
         raise ExchangeError(
             f"{manifest.protocol}, exported with tysirai {manifest.tysirai}: {text}"
         ) from None

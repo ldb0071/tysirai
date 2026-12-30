@@ -236,6 +236,11 @@ def split_features(
             "output": protocol.prefix.output,
             "found": protocol.prefix.found,
             **({"not_found": "image"} if protocol.prefix.not_found == "image" else {}),
+            **(
+                {"then": [s.content() for s in protocol.prefix.then]}
+                if protocol.prefix.then
+                else {}
+            ),
         }
         before.to(device).eval()
     key = feature_key(identity, output, data_id)

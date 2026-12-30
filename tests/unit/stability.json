@@ -187,6 +187,7 @@
   "protocol": [],
   "protocol check": [
    "--json",
+   "--trust-code",
    "name"
   ],
   "protocol export": [
@@ -438,7 +439,8 @@
    "*catalogs",
    "*needs",
    "*missing",
-   "*rehash"
+   "*rehash",
+   "*trust_code"
   ],
   "sample": [
    "model",
@@ -657,7 +659,8 @@
   "modules_list": [],
   "nodes_list": [],
   "protocol_check": [
-   "name"
+   "name",
+   "*trust_code"
   ],
   "protocol_export": [
    "name",
@@ -666,6 +669,9 @@
   ],
   "protocol_import": [
    "path"
+  ],
+  "protocol_names": [
+   "protocol"
   ],
   "read_image": [
    "path",

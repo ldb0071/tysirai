@@ -121,6 +121,7 @@ def benchmark_latency(
             catalogs=catalogs,
             needs=protocol.media,
             missing=entry.missing or "error",
+            fields=entry.fields,
         )
         for s in entry.splits
     ]

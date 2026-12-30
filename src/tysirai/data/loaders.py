@@ -29,7 +29,7 @@ from __future__ import annotations
 import contextlib
 import warnings
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -37,6 +37,7 @@ from string import Formatter
 from typing import TYPE_CHECKING, Any, Literal
 
 from tysirai.catalog.cards import DatasetCard
+from tysirai.catalog.derived import Derived, bases, closure, trusting_code
 from tysirai.catalog.listed import file_code
 from tysirai.catalog.protocols import (
     ProtocolFileError,
@@ -183,6 +184,8 @@ class SplitSource:
     """What is chosen of the split (`tysirai.catalog.selection`)."""
     chosen: frozenset[str] | None = None
     """The ids of the chosen samples."""
+    fields: Mapping[str, Derived] = field(default_factory=dict)
+    """The fields that `read_split` makes from others, in the order they are needed."""
 
     def sample_of(self, rel: str) -> str:
         """The path in the id of the sample that a file shows."""
@@ -221,6 +224,7 @@ def resolve_split(
     needs: Iterable[str] = (),
     missing: Literal["error", "drop"] = "error",
     stacklevel: int = 2,
+    fields: Mapping[str, Derived] | None = None,
 ) -> SplitSource:
     """The card and the registered copy of a split, without reading or checking the files.
 
@@ -228,6 +232,8 @@ def resolve_split(
     `without` one of them is passed over. The field of an alternative of the card, such as
     `image_cropped`, gives its images in place of the official ones; `missing="drop"` then leaves
     out the samples that it does not have, which are an error otherwise.
+
+    `fields` are those made from others that `needs` and the selection can name.
 
     A split can have a selection after its name (`tysirai.catalog.selection`); its files are then
     checked and its labels read here, to know the samples.
@@ -244,9 +250,15 @@ def resolve_split(
         assert rule is not None
         whole = resolve_split(
             name, base, registry=registry, catalogs=catalogs, needs={*needs, *rule.where},
-            missing=missing, stacklevel=stacklevel + 1,
+            missing=missing, stacklevel=stacklevel + 1, fields=fields,
         )  # fmt: skip
         return replace(whole, selection=rule, chosen=_choose(whole, rule, registry))
+    if fields:
+        plain = resolve_split(
+            name, split, registry=registry, catalogs=catalogs, needs=bases(needs, fields),
+            missing=missing, stacklevel=stacklevel + 1,
+        )  # fmt: skip
+        return replace(plain, fields=closure(needs, fields))
     found = find_card(name, catalogs)
     card = found.card
     if not found.pinned:
@@ -309,6 +321,15 @@ def resolve_split(
     )  # fmt: skip
 
 
+def _derived(data: Any, source: SplitSource, only: Iterable[str] | None = None) -> Any:
+    fields = source.fields if only is None else closure(only, source.fields)
+    if not fields:
+        return data
+    from tysirai.data.derive import derive
+
+    return derive(data, fields, source.card, f"{source.copy.variant} {source.split}")
+
+
 def _group(card: DatasetCard, sample_id: str) -> str:
     """What a part never divides: the cluster of the sample, or the sample."""
     try:
@@ -318,7 +339,7 @@ def _group(card: DatasetCard, sample_id: str) -> str:
 
 
 def _choose(source: SplitSource, rule: Selection, registry: Registry) -> frozenset[str]:
-    data = _read_split(source, registry, rehash=False)
+    data = _derived(_read_split(source, registry, rehash=False), source, only=rule.where)
     if lost := sorted(set(rule.where) - set(data.column_names)):
         raise DataNotFoundError(f"{source.card.name}: this copy has no {lost}")
     rows = data.select_columns(["sample_id", *rule.where])
@@ -467,6 +488,7 @@ def read_split(source: SplitSource, registry: Registry, *, rehash: bool = False)
     if source.chosen is not None:
         ids = data["sample_id"]
         data = data.select([i for i, sid in enumerate(ids) if str(sid) in source.chosen])
+    data = _derived(data, source)  # after the selection: only its samples are made
     for name in sorted(source.needs & set(source.card.samples.arrays) & set(data.column_names)):
         if count := data.data.column(name).null_count:
             raise DataNotFoundError(
@@ -628,13 +650,15 @@ def load_dataset(
     needs: Iterable[str] = (),
     missing: Literal["error", "drop"] = "error",
     rehash: bool = False,
+    trust_code: bool = False,
 ) -> Any:
     """One split of a dataset as a `datasets.Dataset` with `sample_id` and the card fields that
     the copy has. With `needs`, a copy without one of these fields is passed over.
 
     In place of a dataset, `name` can be a protocol of a dataset (`org/dataset/age@v2`) or the YAML
     file of one (`my.yaml`): `split` is then one of its parts or test sets, and only the fields of
-    its `inputs` and its `target` are given.
+    its `inputs` and its `target` are given. A field that a function of a Python file makes needs
+    `trust_code=True`: the code of the file then runs.
 
     `needs=["image_cropped"]` asks for the field of an alternative of the card, in place of the
     official images; `missing="drop"` leaves out the samples that it does not have.
@@ -651,36 +675,50 @@ def load_dataset(
     if is_file_name(name) or name.count("/") == 2:
         if needs or missing != "error":
             raise ValueError(f"{name}: a protocol says itself what it reads: no needs, no missing")
-        return _load_protocol(name, split, registry, catalogs, rehash)
-    fields, made = set(needs), {}
+        with trusting_code(trust_code):
+            return _load_protocol(name, split, registry, catalogs, rehash)
+    fields = set(needs)
+    made: dict[str, MadeField] = {}
+    derived: dict[str, Derived] = {}
     if fields and (found := find_card(name, catalogs)).card.files is not None:
-        from tysirai.data.fields import made_fields  # needs torch
+        from tysirai.data.fields import known_fields  # needs torch
 
-        made = made_fields(found)
-    return _load(name, split, fields, made, missing, registry, catalogs, rehash, name)
+        made, derived = known_fields(found)
+    with trusting_code(trust_code):
+        return _load(name, split, fields, made, derived, missing, registry, catalogs, rehash, name)
 
 
 def _load(
     name: str, split: str, fields: set[str], known: dict[str, MadeField],
+    derived: dict[str, Derived],
     missing: Literal["error", "drop"], registry: Registry, catalogs: list[Path] | None,
     rehash: bool, asked_as: str,
 ) -> Any:  # fmt: skip
-    asked = [field for key, field in known.items() if key in fields]
+    late = {k: s for k, s in closure(fields, derived).items() if bases([k], derived) & known.keys()}
+    needed = bases(fields, derived)
+    asked = [field for key, field in known.items() if key in needed]
     if len(asked) > 1:
         names = [field.name for field in asked]
         raise DataNotFoundError(f"{name}: ask for one field made from another, not {names}")
     made = asked[0] if asked else None
-    kept = made is not None and made.source in fields
+    kept = made is not None and made.source in needed
     source = resolve_split(
         name, split, registry=registry, catalogs=catalogs, missing=missing, stacklevel=3,
-        needs=fields if made is None else fields - {made.name} | {made.source},
+        needs={*needed, *(fields - known.keys() - late.keys())} - {made.name if made else ""}
+        | ({made.source} if made else set()),
+        fields={k: s for k, s in derived.items() if k not in late},
     )  # fmt: skip
     data = read_split(source, registry, rehash=rehash)
     if made is None:
         return data
     from tysirai.data.fields import attach
 
-    return attach(data, made, source, missing, kept, asked_as)
+    data = attach(data, made, source, missing, kept, asked_as)
+    if not late:
+        return data
+    from tysirai.data.derive import derive
+
+    return derive(data, late, source.card, f"{source.copy.variant} {source.split} {made.prefix}")
 
 
 def _load_protocol(
@@ -689,7 +727,7 @@ def _load_protocol(
     """One set of samples of a protocol, with the fields that it names and no other."""
     import datasets
 
-    from tysirai.eval.protocol import find_source, made_field, returned
+    from tysirai.eval.protocol import find_source, returned, split_fields
 
     source = find_source(name, catalogs)
     if source is None:
@@ -699,13 +737,13 @@ def _load_protocol(
         raise DataNotFoundError(f"{name} has no {part!r}; it has {[*sets]}")
     card = source.found.card
     ref, where = f"{card.name}@{card.version}", [source.found.catalog]
-    made = {k: made_field(source.found, k, about) for k, about in source.fields.items()}
+    made, derived = split_fields(source)
     missing: Literal["error", "drop"] = (
         "drop" if source.entry["data"].get("missing") == "drop" else "error"
     )
     asked_as = ref if source.file is None else str(source.file)
     read = [
-        _load(ref, split, set(fields), made, missing, registry, where, rehash, asked_as)
+        _load(ref, split, set(fields), made, derived, missing, registry, where, rehash, asked_as)
         for split in sets[part]
     ]
     if lost := [f for f in fields if f not in read[0].column_names]:
