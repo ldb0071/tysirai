@@ -550,7 +550,20 @@ sha256:                               # the files beside the card that belong to
 4. With `labels: in the name`, a part of the name that is a layer of the card is its label: the
    meaning in `values`, or a number in `range`. The first place of the tree that fits is used, and
    a layer that it does not name is missing. A part has only digits, `_` and `-`, except for a layer
-   with words, such as `m` and `f` or the name of a person.
+   with words, such as `m` and `f` or the name of a person. `{age:2}` has two characters, for a name
+   without a separator such as `001A02.JPG`.
+
+   A label in a file of its own, such as the points of a face, has a place with `read`:
+
+   ```yaml
+   tree:
+     - {path: "images/{identity:3}A{age:2}*.JPG", field: image, labels: in the name}
+     - {path: "points/{identity:3}a{age:2}*.pts", field: landmarks, read: points.pts@1}
+   ```
+
+   The file belongs to the image with the same parts and the same text at each `*`. In the list it
+   has an empty `split`. An image without this file has no value; when the label is asked for with
+   `needs`, this is an error, and `missing="drop"` leaves the image out.
 5. `protocols.yaml`, beside the card, has the protocols of the dataset. `tysirai evaluate MODEL
    --protocol org/dataset/age@v2` runs one. `tysirai data scan FOLDER --protocol age@v2` checks
    only the files that it needs, and records nothing; the exit code is 0 when one folder has all.

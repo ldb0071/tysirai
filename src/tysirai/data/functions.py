@@ -1,10 +1,12 @@
-"""The functions of TysirAI for `apply` in a protocol file (`tysirai.catalog.derived`).
+"""The functions of TysirAI for `apply` in a protocol file (`tysirai.catalog.derived`), and for
+`read` in the `files.yaml` of a dataset, which take the bytes of a file.
 
 Built on: Pillow.
 """
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from tysirai.catalog.derived import register_function
@@ -22,6 +24,19 @@ def resize(image: Any, width: int, height: int) -> Any:
     from PIL import Image
 
     return image.convert("RGB").resize((width, height), Image.Resampling.BICUBIC)
+
+
+@register_function("points.pts@1")
+def read_pts(data: bytes) -> list[list[float]]:
+    """The points of a `.pts` file, `n_points: 68` and one `x y` per line between braces, as they
+    are written: in pixels of the image."""
+    head, _, rest = data.decode("latin-1").partition("{")
+    points = [[float(v) for v in line.split()] for line in rest.partition("}")[0].split("\n")]
+    points = [p for p in points if p]
+    count = re.search(r"n_points:\s*(\d+)", head)
+    if count is None or int(count[1]) != len(points) or any(len(p) != 2 for p in points):
+        raise ValueError(f"not a .pts file with its number of points: {len(points)} found")
+    return points
 
 
 @register_function("number.round@1")

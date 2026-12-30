@@ -37,7 +37,7 @@ from string import Formatter
 from typing import TYPE_CHECKING, Any, Literal
 
 from tysirai.catalog.cards import DatasetCard
-from tysirai.catalog.derived import Derived, bases, closure, trusting_code
+from tysirai.catalog.derived import Derived, bases, closure, function, trusting_code
 from tysirai.catalog.listed import file_code
 from tysirai.catalog.protocols import (
     ProtocolFileError,
@@ -46,7 +46,7 @@ from tysirai.catalog.protocols import (
     parts_of,
     version_codes,
 )
-from tysirai.catalog.scanner import LISTED, Copy, Registry, verify_split
+from tysirai.catalog.scanner import LISTED, Copy, Registry, verify_files, verify_split
 from tysirai.catalog.selection import Selection, split_name
 from tysirai.catalog.tiers import Found, find_card
 
@@ -178,6 +178,8 @@ class SplitSource:
     """Of a card of the format 3: code of each sample of the copy to its path."""
     samples: dict[str, str] = field(default_factory=dict)
     """Of an alternative: each file to the path of its sample, which gives the id and the labels."""
+    beside: dict[str, dict[str, str]] = field(default_factory=dict)
+    """Of each layer in a file of its own: the image to that file."""
     left_out: int = 0
     """Samples of the split that the alternative does not have (`missing="drop"`)."""
     selection: Selection | None = None
@@ -211,7 +213,7 @@ class SplitSource:
         a fold of a benchmark and for an alternative, which are images, the number of files."""
         if self.chosen is not None:
             return len(self.chosen)
-        known = None if self.samples else self.card.splits.get(self.split)
+        known = None if self.samples or self.left_out else self.card.splits.get(self.split)
         return len(self.files) if known is None else known.size
 
 
@@ -388,11 +390,28 @@ def _resolve_listed(
         most = max(most, len(want & have.keys()))
         if want <= have.keys():
             files = dict(sorted(have[code] for code in want))
-            source = SplitSource(
-                card.with_copy(LISTED, files, {split: list(files)}), copy, split, files, needs,
-                found, {code: rel for code, (rel, _) in have.items()},
-            )  # fmt: skip
+            listed = {rel: sha for code, (rel, sha) in have.items() if code in card.listed.names}
+            try:
+                beside = card.listed.beside(files, listed)
+            except ValueError as exc:
+                raise DataNotFoundError(f"{ref}: {exc}") from None
             asked = [k for k, a in card.alternatives.items() if a.field in needs]
+            if asked and (wrong := sorted(needs & beside.keys())):
+                raise DataNotFoundError(f"{ref}: {wrong} are for the official images only")
+            whole = [rel for rel in files if all(rel in beside[f] for f in needs & beside.keys())]
+            left_out = len(files) - len(whole)
+            if left_out and missing != "drop":
+                raise DataNotFoundError(
+                    f"{ref}: {left_out} of the {len(files)} samples of {split!r} have no file with "
+                    f"{sorted(needs & beside.keys())}; to leave them out: missing='drop'"
+                )
+            files = {rel: files[rel] for rel in whole}
+            more = {rel: listed[rel] for of in beside.values() for rel in of.values()}
+            source = SplitSource(
+                card.with_copy(LISTED, files | more, {split: list(files)}), copy, split, files,
+                needs, found, {code: rel for code, (rel, _) in have.items()}, beside=beside,
+                left_out=left_out,
+            )  # fmt: skip
             if not asked:
                 return source
             if len(asked) > 1 or needs & set(card.samples.media):
@@ -434,6 +453,7 @@ def _resolve_alternative(
                 copy=copy,
                 files=files,
                 samples={rel: sample for sample, rel, _ in order},
+                beside={},
                 left_out=left_out,
             )
     raise DataNotFoundError(
@@ -519,6 +539,11 @@ def _sensor_columns(card: DatasetCard, names: Iterable[str]) -> dict[str, str]:
 def _read_split(source: SplitSource, registry: Registry, *, rehash: bool) -> Any:
     card, copy, split = source.card, source.copy, source.split
     paths = verify_split(copy, card, split, registry, rehash=rehash)
+    # shortcut: every layer with files of its own is read, also when it is not asked for; read only
+    # those of `needs` when a dataset has many large ones
+    verify_files(
+        copy, card, [f for of in source.beside.values() for f in of.values()], registry, rehash
+    )
     variant = card.variants[copy.variant]
     try:
         import datasets
@@ -579,6 +604,13 @@ def _read_images(source: SplitSource, paths: list[Path]) -> Any:
     elif card.listed is not None:
         try:
             labels = {rel: card.listed.labels(source.sample_of(rel), card.layers) for rel in rels}
+            import tysirai.data.functions  # noqa: F401  (registers them)
+
+            for name, of in source.beside.items():
+                read = {e.field: function(str(e.read)) for e in card.listed.tree if e.read}[name]
+                for rel, path in of.items():
+                    if rel in labels:
+                        labels[rel][name] = read((Path(copy.root) / path).read_bytes())
         except ValueError as exc:
             raise DataNotFoundError(f"{card.name}: {exc}") from None
     columns: dict[str, list[Any]] = {

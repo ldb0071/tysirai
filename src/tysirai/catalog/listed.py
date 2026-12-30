@@ -21,7 +21,7 @@ import datetime as dt
 import gzip
 import hashlib
 import re
-from collections.abc import Collection, Iterator
+from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -39,6 +39,7 @@ Sha256 = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 NonEmpty = Annotated[str, Field(min_length=1)]
 Line = Annotated[str, Field(pattern=r"^[^\r\n]*\S[^\r\n]*$")]
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_PIECE = re.compile(r"(\{\w+(?::[1-9][0-9]*)?\}|\*)")
 _COLUMNS = {frozenset({"path", "size", "sha256"}), frozenset({"size", "code"})}
 
 
@@ -141,26 +142,37 @@ class TreeEntry(_Strict):
 
     path: NonEmpty
     """A `{part}` is made of digits, `_` and `-`, unless it is a layer whose values are words;
-    `*` is anything inside one name."""
+    `*` is anything inside one name. `{part:2}` has two characters, for names without a separator
+    such as `001A02`."""
     field: NonEmpty | list[NonEmpty] | None = None
     """The media or layers that the files hold."""
     labels: Literal["in the name"] | None = None
     """The parts with the name of a layer are its labels."""
+    read: NonEmpty | None = None
+    """The function that reads the layer `field` from the file, for example `points.pts@1`. The
+    file belongs to the image whose name has the same parts and the same text at each `*`."""
     required: bool = False
     about: Line | None = None
+
+    @model_validator(mode="after")
+    def _check(self) -> TreeEntry:
+        if self.read is not None and (not isinstance(self.field, str) or self.labels is not None):
+            raise ValueError("read: for a file with one layer, named by `field`, and no `labels`")
+        return self
 
 
 def name_pattern(text: str, words: Collection[str] = ()) -> re.Pattern[str]:
     """The regular expression of a file name or path with `{part}` and `*`; a part that comes
     again must have the same text. The parts `words` can have letters."""
     out, seen = "", set()
-    for piece in re.split(r"(\{\w+\}|\*)", text):
+    for piece in _PIECE.split(text):
         if piece == "*":
-            out += "[^/]*"
-        elif re.fullmatch(r"\{\w+\}", piece):
-            name = piece[1:-1]
+            out += "([^/]*)"
+        elif _PIECE.fullmatch(piece):
+            name, _, width = piece[1:-1].partition(":")
+            many = f"{{{width}}}" if width else "+?"
             kind = "[^/]" if name in words else "[0-9_-]"
-            out += f"(?P={name})" if name in seen else f"(?P<{name}>{kind}+?)"
+            out += f"(?P={name})" if name in seen else f"(?P<{name}>{kind}{many})"
             seen.add(name)
         else:
             out += re.escape(piece)
@@ -224,6 +236,33 @@ class Listed:
                 out[name] = text
         return out
 
+    def place(self, path: str) -> tuple[TreeEntry, tuple[Any, ...]] | None:
+        """The place of the tree that a file has, and its parts and the texts at each `*`, which a
+        file with a layer has in common with its image."""
+        for entry, (_, pattern) in zip(self.tree, self.patterns, strict=True):
+            if (found := pattern.fullmatch(path)) is not None:
+                named = set(pattern.groupindex.values())
+                stars = [t for i, t in enumerate(found.groups(), start=1) if i not in named]
+                return entry, (*sorted(found.groupdict().items()), *stars)
+        return None
+
+    def beside(self, images: Iterable[str], others: Iterable[str]) -> dict[str, dict[str, str]]:
+        """Of each layer in a file of its own: the image to the file. Raises `ValueError`."""
+        out: dict[str, dict[Any, str]] = {
+            str(entry.field): {} for entry in self.tree if entry.read is not None
+        }
+        for path in others if out else ():
+            if (found := self.place(path)) is not None and found[0].read is not None:
+                files = out[str(found[0].field)]
+                if found[1] in files:
+                    raise ValueError(f"{files[found[1]]} and {path} have the same parts")
+                files[found[1]] = path
+        keys = {image: found[1] for image in images if (found := self.place(image)) is not None}
+        return {
+            field: {image: files[key] for image, key in keys.items() if key in files}
+            for field, files in out.items()
+        }
+
     def folder_of(self, path: Path) -> Path | None:
         """The folder of the copy that a file would belong to, by its last names."""
         for count, pattern in self.patterns:
@@ -237,7 +276,7 @@ class Listed:
         paths = {
             p.relative_to(folder).as_posix()
             for entry in self.tree
-            for p in folder.glob(re.sub(r"\{\w+\}", "*", entry.path))
+            for p in folder.glob(re.sub(r"\*+", "*", _PIECE.sub("*", entry.path)))
             if p.is_file()
         }
         return iter(sorted(p for p in paths if self.fits(p)))
