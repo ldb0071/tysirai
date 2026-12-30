@@ -486,8 +486,9 @@ class Recipe(_Strict):
     training row and cached (`TYSIRAI_CACHE/features/`)."""
     freeze_cache: Literal["auto", "off"] | ByteSize = "auto"
     """If those outputs are cached: `auto` when the cache folder has the space for them, `off`
-    never, and a size such as `20GB` when they also need no more than that. It changes the speed
-    and not the steps, so a resume may give another value."""
+    never, and a size such as `20GB` when they also need no more than that. The size is a limit
+    for new files: those of an earlier run are read, since they take no more space. The field
+    changes the speed and not the steps, so a resume may give another value."""
     adapter: Adapter | None = None
     ema: Ema | None = None
 

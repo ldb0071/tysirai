@@ -156,6 +156,7 @@ def test_the_cache_is_read_again_and_follows_the_frozen_weights(
     assert said == ["feature cache: computed 16 rows"]
     _, said = _run(_recipe(tmp_path), tmp_path / "b")
     assert len(said) == 1 and said[0].startswith("feature cache: read 16 rows")
+    assert _losses(tmp_path / "a") == _losses(tmp_path / "b")
     _, said = _run(_recipe(tmp_path, seed=1), tmp_path / "c")  # other initial weights
     assert said == ["feature cache: computed 16 rows"] and len(list(cache.glob("*.npy"))) == 2
     whole = {path: path.read_bytes() for path in cache.glob("*.npy")}
@@ -261,6 +262,29 @@ def test_the_cache_is_off_when_it_does_not_fit(
     assert said == ["feature cache: computed 16 rows"]
     _, said = _run(_recipe(tmp_path, freeze_cache="500B"), tmp_path / "there")
     assert said[0].startswith("feature cache: read 16 rows")  # it takes no more space
+
+
+def test_a_folder_that_does_not_give_its_free_space(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cache: Path
+) -> None:
+    def refused(path: Any) -> Any:
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(shutil, "disk_usage", refused)
+    _, said = _run(_recipe(tmp_path), tmp_path / "run")
+    assert said == ["feature cache: off, it cannot be written (Input/output error)"]
+    assert not list(cache.glob("*.npy"))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no such permissions")
+def test_only_the_owner_reads_the_files(tmp_path: Path, cache: Path) -> None:
+    before = os.umask(0o022)
+    try:
+        _run(_recipe(tmp_path), tmp_path / "run")
+    finally:
+        os.umask(before)
+    (path,) = cache.glob("*.npy")
+    assert path.stat().st_mode & 0o777 == 0o600
 
 
 def test_a_run_that_reads_fewer_rows_does_not_fill_the_cache(tmp_path: Path, cache: Path) -> None:

@@ -1265,10 +1265,13 @@ def _check_room(need: int, recipe: Recipe, folder: Path | None) -> None:
     limit, size = recipe.freeze_cache, _size(need)
     if isinstance(limit, int) and need > limit:
         raise _NotCachedError(f"the outputs need {size}, more than freeze_cache: {_size(limit)}")
-    if folder is not None and need > (free := shutil.disk_usage(folder).free):
-        raise _NotCachedError(
-            f"the outputs need {size} and the cache folder has {_size(free)} free"
-        )
+    if folder is not None:
+        with _writing():
+            free = shutil.disk_usage(folder).free
+        if need > free:
+            raise _NotCachedError(
+                f"the outputs need {size} and the cache folder has {_size(free)} free"
+            )
 
 
 def _size(count: int) -> str:
@@ -1298,7 +1301,9 @@ def _write_arrays(paths: list[Path], batches: Iterator[list[np.ndarray]], count:
             for now in batches:
                 with _writing():
                     if not files:
-                        files = [opened.enter_context(p.open("wb")) for p in staged]
+                        files = [
+                            opened.enter_context(open(p, "wb", opener=_private)) for p in staged
+                        ]
                         for file, v in zip(files, now, strict=True):
                             np.lib.format.write_array_header_1_0(file, {
                                 "descr": np.lib.format.dtype_to_descr(v.dtype),
@@ -1318,6 +1323,11 @@ def _write_arrays(paths: list[Path], batches: Iterator[list[np.ndarray]], count:
         for part in staged:
             part.unlink(missing_ok=True)
         raise
+
+
+def _private(path: str, flags: int) -> int:
+    """An `opener` of `open`: only the owner may read the file, which tells of the images."""
+    return os.open(path, flags, 0o600)
 
 
 @contextlib.contextmanager
