@@ -1,0 +1,239 @@
+"""The `files` section of a dataset card (`dataset-card/3`): the tree and the list of the files.
+
+A card of the format 3 describes one copy of the official release:
+
+- `files.yaml`, the tree: where the files are, as patterns such as `part{n}/{age}_{gender}_*`;
+- the list, for example `manifests/release.tsv.gz`: one line per file, with its size.
+
+The list is readable (`path`, `size`, `sha256`) or hidden (`size`, `code`), for names that hold
+personal data or that the license does not allow to publish. The code of a file is the SHA-256 of
+its path, a line break and the SHA-256 of its content, so a scan recognizes the file on the disk
+of the user and the public list says nothing about it. A readable file has a code too, so the
+scanner knows only codes. A column `split` names the split of a file; a card with one split needs
+none.
+
+Built on: pydantic, gzip, re.
+"""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import re
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Annotated, Any, Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from tysirai.core.schema import load_yaml
+from tysirai.hosts.integrity import check_relative
+
+__all__ = ["DatasetFiles", "Listed", "file_code", "name_pattern", "read_listed", "read_tree"]
+
+TREE_FILE = "files.yaml"
+Sha256 = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+NonEmpty = Annotated[str, Field(min_length=1)]
+Line = Annotated[str, Field(pattern=r"^[^\r\n]*\S[^\r\n]*$")]
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_COLUMNS = {frozenset({"path", "size", "sha256"}), frozenset({"size", "code"})}
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class Archive(_Strict):
+    """One archive of the official release."""
+
+    url: str = Field(pattern=r"^https?://")
+    size: int = Field(gt=0)
+    sha256: Sha256
+
+
+class DatasetFiles(_Strict):
+    """The `files` section of a card: one copy of the release."""
+
+    format: NonEmpty
+    """File format, for example `image-folder` for one image per file."""
+    tree: Literal["files.yaml"] = "files.yaml"
+    """The folder tree, beside the card; it can also read labels from the names."""
+    list: NonEmpty
+    """The list of the files, relative to the card."""
+    names: Literal["readable", "hidden"]
+    hidden_because: Line | None = None
+    code: Line | None = None
+    """For the reader of a card: how the codes of a hidden list are made."""
+    listed: Line | None = None
+    """What the list has, when it is not complete."""
+    archives: dict[NonEmpty, Archive] = Field(default_factory=dict)
+    """The archives of the release, by file name (`tysirai data download`)."""
+
+    @model_validator(mode="after")
+    def _check(self) -> DatasetFiles:
+        check_relative(self.list)
+        if (self.names == "hidden") != (self.hidden_because is not None):
+            raise ValueError("hidden_because: given for hidden names, and only for them")
+        return self
+
+
+class TreeEntry(_Strict):
+    """One place of the folder tree (`tree` of `files.yaml`)."""
+
+    path: NonEmpty
+    """A `{part}` is made of digits, `_` and `-`; `*` is anything inside one name."""
+    field: NonEmpty | list[NonEmpty] | None = None
+    """The media or layers that the files hold."""
+    labels: Literal["in the name"] | None = None
+    """The parts with the name of a layer are its labels."""
+    required: bool = False
+    about: Line | None = None
+
+
+def name_pattern(text: str) -> re.Pattern[str]:
+    """The regular expression of a file name or path with `{part}` and `*`; a part that comes
+    again must have the same text."""
+    out, seen = "", set()
+    for piece in re.split(r"(\{\w+\}|\*)", text):
+        if piece == "*":
+            out += "[^/]*"
+        elif re.fullmatch(r"\{\w+\}", piece):
+            name = piece[1:-1]
+            out += f"(?P={name})" if name in seen else f"(?P<{name}>[0-9_-]+?)"
+            seen.add(name)
+        else:
+            out += re.escape(piece)
+    return re.compile(out)
+
+
+def file_code(path: str, sha256: str) -> str:
+    """The code of a file in a hidden list."""
+    return hashlib.sha256(f"{path}\n{sha256}".encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class Listed:
+    """The files of a card of the format 3, read from its tree and its list."""
+
+    tree: list[TreeEntry]
+    names: dict[str, str]
+    """Code of each file to its name in a report: the path, or the code when it is hidden."""
+    sizes: dict[str, int]
+    """Code of each file to its size."""
+    splits: dict[str, frozenset[str]]
+    """Split to the codes of its files."""
+    patterns: list[tuple[int, re.Pattern[str]]] = field(default_factory=list)
+    """Of each place of the tree: the number of parts of the path, and its pattern."""
+
+    def fits(self, path: str) -> bool:
+        """Whether a path, relative to the folder of the copy, is a place of the tree."""
+        return any(p.fullmatch(path) for _, p in self.patterns)
+
+    def folder_of(self, path: Path) -> Path | None:
+        """The folder of the copy that a file would belong to, by its last names."""
+        for count, pattern in self.patterns:
+            parts = path.parts
+            if len(parts) > count and pattern.fullmatch("/".join(parts[-count:])):
+                return Path(*parts[:-count])
+        return None
+
+    def found(self, folder: Path) -> Iterator[str]:
+        """The files under `folder` that are a place of the tree, sorted."""
+        paths = {
+            p.relative_to(folder).as_posix()
+            for entry in self.tree
+            for p in folder.glob(re.sub(r"\{\w+\}", "*", entry.path))
+            if p.is_file()
+        }
+        return iter(sorted(p for p in paths if self.fits(p)))
+
+
+def read_tree(folder: Path, card: str) -> dict[str, Any]:
+    """`files.yaml` of a card folder, which must name its card; empty when there is none."""
+    path = folder / TREE_FILE
+    if not path.is_file():
+        return {}
+    data = load_yaml(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("files") != "files/1":
+        raise ValueError(f"{TREE_FILE}: expected files: files/1")
+    if unknown := sorted(set(data) - {"files", "card", "archives", "tree"}):
+        raise ValueError(f"{TREE_FILE}: unknown fields {unknown}")
+    if data.get("card") != card:
+        raise ValueError(f"{TREE_FILE} is of {data.get('card')}, not of {card}")
+    return data
+
+
+def read_listed(files: DatasetFiles, folder: Path, card: str, splits: dict[str, int]) -> Listed:
+    """The tree and the list of a card; `splits` are the splits of the card with their sizes.
+    Raises `ValueError` or `OSError`."""
+    try:
+        data = read_tree(folder, card)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"{TREE_FILE}: {exc}") from None
+    tree = [TreeEntry.model_validate(entry) for entry in data.get("tree") or []]
+    if not tree:
+        raise ValueError(f"{TREE_FILE}: no tree")
+    for entry in tree:
+        check_relative(entry.path)
+    names, sizes, by_split = _read_list(files, folder, list(splits))
+    if files.format == "image-folder":  # one sample per file
+        for split, size in splits.items():
+            if len(by_split[split]) != size:
+                raise ValueError(
+                    f"{files.list}: {len(by_split[split])} files of split {split!r}, "
+                    f"the card says {size}"
+                )
+    return Listed(
+        tree, names, sizes, {k: frozenset(v) for k, v in by_split.items()},
+        [(entry.path.count("/") + 1, name_pattern(entry.path)) for entry in tree],
+    )  # fmt: skip
+
+
+def read_table(path: Path) -> tuple[list[str], list[list[str]]]:
+    """The header and the lines of a TSV, compressed or not."""
+    raw = path.read_bytes()
+    text = (gzip.decompress(raw) if path.suffix == ".gz" else raw).decode("utf-8")
+    header, *lines = [line.split("\t") for line in text.splitlines()] or [[]]
+    for number, line in enumerate(lines, start=2):
+        if len(line) != len(header):
+            raise ValueError(f"{path.name}: line {number}: expected {len(header)} columns")
+    return header, lines
+
+
+def _read_list(
+    files: DatasetFiles, folder: Path, splits: list[str]
+) -> tuple[dict[str, str], dict[str, int], dict[str, set[str]]]:
+    header, lines = read_table(folder / files.list)
+    hidden = files.names == "hidden"
+    columns = frozenset(header) - {"split"}
+    if columns not in _COLUMNS or len(set(header)) != len(header) or ("code" in columns) != hidden:
+        want = "size, code" if hidden else "path, size, sha256"
+        raise ValueError(f"{files.list}: expected the columns {want}, and split if needed")
+    if "split" not in header and len(splits) != 1:
+        raise ValueError(f"{files.list}: a card with several splits needs the column split")
+    names: dict[str, str] = {}
+    sizes: dict[str, int] = {}
+    by_split: dict[str, set[str]] = {s: set() for s in splits}
+    for number, line in enumerate(lines, start=2):
+        row = dict(zip(header, line, strict=True))
+        where = f"{files.list}: line {number}"
+        if not _SHA256.fullmatch(row["code" if hidden else "sha256"]) or not row["size"].isdigit():
+            raise ValueError(f"{where}: not a size and a SHA-256")
+        if hidden:
+            code = name = row["code"]
+        else:
+            name = row["path"]
+            check_relative(name)
+            code = file_code(name, row["sha256"])
+        if code in names:
+            raise ValueError(f"{where}: the file is listed twice")
+        names[code] = name
+        sizes[code] = int(row["size"])
+        split = row.get("split", splits[0])
+        if split and split not in by_split:
+            raise ValueError(f"{where}: the card has no split {split!r}")
+        if split:  # a file of no split, such as a file of labels, has an empty one
+            by_split[split].add(code)
+    return names, sizes, by_split

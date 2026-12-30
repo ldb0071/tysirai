@@ -645,19 +645,27 @@ def models_check(
 # --- data ---------------------------------------------------------------------------------
 
 
-def data_scan(paths: Sequence[Path] = (), verify: bool = False) -> dict[str, Any]:
+def data_scan(
+    paths: Sequence[Path] = (), verify: bool = False, protocol: str | None = None
+) -> dict[str, Any]:
     """Recognize copies of the catalog datasets under `paths` (default: `data_roots` of the
     configuration), check their files and record them: `copies`, `damaged` (files changed),
     `lost` (recorded copies no longer found) and `registry`, the file written. `verify` hashes
-    every file again, also those whose size and time did not change."""
+    every file again, also those whose size and time did not change.
+
+    `protocol` (`age@v2`, or `org/dataset/age@v2`) checks only the files that a protocol of the
+    `protocols.yaml` of a dataset needs, and records nothing: `protocol`, and per folder in
+    `copies` the files `needed` and `found` of each test set, `missing` and `ready`."""
     from tysirai.catalog.cards import CardError
+    from tysirai.catalog.protocols import ProtocolFileError
     from tysirai.catalog.scanner import Registry, ScanError, damaged, scan
     from tysirai.catalog.source import CatalogUnavailableError
     from tysirai.catalog.tiers import all_cards
     from tysirai.hosts.config import ConfigError, load_config
 
     with _raised(
-        failed=(CardError, CatalogUnavailableError, ConfigError, ScanError, OSError, ValueError)
+        usage=(ProtocolFileError,),
+        failed=(CardError, CatalogUnavailableError, ConfigError, ScanError, OSError, ValueError),
     ):
         roots = list(paths) or [Path(p) for p in load_config().data_roots]
         if not roots:
@@ -665,6 +673,8 @@ def data_scan(paths: Sequence[Path] = (), verify: bool = False) -> dict[str, Any
         absent = [str(r) for r in roots if not r.is_dir()]
         if absent:
             raise UsageError(f"not a folder: {', '.join(absent)}")
+        if protocol is not None:
+            return _scan_protocol(roots, protocol, verify)
         cards = all_cards()
         with Registry.locked() as registry:
             copies = scan(roots, cards, registry, verify=verify)
@@ -676,6 +686,38 @@ def data_scan(paths: Sequence[Path] = (), verify: bool = False) -> dict[str, Any
         "lost": [c.summary() for c in lost],
         "registry": str(registry.path),
     }
+
+
+def _scan_protocol(roots: Sequence[Path], name: str, verify: bool) -> dict[str, Any]:
+    from tysirai.catalog.protocols import find_protocol, needed
+    from tysirai.catalog.scanner import Registry, check_listed, listed_folders
+    from tysirai.catalog.tiers import list_cards
+
+    hit = find_protocol(name, list_cards())
+    if hit is None:
+        raise UsageError(f"no protocols.yaml of a dataset has {name!r}, e.g. org/dataset/age@v2")
+    found_card, full, entry = hit
+    sets = needed(found_card, full, entry)
+    want = frozenset[str]().union(*sets.values())
+    registry = None if verify else Registry()
+    copies = []
+    for card, folder in listed_folders(list(roots), [found_card.card]):
+        # shortcut: nothing is recorded, so a new copy is hashed again by the next scan
+        copy, found = check_listed(card, folder, registry, want)
+        if found:
+            tests = {k: {"needed": len(v), "found": len(v & found)} for k, v in sets.items()}
+            copies.append(
+                {
+                    "root": copy.root,
+                    "tests": tests,
+                    "needed": len(want),
+                    "found": len(want & found),
+                    "missing": copy.missing,
+                    "changed": copy.changed,
+                    "ready": want <= found,
+                }
+            )
+    return {"protocol": full, "copies": copies}
 
 
 def _dataset_split(text: str) -> tuple[str, str]:

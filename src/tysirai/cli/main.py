@@ -415,12 +415,23 @@ def data_scan(
             "--verify", help="Hash every file again, also those whose size and time are recorded."
         ),
     ] = False,
+    protocol: Annotated[
+        str | None,
+        typer.Option(
+            "--protocol",
+            help="Check only the files that a protocol of one dataset needs, e.g. "
+            "org/dataset/age@v2; nothing is recorded.",
+        ),
+    ] = None,
 ) -> None:
     """Recognize copies of the catalog datasets, check their files, record them locally."""
     try:
-        result = service.data_scan(paths or (), verify=verify)
+        result = service.data_scan(paths or (), verify=verify, protocol=protocol)
     except ServiceError as exc:
         _fail(exc)
+    if protocol is not None:
+        _show_protocol_scan(result, as_json)
+        return
     copies, broken, lost = result["copies"], result["damaged"], result["lost"]
     bad = bool(broken) or bool(lost)
     if as_json:
@@ -452,6 +463,26 @@ def data_scan(
             f"{escape(c['root'])}; its files were removed or changed"
         )
     if bad:
+        raise typer.Exit(1)
+
+
+def _show_protocol_scan(result: dict[str, Any], as_json: bool) -> None:
+    ready = any(c["ready"] for c in result["copies"])
+    if as_json:
+        typer.echo(json.dumps(result, indent=2))
+        raise typer.Exit(0 if ready else 1)
+    if not result["copies"]:
+        errors.print(f"no files of {escape(result['protocol'])} found")
+    for c in result["copies"]:
+        table = Table("Test set", "Needed", "Found", title=escape(c["root"]))
+        for name, n in c["tests"].items():
+            table.add_row(escape(name), str(n["needed"]), str(n["found"]))
+        console.print(table)
+        state = "ready" if c["ready"] else f"not ready, {len(c['missing'])} files missing"
+        if c["changed"]:
+            state += f"; {len(c['changed'])} files are not of the card"
+        console.print(f"{escape(result['protocol'])}: {c['found']} of {c['needed']} files; {state}")
+    if not ready:
         raise typer.Exit(1)
 
 

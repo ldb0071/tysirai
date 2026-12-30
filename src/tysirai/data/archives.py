@@ -32,6 +32,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from tysirai.catalog.cards import CARD_FILE
+from tysirai.catalog.listed import TREE_FILE, Archive, name_pattern, read_tree
 from tysirai.catalog.tiers import CatalogError, catalog_dirs
 from tysirai.core.schema import load_yaml
 from tysirai.hosts.integrity import IntegrityError, check_relative, sha256_file
@@ -39,7 +40,6 @@ from tysirai.hosts.names import LATEST, parse_ref
 
 __all__ = ["ArchiveError", "Plan", "download", "extract", "plan_download", "plan_extract", "read"]
 
-TREE_FILE = "files.yaml"
 ENDINGS = (".zip", ".tar", ".tar.gz", ".tgz")
 JUNK = {".DS_Store", "Thumbs.db", "desktop.ini"}
 WORKERS = 4
@@ -55,14 +55,6 @@ class ArchiveError(RuntimeError):
 
 class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
-
-
-class Archive(_Strict):
-    """One archive of the official release (`files.archives` of the card)."""
-
-    url: str = Field(pattern=r"^https?://")
-    size: int = Field(gt=0)
-    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 class Entry(_Strict):
@@ -89,9 +81,7 @@ class Entry(_Strict):
 
     def match(self, name: str) -> dict[str, str] | None:
         """The parts of an archive name, or None when it is not of this entry."""
-        pattern = re.escape(self.name).replace(r"\*", ".*")
-        pattern = re.sub(r"\\\{(\w+)\\\}", r"(?P<\1>[0-9_-]+?)", pattern)
-        found = re.fullmatch(pattern, name)
+        found = name_pattern(self.name).fullmatch(name)
         return None if found is None else found.groupdict()
 
 
@@ -145,18 +135,11 @@ def read(name: str) -> Release:
         archives = {
             _name(key): Archive.model_validate(value) for key, value in dict(listed).items()
         }
-        tree = load_yaml((folder / TREE_FILE).read_text("utf-8")) if _has_tree(folder) else {}
-        if tree and tree.get("card") != label:
-            raise ArchiveError(f"{folder / TREE_FILE} is of {tree.get('card')}, not of {label}")
-        entries = [Entry.model_validate(e) for e in tree.get("archives") or []]
+        entries = [Entry.model_validate(e) for e in read_tree(folder, label).get("archives") or []]
         terms, acquire = card.get("license") or {}, card.get("acquire") or {}
         return Release(label, str(terms.get("name")), str(acquire.get("source")), archives, entries)
     except (AttributeError, TypeError, ValidationError, ValueError, yaml.YAMLError) as exc:
         raise ArchiveError(f"{label}: cannot read the archives in {folder}: {exc}") from exc
-
-
-def _has_tree(folder: Path) -> bool:
-    return (folder / TREE_FILE).is_file()
 
 
 def _name(name: str) -> str:

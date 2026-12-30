@@ -1,0 +1,231 @@
+"""The protocols of one dataset: `protocols.yaml` beside a card of the format 3.
+
+The file has one entry per protocol (`age@v2`), and the fields that all of them can use. An entry
+can extend another one: groups are merged, `null` removes a value, and `old_names` is never
+inherited. The data of an entry are splits of the card, or the test parts of a benchmark file
+(`benchmark/2`), which divides the samples in a way that is not of the authors.
+
+This module reads which files a protocol needs, for `tysirai data scan --protocol`.
+shortcut: only the data of an entry are checked here; the evaluator checks the other fields when
+it reads these protocols.
+
+Built on: pydantic, PyYAML.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from tysirai.catalog.cards import DatasetCard
+from tysirai.catalog.listed import Line, NonEmpty, Sha256, read_table
+from tysirai.catalog.tiers import Found
+from tysirai.core.schema import load_yaml
+from tysirai.hosts.integrity import IntegrityError, check_relative
+
+__all__ = ["PROTOCOLS_FILE", "ProtocolFileError", "find_protocol", "needed"]
+
+PROTOCOLS_FILE = "protocols.yaml"
+
+
+class ProtocolFileError(ValueError):
+    """A protocol of a dataset, or its benchmark, that cannot be read."""
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class Data(_Strict):
+    """Where the samples of a protocol come from."""
+
+    split: NonEmpty | list[NonEmpty] | None = None
+    benchmark: NonEmpty | None = None
+    fold: Literal["each"] | int | None = None
+    missing: Literal["error", "drop", "none", "mask"] = "error"
+
+
+class Parts(_Strict):
+    """The file that says which sample is in which part: the columns `folder` and `code`."""
+
+    file: NonEmpty
+    sha256: Sha256
+    sizes: dict[NonEmpty, int] = Field(min_length=1)
+
+
+class Exclude(_Strict):
+    """Test samples that are left out, per fold: the columns `fold` and `code`."""
+
+    file: NonEmpty
+    sha256: Sha256
+    per_fold: list[int]
+
+
+class PartsBenchmark(_Strict):
+    """`benchmark/2`: a way to divide the samples of one dataset, by the codes of its list."""
+
+    benchmark: Literal["benchmark/2"]
+    name: NonEmpty
+    version: NonEmpty
+    title: Line
+    dataset: NonEmpty
+    defined_by: Line
+    kind: Literal["official", "derived"]
+    """`official`: as its authors describe it; `derived`: changed by TysirAI."""
+    parts: Parts
+    exclude: Exclude | None = None
+    folds: list[dict[NonEmpty, list[NonEmpty]]] = Field(min_length=1)
+    notes: list[Line] = Field(default_factory=list)
+
+
+def _yaml(path: Path) -> dict[str, Any]:
+    try:
+        data = load_yaml(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise ProtocolFileError(f"cannot read {path}: {exc}") from None
+    if not isinstance(data, dict):
+        raise ProtocolFileError(f"{path}: expected a mapping")
+    return data
+
+
+def _merged(base: dict[str, Any], own: dict[str, Any]) -> dict[str, Any]:
+    out = dict(base)
+    for key, value in own.items():
+        both = isinstance(value, dict) and isinstance(out.get(key), dict)
+        out[key] = _merged(out[key], value) if both else value
+    return {key: value for key, value in out.items() if value is not None}
+
+
+def _entry(entries: dict[str, Any], name: str, path: Path, seen: tuple[str, ...]) -> dict[str, Any]:
+    if name in seen:
+        raise ProtocolFileError(f"{path}: {' extends '.join((*seen, name))}")
+    own = entries.get(name)
+    if not isinstance(own, dict):
+        raise ProtocolFileError(f"{path}: no protocol {name!r}")
+    base = own.get("extends")
+    own = {key: value for key, value in own.items() if key != "extends"}
+    if base is None:
+        return _merged({}, own)
+    inherited = _entry(entries, str(base), path, (*seen, name))
+    inherited.pop("old_names", None)
+    return _merged(inherited, own)
+
+
+def find_protocol(name: str, cards: dict[str, Found]) -> tuple[Found, str, dict[str, Any]] | None:
+    """The card, the full name and the entry of `org/dataset/age@v2`, or of `age@v2` when one
+    dataset has it. None when no `protocols.yaml` has the name."""
+    dataset, _, short = name.rpartition("/")
+    hits = []
+    for found in cards.values():
+        card = found.card
+        path = found.catalog / card.short_name / PROTOCOLS_FILE
+        if card.files is None or dataset not in ("", card.name) or not path.is_file():
+            continue
+        data = _yaml(path)
+        if data.get("protocols") != "protocols/1":
+            raise ProtocolFileError(f"{path}: expected protocols: protocols/1")
+        if data.get("dataset") != f"{card.name}@{card.version}":
+            raise ProtocolFileError(
+                f"{path} is of {data.get('dataset')}, not of {card.name}@{card.version}"
+            )
+        entries = {key: value for key, value in data.items() if "@" in key}
+        if short in entries:
+            hits.append((found, f"{card.name}/{short}", _entry(entries, short, path, ())))
+        elif dataset:
+            raise ProtocolFileError(f"{card.name} has no protocol {short!r}; it has {[*entries]}")
+    if len(hits) > 1:
+        raise ProtocolFileError(f"{name}: several datasets have it: {[full for _, full, _ in hits]}")
+    return hits[0] if hits else None
+
+
+def needed(found: Found, name: str, entry: dict[str, Any]) -> dict[str, frozenset[str]]:
+    """The codes of the files of each test set of a protocol."""
+    card = found.card
+    assert card.listed is not None
+    try:
+        data = Data.model_validate(entry.get("data"))
+    except ValidationError as exc:
+        raise ProtocolFileError(f"{name}: data: {exc}") from None
+    if (data.split is None) == (data.benchmark is None):
+        raise ProtocolFileError(f"{name}: data: give either split or benchmark")
+    if data.benchmark is None:
+        splits = [data.split] if isinstance(data.split, str) else list(data.split or [])
+        if unknown := [s for s in splits if s not in card.listed.splits]:
+            raise ProtocolFileError(f"{name}: {card.name} has no split {unknown}")
+        return {"+".join(splits): frozenset().union(*(card.listed.splits[s] for s in splits))}
+    folds = _folds(found, data.benchmark)
+    if data.fold == "each":
+        return {f"fold {i}": codes for i, codes in enumerate(folds)}
+    if data.fold is None or not 0 <= data.fold < len(folds):
+        raise ProtocolFileError(f"{name}: data: fold is each, or 0 to {len(folds) - 1}")
+    return {f"fold {data.fold}": folds[data.fold]}
+
+
+def _folds(found: Found, ref: str) -> list[frozenset[str]]:
+    """The codes of the test part of each fold of a benchmark."""
+    card, (base, _, version) = found.card, ref.partition("@")
+    try:
+        check_relative(f"{base}-{version}.yaml")
+    except IntegrityError as exc:
+        raise ProtocolFileError(f"benchmark {ref!r}: {exc}") from None
+    # beside the cards of a private catalog, or beside `datasets/` as in tysirai/catalog
+    places = [d / "benchmarks" / f"{base}-{version}.yaml" for d in (found.catalog, found.catalog.parent)]
+    path = next((p for p in places if p.is_file()), None)
+    if path is None:
+        raise ProtocolFileError(f"benchmark {ref} not found in {places[0].parent.parent}")
+    try:
+        spec = PartsBenchmark.model_validate(_yaml(path))
+    except ValidationError as exc:
+        raise ProtocolFileError(f"{path}: {exc}") from None
+    if f"{spec.name}@{spec.version}" != ref or spec.dataset != f"{card.name}@{card.version}":
+        raise ProtocolFileError(
+            f"{path} describes {spec.name}@{spec.version} of {spec.dataset}, not {ref} of "
+            f"{card.name}@{card.version}"
+        )
+    parts: dict[str, set[str]] = {name: set() for name in spec.parts.sizes}
+    for part, code in _table(path.parent, spec.parts, ["folder", "code"]):
+        parts.setdefault(part, set()).add(code)
+    if (sizes := {name: len(codes) for name, codes in parts.items()}) != spec.parts.sizes:
+        raise ProtocolFileError(f"{path}: the parts have the sizes {sizes}")
+    out = [set[str]() for _ in spec.folds]
+    for i, fold in enumerate(spec.folds):
+        if not fold.get("test") or (unknown := sorted(set(fold["test"]) - set(parts))):
+            raise ProtocolFileError(f"{path}: fold {i} has no test part of {sorted(parts)}")
+        out[i] = set().union(*(parts[name] for name in fold["test"]))
+    if spec.exclude is not None:
+        gone = [set[str]() for _ in spec.folds]
+        for fold_id, code in _table(path.parent, spec.exclude, ["fold", "code"]):
+            if not fold_id.isdigit() or int(fold_id) >= len(gone):
+                raise ProtocolFileError(f"{spec.exclude.file}: no fold {fold_id}")
+            gone[int(fold_id)].add(code)
+        if [len(g) for g in gone] != spec.exclude.per_fold or any(
+            not g <= test for g, test in zip(gone, out, strict=True)
+        ):
+            raise ProtocolFileError(f"{path}: exclude does not fit the folds")
+        out = [test - g for test, g in zip(out, gone, strict=True)]
+    _known(card, set().union(*out), path)
+    return [frozenset(test) for test in out]
+
+
+def _known(card: DatasetCard, codes: set[str], path: Path) -> None:
+    assert card.listed is not None
+    if strange := codes - set(card.listed.names):
+        raise ProtocolFileError(f"{path}: {len(strange)} samples are not in the list of the card")
+
+
+def _table(folder: Path, spec: Parts | Exclude, columns: list[str]) -> list[list[str]]:
+    try:
+        check_relative(spec.file)
+        path = folder / spec.file
+        if hashlib.sha256(path.read_bytes()).hexdigest() != spec.sha256:
+            raise ProtocolFileError(f"{path} does not match its SHA-256")
+        header, lines = read_table(path)
+    except (IntegrityError, OSError, EOFError, ValueError) as exc:
+        raise ProtocolFileError(str(exc)) from None
+    if header != columns:
+        raise ProtocolFileError(f"{path}: expected the columns {columns}")
+    return lines

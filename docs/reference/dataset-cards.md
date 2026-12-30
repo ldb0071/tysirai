@@ -12,7 +12,7 @@ A catalog is a folder with one sub-folder per dataset, named after the dataset:
 
 | Field | Content |
 |---|---|
-| `card` | Card schema version, `dataset-card/2`. A `dataset-card/1` card (without manifests) is read as `/2`. |
+| `card` | Card schema version, `dataset-card/2`. A `dataset-card/1` card (without manifests) is read as `/2`. A `dataset-card/3` card describes its copy in another way (Section 15). |
 | `name`, `version` | Logical name `org/name` and frozen version `v1`, `v2`, ... |
 | `title` | Name of the dataset as its authors write it. |
 | `tasks` | Tasks the dataset serves, for example `str/recognition`. |
@@ -500,4 +500,47 @@ archives:
 5. A dataset behind a form or an account has no addresses. Download it by hand; the extraction
    works the same.
 6. The cards of `tysirai/catalog` have no `files` section yet. Until then, give a card folder:
-   `file://PATH`. Only these two commands read the section.
+   `file://PATH`.
+
+## 15. Cards of the format 3
+
+A card of the format `dataset-card/3` has only what the authors released, so a dataset with no
+official split has one split, and the splits of others are benchmark files. It can be scanned and
+not loaded yet, and no card of `tysirai/catalog` uses it.
+
+```yaml
+card: dataset-card/3
+layers:
+  age: {type: age.real, scheme: years, range: [1, 116]}
+  gender: {type: face.gender, scheme: second field of the name, values: {'0': male, '1': female}}
+splits:
+  all: {size: 24108}
+files:                                # one copy, in place of variants
+  format: image-folder
+  tree: files.yaml
+  list: manifests/release.tsv.gz
+  names: hidden                       # or readable
+  hidden_because: personal data
+sha256:                               # the files beside the card that belong to this version
+  files.yaml: a65a...
+  manifests/release.tsv.gz: 1738...
+```
+
+1. `files.yaml` has the folder tree. A `{part}` is made of digits, `_` and `-`, and `*` is anything
+   inside one name:
+
+   ```yaml
+   files: files/1
+   card: org/name@v2
+   tree:
+     - {path: "part{n}/{age}_{gender}_*", field: image, labels: in the name}
+   ```
+
+2. The list has one line per file: `path`, `size` and `sha256`, or only `size` and `code` when the
+   names are hidden. A card with several splits adds the column `split`. The code is the SHA-256 of
+   the path, a line break and the SHA-256 of the file.
+3. With hidden names, a scan cannot name a missing file. A file that is not in the list is
+   reported as changed when files are missing, and as extra when none is.
+4. `protocols.yaml`, beside the card, has the protocols of the dataset. `tysirai data scan FOLDER
+   --protocol age@v2` checks only the files that one of them needs, and records nothing. The exit
+   code is 0 when one folder has all of them.

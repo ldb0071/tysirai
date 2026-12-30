@@ -1,0 +1,256 @@
+"""Cards of the format 3: the tree, the hidden list, the scan, and the files of a protocol."""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from typer.testing import CliRunner
+
+from tysirai import service
+from tysirai.catalog.cards import DatasetCard
+from tysirai.catalog.listed import file_code, name_pattern
+from tysirai.catalog.scanner import Registry, damaged, scan
+from tysirai.cli.main import app
+from tysirai.data.loaders import DataNotFoundError, resolve_split
+from tysirai.models.cards import CardError
+from tysirai.service import UsageError
+
+FILES = {f"part{1 + n % 2}/{20 + n}_{n % 2}_x{n}.jpg": f"picture {n}".encode() for n in range(6)}
+
+
+def sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def code(path: str) -> str:
+    return file_code(path, sha(FILES[path]))
+
+
+def write(path: Path, data: bytes | str | dict[str, Any]) -> str:
+    raw = yaml.safe_dump(data, sort_keys=False) if isinstance(data, dict) else data
+    raw = raw.encode() if isinstance(raw, str) else raw
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(raw)
+    return sha(raw)
+
+
+def make_card(catalog: Path, names: str = "hidden", **change: Any) -> Path:
+    """The card folder `lab/Toy@v2` with the list of `FILES`."""
+    folder = catalog / "Toy"
+    if names == "hidden":
+        rows = ["size\tcode", *(f"{len(d)}\t{code(p)}" for p, d in FILES.items())]
+    else:
+        rows = ["path\tsize\tsha256", *(f"{p}\t{len(d)}\t{sha(d)}" for p, d in FILES.items())]
+    listed = write(folder / "manifests/release.tsv.gz", gzip.compress("\n".join(rows).encode()))
+    tree = write(
+        folder / "files.yaml",
+        {
+            "files": "files/1",
+            "card": "lab/Toy@v2",
+            "tree": [{"path": "part{n}/{age}_{gender}_*", "field": "image"}],
+        },
+    )
+    files = {"format": "image-folder", "list": "manifests/release.tsv.gz", "names": names}
+    if names == "hidden":
+        files["hidden_because"] = "personal data"
+    card: dict[str, Any] = {
+        "card": "dataset-card/3",
+        "name": "lab/Toy",
+        "version": "v2",
+        "title": "Toy",
+        "tasks": ["facial-age-estimation"],
+        "license": {
+            "name": "unknown",
+            "redistribution": "unstated",
+            "commercial": "unstated",
+            "checked": "2026-12-30",
+        },
+        "acquire": {"access": "open", "source": "https://example.org/toy"},
+        "governance": {"access": "public", "allowed_uses": ["research"]},
+        "samples": {"id": "{path}", "media": {"image": "image"}},
+        "layers": {
+            "age": {"type": "age.real", "scheme": "years", "range": [1, 116]},
+            "gender": {"type": "face.gender", "scheme": "name", "values": {"0": "a", "1": "b"}},
+        },
+        "splits": {"all": {"size": len(FILES)}},
+        "files": files,
+        "sha256": {"files.yaml": tree, "manifests/release.tsv.gz": listed},
+    }
+    write(folder / "card.yaml", {**card, **change})
+    return folder
+
+
+def make_protocols(catalog: Path) -> None:
+    paths = list(FILES)
+    parts = [f"{name}\t{code(p)}" for name, p in zip("aabbc", paths, strict=False)]
+    folders = write(catalog / "benchmarks/age/folders.tsv", "\n".join(["folder\tcode", *parts]))
+    exclude = write(catalog / "benchmarks/age/exclude.tsv", f"fold\tcode\n1\t{code(paths[2])}\n")
+    write(
+        catalog / "benchmarks/age/toy-v1.yaml",
+        {
+            "benchmark": "benchmark/2",
+            "name": "age/toy",
+            "version": "v1",
+            "title": "Toy folds",
+            "dataset": "lab/Toy@v2",
+            "defined_by": "nobody",
+            "kind": "derived",
+            "parts": {"file": "folders.tsv", "sha256": folders, "sizes": {"a": 2, "b": 2, "c": 1}},
+            "exclude": {"file": "exclude.tsv", "sha256": exclude, "per_fold": [0, 1]},
+            "folds": [{"test": ["a"]}, {"test": ["b"]}],
+        },
+    )
+    write(
+        catalog / "Toy/protocols.yaml",
+        {
+            "protocols": "protocols/1",
+            "dataset": "lab/Toy@v2",
+            "age@v1": {"data": {"benchmark": "age/toy@v1", "fold": "each"}},
+            "age@v2": {"extends": "age@v1", "data": {"fold": 1}},
+            "whole@v1": {"data": {"split": "all"}},
+            "both@v1": {"extends": "age@v1", "data": {"split": "all"}},
+            "loop@v1": {"extends": "loop@v1"},
+        },
+    )
+
+
+@pytest.fixture
+def catalog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home, catalog = tmp_path / "home", tmp_path / "catalog"
+    monkeypatch.setenv("TYSIRAI_HOME", str(home))
+    (tmp_path / "core/datasets").mkdir(parents=True)
+    write(tmp_path / "core/catalog.yaml", "schema: catalog/1\n")
+    monkeypatch.setenv("TYSIRAI_CATALOG", f"file://{(tmp_path / 'core').as_posix()}")
+    write(home / "config.yaml", {"catalogs": [catalog.as_posix()]})
+    make_card(catalog)
+    make_protocols(catalog)
+    for path, data in FILES.items():
+        write(tmp_path / "data/toy" / path, data)
+    return catalog
+
+
+def test_a_pattern_has_parts_and_stars() -> None:
+    pattern = name_pattern("part{n}/{age}_*.jpg")
+    assert pattern.fullmatch("part1/20_0_x.jpg")
+    assert not pattern.fullmatch("part1/x_0.jpg")
+    assert not pattern.fullmatch("part1/20_/x.jpg")
+    assert name_pattern("{d}/{d}_a").fullmatch("01/01_a")
+    assert not name_pattern("{d}/{d}_a").fullmatch("01/02_a")
+
+
+@pytest.mark.parametrize("names", ["hidden", "readable"])
+def test_scan_finds_checks_and_records_a_copy(catalog: Path, tmp_path: Path, names: str) -> None:
+    make_card(catalog, names)
+    data, first = tmp_path / "data", next(iter(FILES))
+    (copy,) = service.data_scan([data])["copies"]
+    assert (copy["splits_ok"], copy["missing"], copy["changed"]) == (["all"], [], [])
+    assert copy["root"] == str((data / "toy").resolve())
+    assert len(Registry().find("lab/Toy", "v2", "all")) == 1
+
+    write(data / "toy/part1/99_1_new.jpg", b"not of the release")
+    (copy,) = service.data_scan([data])["copies"]
+    assert (copy["splits_ok"], copy["extra"]) == (["all"], ["part1/99_1_new.jpg"])
+    (data / "toy/part1/99_1_new.jpg").unlink()
+
+    write(data / "toy" / first, b"PICTURE 0")  # the same size, another content
+    result = service.data_scan([data], verify=True)
+    (copy,) = result["copies"]
+    assert (copy["splits_ok"], copy["changed"]) == ([], [first])
+    assert copy["missing"] == ([code(first)] if names == "hidden" else [])
+    assert len(result["damaged"]) == 1
+
+
+def test_a_folder_with_the_same_places_is_no_copy(catalog: Path, tmp_path: Path) -> None:
+    write(tmp_path / "other/part1/20_0_x0.jpg", b"another one")
+    assert scan([tmp_path / "other"], [DatasetCard.load(catalog / "Toy")]) == []
+    assert damaged([]) == []
+
+
+def test_a_moved_file_is_missing(catalog: Path, tmp_path: Path) -> None:
+    first = next(iter(FILES))
+    toy = tmp_path / "data/toy"
+    (toy / first).rename(toy / "part2/20_0_x0.jpg")
+    (copy,) = scan([toy], [DatasetCard.load(catalog / "Toy")])
+    assert (copy.missing, copy.splits_ok) == ([code(first)], [])
+
+
+def test_the_files_of_a_protocol(catalog: Path, tmp_path: Path) -> None:
+    data, paths = tmp_path / "data", list(FILES)
+    result = service.data_scan([data], protocol="age@v1")
+    (copy,) = result["copies"]
+    assert result["protocol"] == "lab/Toy/age@v1"
+    assert copy["tests"] == {
+        "fold 0": {"needed": 2, "found": 2},
+        "fold 1": {"needed": 1, "found": 1},  # one of two is excluded
+    }
+    assert copy["ready"]
+    assert not (tmp_path / "home/data.json").exists()  # nothing is recorded
+
+    (data / "toy" / paths[5]).unlink()  # in no test set
+    (data / "toy" / paths[0]).unlink()  # in fold 0
+    (copy,) = service.data_scan([data], protocol="lab/Toy/age@v1")["copies"]
+    assert (copy["ready"], copy["missing"]) == (False, [code(paths[0])])
+    (copy,) = service.data_scan([data], protocol="age@v2")["copies"]
+    assert (copy["ready"], copy["tests"]) == (True, {"fold 1": {"needed": 1, "found": 1}})
+
+    run = CliRunner().invoke(app, ["data", "scan", str(data), "--protocol", "whole@v1", "--json"])
+    assert run.exit_code == 1
+    assert json.loads(run.stdout)["copies"][0]["tests"] == {"all": {"needed": 6, "found": 4}}
+    run = CliRunner().invoke(app, ["data", "scan", str(data), "--protocol", "age@v2"])
+    assert run.exit_code == 0, run.output
+    assert "1 of 1 files; ready" in run.output
+
+
+@pytest.mark.parametrize(
+    ("name", "message"),
+    [
+        ("absent@v1", "no protocols.yaml"),
+        ("lab/Toy/absent@v1", "has no protocol"),
+        ("both@v1", "either split or benchmark"),
+        ("loop@v1", "extends"),
+    ],
+)
+def test_a_protocol_that_cannot_be_read(
+    catalog: Path, tmp_path: Path, name: str, message: str
+) -> None:
+    with pytest.raises(UsageError, match=message):
+        service.data_scan([tmp_path / "data"], protocol=name)
+
+
+def test_a_changed_benchmark_file_is_refused(catalog: Path, tmp_path: Path) -> None:
+    write(catalog / "benchmarks/age/folders.tsv", "folder\tcode\n")
+    with pytest.raises(UsageError, match="does not match its SHA-256"):
+        service.data_scan([tmp_path / "data"], protocol="age@v1")
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"card": "dataset-card/2"}, "format 3"),
+        ({"sha256": {}}, "no entry for files.yaml"),
+        ({"splits": {"all": {"size": 5}}}, "6 files of split 'all', the card says 5"),
+        ({"files": None}, "format 3"),
+    ],
+)
+def test_a_card_with_a_fault(tmp_path: Path, change: dict[str, Any], message: str) -> None:
+    folder = make_card(tmp_path, **change)
+    with pytest.raises(CardError, match=message):
+        DatasetCard.load(folder)
+
+
+def test_a_changed_file_beside_the_card_is_refused(catalog: Path) -> None:
+    write(catalog / "Toy/files.yaml", "files: files/1\n")
+    with pytest.raises(CardError, match="does not match its SHA-256"):
+        DatasetCard.load(catalog / "Toy")
+
+
+def test_the_data_cannot_be_loaded_yet(catalog: Path, tmp_path: Path) -> None:
+    service.data_scan([tmp_path / "data"])
+    with pytest.raises(DataNotFoundError, match="not loaded yet"):
+        resolve_split("lab/Toy@v2", "all")

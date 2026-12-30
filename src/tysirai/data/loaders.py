@@ -212,6 +212,11 @@ def resolve_split(
                 else ""
             )
         )
+    if card.files is not None:
+        raise DataNotFoundError(
+            f"{card.name}@{card.version} is a card of the format 3, which can be scanned and not "
+            "loaded yet"
+        )
     needed = set(needs)
     fits = [c for c in copies if needed.isdisjoint(card.variants[c.variant].without)]
     if not fits:
