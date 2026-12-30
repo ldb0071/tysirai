@@ -522,7 +522,8 @@ def _train(
             for start in range(0, share, device_batch):
                 yield epoch, mine[start : start + device_batch]
 
-    parts = _Parts(rows, recipe, inner.graph.accepts_ragged(input_name), array)
+    ragged, frames = inner.graph.accepts_ragged(input_name), inner.graph.frames_kept(input_name)
+    parts = _Parts(rows, recipe, ragged, array, frames)
     # parts read ahead while the step runs (#820), by one thread or by `workers` processes, where
     # that is safe: augment.transforms seeds the global generator of torch, which the step also
     # draws from (a process has its own), and a transform of the dataset runs code of the user
@@ -1798,15 +1799,18 @@ class _Parts(torch.utils.data.Dataset[Any]):
     """The parts of the steps, by their epoch and rows: the targets, and the images on the CPU.
     A copy of it goes to each worker process (#820), so it holds no model."""
 
-    def __init__(self, rows: Any, recipe: Recipe, ragged: bool, array: ArraySpec | None) -> None:
+    def __init__(
+        self, rows: Any, recipe: Recipe, ragged: bool, array: ArraySpec | None, kept: int | None
+    ) -> None:
         self.rows, self.recipe, self.ragged, self.array = rows, recipe, ragged, array
+        self.kept = kept
 
     def read(self, epoch: int, few: list[int]) -> tuple[Any, Any]:
         data = self.recipe.data
         batch = self.rows[few]
         images = _read_images(
             batch[data.media], self.recipe, self.ragged, few, epoch, batch.get("sample_id"),
-            self.array,
+            self.array, self.kept,
         )  # fmt: skip
         return (None if self.recipe.objective is not None else batch[data.target]), images
 
@@ -1854,7 +1858,8 @@ def _images(
 ) -> Any:
     """`_read_images` for the input `input_name` of `model`."""
     ragged = model.graph.accepts_ragged(input_name)
-    return _read_images(values, recipe, ragged, rows, epoch, names, array)
+    kept = model.graph.frames_kept(input_name)
+    return _read_images(values, recipe, ragged, rows, epoch, names, array, kept)
 
 
 def _read_images(
@@ -1865,15 +1870,20 @@ def _read_images(
     epoch: int,
     names: list[str] | None,
     array: ArraySpec | None,
+    kept: int | None,
 ) -> Any:
     """A batch of images or clips (`names`: their sample ids) as uint8 tensors: decoded (a clip
     with `tysirai.data.video`), resized, augmented when `rows` gives the training row numbers, and
     stacked, or a list if the graph accepts items of different sizes. With `array`, the values
-    are arrays, read as float32 (`tysirai.data.arrays`)."""
+    are arrays, read as float32 (`tysirai.data.arrays`). `kept`: the frames that the graph keeps
+    of a clip (`Graph.frames_kept`), which are then the only ones read."""
     from torchvision.transforms.functional import pil_to_tensor
     from torchvision.transforms.v2.functional import resize
 
     from tysirai.data.video import decode_video
+
+    if rows is not None and recipe.data.augment is not None and recipe.data.augment.transforms:
+        kept = None  # some draw for every frame (GaussianNoise): fewer frames, another draw
 
     def tensor(v: Any, name: Any) -> torch.Tensor:
         if array is not None:  # before the tensors: rows in torch format hold stored values too
@@ -1884,7 +1894,7 @@ def _read_images(
         if isinstance(v, torch.Tensor):
             return v
         if isinstance(v, dict | bytes | bytearray):  # a clip read without decoding
-            return decode_video(v)
+            return decode_video(v, kept)
         return pil_to_tensor(rgb(v, str(name)))
 
     tensors = [tensor(*v) for v in zip(values, names or [""] * len(values), strict=True)]
