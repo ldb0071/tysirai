@@ -20,7 +20,7 @@ from tysirai.data.loaders import register_labels
 from tysirai.eval.evaluator import EvaluationError, evaluate
 from tysirai.eval.metrics.multiclass import score_multiclass
 from tysirai.eval.metrics.multilabel import score_multilabel
-from tysirai.eval.protocol import Protocol, ProtocolError
+from tysirai.eval.protocol import GroupsBy, Protocol, ProtocolError
 from tysirai.eval.scorers import score_records
 from tysirai.hosts.integrity import sha256_file
 from tysirai.runs.store import RunStore
@@ -213,6 +213,31 @@ def test_names_edges_and_layers_together() -> None:
 def test_wrong_fields_are_refused(change: dict[str, Any], message: str) -> None:
     with pytest.raises(ProtocolError, match=message):
         Protocol.parse({**protocol(), **change})
+
+
+def test_a_protocol_written_with_its_defaults_is_read_again() -> None:
+    plain = Protocol.parse(protocol())
+    assert Protocol.model_validate(plain.model_dump()).identity() == plain.identity()
+
+
+def test_an_old_protocol_file_takes_no_groups() -> None:
+    old = protocol("text", [{"layer": "hospital"}], protocol="protocol/1")
+    with pytest.raises(ProtocolError, match=r"groups_by.* need protocol/2"):
+        Protocol.parse(old)
+
+
+def test_values_with_a_comma_do_not_join_two_groups() -> None:
+    both = GroupsBy(layer=["city", "sex"])
+    one = both.group({"city": "Paris, North", "sex": "F"})
+    assert one == '"Paris, North", F' != both.group({"city": "Paris", "sex": "North, F"})
+    assert GroupsBy(layer="city").group({"city": "Paris, North"}) == "Paris, North"
+
+
+def test_a_group_name_stays_on_the_line_of_the_log() -> None:
+    rows = [{**r, "layers": {"hospital": "north\nrun 1 saved"}} for r in records("binary", 20)]
+    spec = Protocol.parse(protocol("binary", [{"layer": "hospital"}], min_group=5))
+    _, line = score_records(spec, spec.datasets[0], rows, cluster=None)
+    assert "worst north run 1 saved" in line and "\n" not in line
 
 
 def test_only_the_kinds_with_one_label_per_sample_take_groups() -> None:

@@ -300,7 +300,10 @@ class GroupsBy(_Strict):
 
     def group(self, values: Mapping[str, Any]) -> str:
         """The group of a sample, from its layers. `ValueError` for a value that names none."""
-        return ", ".join(self._group(values.get(layer)) for layer in self.layers)
+        names = [self._group(values.get(layer)) for layer in self.layers]
+        if len(names) > 1:  # "Paris, North" of one layer is not "Paris" and "North" of two
+            names = [f'"{n}"' if ", " in n else n for n in names]
+        return ", ".join(names)
 
     def _group(self, value: Any) -> str:
         if value is None or value == "" or value != value:  # NaN: no value in a table of numbers
@@ -508,9 +511,10 @@ class Protocol(_Strict):
         if len({in_family("text", m) for m in self.core_metrics}) > 1:
             problems.append("metrics: text and numeric metrics are not mixed")
         if self.protocol == "protocol/1" and (
-            self.prefix or self.clip or self.age_groups or self.target_std or not self.text
-        ):
-            problems.append("protocol: prefix, clip, numeric metrics need protocol/2")
+            self.prefix or self.clip or self.age_groups or self.target_std or self.groups_by
+            or not self.text
+        ):  # fmt: skip
+            problems.append("protocol: prefix, clip, groups_by, numeric metrics need protocol/2")
         if "epsilon_error" in self.metrics and self.target_std is None:
             problems.append("target_std: epsilon_error needs the layer of the label deviation")
         kinds = {in_family("detection", m) for m in self.core_metrics}
@@ -540,7 +544,8 @@ class Protocol(_Strict):
         problems += [
             f"groups_by: {k!r} is repeated" for k in sorted(set(keys)) if keys.count(k) > 1
         ]
-        if "min_group" in self.model_fields_set and not self.groups_by:
+        # its default is fine: a protocol written with every field is read again
+        if self.min_group != type(self).model_fields["min_group"].default and not self.groups_by:
             problems.append("min_group: needs groups_by")
         if self.age_groups != sorted(set(self.age_groups)):
             problems.append("age_groups: the edges must increase")

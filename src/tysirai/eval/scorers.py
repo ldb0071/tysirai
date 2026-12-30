@@ -329,7 +329,8 @@ def _group_line(found: dict[str, dict[str, Any]], digits: str) -> str:
     for key, by in found.items():
         shown = "no group to compare"
         if by["worst"] is not None:
-            shown = f"worst {by['worst']['group']} {by['worst']['value']:{digits}}"
+            name = " ".join(by["worst"]["group"].split())  # a value of the data: one line
+            shown = f"worst {name} {by['worst']['value']:{digits}}"
             shown += "" if by["gap"] is None else f", gap {by['gap']:{digits}}"
             shown += f", mean {by['mean']:{digits}}"
         left = f", {len(by['left_out'])} left out" if by["left_out"] else ""

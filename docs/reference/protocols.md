@@ -461,7 +461,8 @@ min_group: 100
 
 `values` names the groups, and two values with one name are one group. `edges` splits a layer of
 numbers: `[18, 40, 65]` gives `<18`, `18 to <40`, `40 to <65` and `>=65`. A list of layers gives a
-group for each combination of their values, for example `north, F`. A sample without a value is in
+group for each combination of their values, for example `north, F`. A value that has a comma itself is in
+quotes: `"Paris, North", F`. A sample without a value is in
 the group `unknown`, so every sample is counted.
 
 `metrics.json` holds, for each dataset and each entry of `groups_by`:
