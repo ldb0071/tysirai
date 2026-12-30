@@ -387,6 +387,8 @@ first on ties (`tysirai.eval.metrics.multiclass`):
 | `f1_macro` | The mean F1 over the classes that are a label or a prediction (scikit-learn `f1_score(average="macro")`). |
 | `auroc` | The mean one-vs-rest AUROC of the probabilities of each class, over the classes with both label values (scikit-learn `roc_auc_score(multi_class="ovr")`); with two classes, the AUROC of the probability of class 1. |
 | `quadratic_kappa` | Cohen's kappa of the predicted classes with quadratic weights over the classes in their order, for ordered classes such as a disease grade (scikit-learn `cohen_kappa_score`); undefined when the labels and the predictions hold one class only. |
+| `ece`, `brier` | How far the probabilities are from the share of right answers ([metrics](metrics.md)). |
+| `accuracy@cov<c>`, `coverage@err<e>`, `aurc`, `augrc` | How good the model is when it may leave out the samples it is unsure about: the accuracy on the `c`% it is most sure of, the share it can answer with at most `e`% errors, and the area under the curve ([metrics](metrics.md)). |
 
 Only the metrics of the protocol are computed; `auroc` and `quadratic_kappa` need scikit-learn (the `report` extra).
 The primary metric is reported with `<primary>_interval`, the 95% percentile bootstrap

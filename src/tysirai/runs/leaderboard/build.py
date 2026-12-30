@@ -90,6 +90,7 @@ from tysirai.eval.metrics.multiclass import fill_missing as fill_multiclass
 from tysirai.eval.metrics.multiclass import quadratic_kappa
 from tysirai.eval.metrics.multilabel import class_aurocs, metric_name
 from tysirai.eval.metrics.multilabel import fill_missing as fill_multilabel
+from tysirai.eval.metrics.selective import SELECTIVE, selective
 from tysirai.eval.protocol import Protocol, load_protocol, pack_card
 from tysirai.eval.stats import (
     NoCommonSamples,
@@ -897,6 +898,10 @@ def _resampled_multiclass(part: tuple[Any, ...], weights: Any) -> Any:
     if metric == "quadratic_kappa":
         predicted = probs.argmax(axis=1)
         return np.array([quadratic_kappa(labels, predicted, probs.shape[1], row) for row in w])
+    if SELECTIVE.fullmatch(metric):
+        rows = np.arange(len(labels))
+        drawn = (np.repeat(rows, row.astype(np.int64)) for row in w)
+        return np.array([selective(metric, probs[i], labels[i]) for i in drawn])
     correct = (probs.argmax(axis=1) == labels).astype(np.float64)
     if metric == "accuracy":
         return (w @ correct) / w.sum(axis=1)
