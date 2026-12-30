@@ -48,7 +48,7 @@ from pydantic import (
     model_validator,
 )
 
-from tysirai.catalog.listed import TREE_FILE, DatasetFiles, Listed, read_listed
+from tysirai.catalog.listed import TREE_FILE, Alternative, DatasetFiles, Listed, read_listed
 from tysirai.core.schema import load_yaml
 from tysirai.hosts.integrity import IntegrityError, check_relative
 from tysirai.hosts.names import RefError, check_version, parse_ref
@@ -643,6 +643,9 @@ class DatasetCard(_Strict):
     """The copy of a card of the format 3, in place of `variants`."""
     sha256: dict[str, Sha256] = Field(default_factory=dict)
     """Of a card of the format 3: the files beside the card that belong to this version."""
+    alternatives: dict[NonEmpty, Alternative] = Field(default_factory=dict)
+    """Data from somebody other than the authors, by name. Not in the hash of the card, since
+    such pages come and go."""
     notes: list[Line] = Field(default_factory=list)
     """Facts a user should know (fixes, quirks of a copy, terms), one line each."""
     _clusters: ClusterList | None = PrivateAttr(default=None)
@@ -652,6 +655,7 @@ class DatasetCard(_Strict):
     @model_serializer(mode="wrap")
     def _without_no_files(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         data: dict[str, Any] = handler(self)
+        data.pop("alternatives", None)  # `to_yaml` writes them
         for name in ("files", "sha256"):  # the hash of a card is in the id of every run
             if not data.get(name):
                 data.pop(name, None)
@@ -784,6 +788,11 @@ class DatasetCard(_Strict):
         data = self.model_dump(mode="json", exclude_none=True)
         if not data["notes"]:
             del data["notes"]
+        if self.alternatives:
+            data["alternatives"] = {
+                name: item.model_dump(mode="json", exclude_defaults=True)
+                for name, item in self.alternatives.items()
+            }
         for variant in data.get("variants", {}).values():
             if "manifest" in variant:  # the manifest holds them
                 del variant["files"], variant["splits"]

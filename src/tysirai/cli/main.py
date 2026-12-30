@@ -556,6 +556,14 @@ def _show_archives(result: dict[str, Any], verb: str, as_json: bool) -> None:
         typer.echo(json.dumps(result, indent=2))
         return
     console.print(f"{escape(result['dataset'])}, license: {escape(result['license'])}")
+    if about := result.get("alternative"):
+        same = {True: "yes", False: "no"}.get(about["same_as_official"], "unknown")
+        console.print(f"[bold]Not the official files:[/] {escape(about['what'])}")
+        console.print(f"  from: {escape(about['url'])}, by {escape(about['by'])}")
+        console.print(f"  same as the official files: {same}")
+        for key, label in (("differs", "differs"), ("license_note", "license")):
+            if about[key]:
+                console.print(f"  {label}: {escape(about[key])}")
     for name in result["ready"]:
         console.print(f"  {escape(name)}: already there")
     for name, item in result["todo"].items():
@@ -570,6 +578,10 @@ def _show_archives(result: dict[str, Any], verb: str, as_json: bool) -> None:
         console.print(f"Nothing is written yet. Add --yes to {verb} into {folder}")
     elif not result["missing"]:
         console.print(f"complete: {folder}")
+    for name, item in result.get("alternatives", {}).items():
+        console.print(
+            f"  also, not official: --alternative {escape(name)} ({escape(item['what'])})"
+        )
 
 
 _YES = typer.Option("--yes", help="Do it; without it, only the plan is shown.")
@@ -581,12 +593,18 @@ def data_download(
         str, typer.Argument(help="Dataset, e.g. tysirai/UTKFace@v2, or file://CARD_FOLDER.")
     ],
     to: Annotated[Path, typer.Option("--to", help="Folder for the archives.")],
+    alternative: Annotated[
+        str | None,
+        typer.Option(
+            "--alternative", help="Data of the card from somebody other than the authors, by name."
+        ),
+    ] = None,
     yes: Annotated[bool, _YES] = False,
     as_json: Annotated[bool, typer.Option("--json", help="Machine-readable output.")] = False,
 ) -> None:
-    """Download the archives of a dataset from its official addresses, checked against its card."""
+    """Download the archives of a dataset from the addresses of its card, and check them."""
     try:
-        result = service.data_download(name, to, yes)
+        result = service.data_download(name, to, yes, alternative)
     except ServiceError as exc:
         _fail(exc)
     _show_archives(result, "download", as_json)

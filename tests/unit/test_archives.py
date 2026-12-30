@@ -13,8 +13,10 @@ from typing import Any
 
 import pytest
 import yaml
+from typer.testing import CliRunner
 
 from tysirai import service
+from tysirai.cli.main import app
 from tysirai.data import archives
 
 RULE = {"name": "part{n}.zip", "use": "extract", "into": "p{n}"}
@@ -101,6 +103,45 @@ def test_download(tmp_path: Path, web: dict[str, bytes]) -> None:
     with pytest.raises(service.ServiceError, match="never replaced"):
         service.data_download(name, to, yes=True)
     assert (to / "part1.zip").read_bytes() == b"mine"
+
+
+def test_an_alternative_is_only_used_by_name(tmp_path: Path, web: dict[str, bytes]) -> None:
+    official, other = zipped({"x": b"1"}), zipped({"y": b"2"})
+    name, to = card(tmp_path, {"part1.zip": official}), tmp_path / "in"
+    path = tmp_path / "Toy/card.yaml"
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    archive = {
+        "url": "https://example.net/crops.zip",
+        "size": len(other),
+        "sha256": hashlib.sha256(other).hexdigest(),
+    }
+    about = {
+        "what": "crops",
+        "url": "https://example.net",
+        "by": "somebody",
+        "same_as_official": "unknown",
+        "checked": "2026-12-30",
+    }
+    listed = {"cropped": about | {"archives": {"crops.zip": archive}}, "page": about}
+    path.write_text(yaml.safe_dump(data | {"alternatives": listed}), encoding="utf-8")
+
+    plan = service.data_download(name, to)
+    assert list(plan["todo"]) == ["part1.zip"] and list(plan["alternatives"]) == ["cropped", "page"]
+    shown = CliRunner().invoke(app, ["data", "download", name, "--to", str(to)])
+    assert "--alternative cropped" in shown.output
+    web["crops.zip"] = other
+    args = ["data", "download", name, "--to", str(to), "--alternative", "cropped", "--yes"]
+    shown = CliRunner().invoke(app, args)
+    assert shown.exit_code == 0 and "Not the official files" in shown.output
+    assert written(to) == {"crops.zip": other}
+    with pytest.raises(service.ServiceError, match="has no alternative 'small'; it has: cropped"):
+        service.data_download(name, to, alternative="small")
+    with pytest.raises(service.ServiceError, match="no addresses"):
+        service.data_download(name, to, alternative="page")
+    listed["cropped"]["archives"] = {"../crops.zip": archive}
+    path.write_text(yaml.safe_dump(data | {"alternatives": listed}), encoding="utf-8")
+    with pytest.raises(service.ServiceError, match="cannot read the archives"):
+        service.data_download(name, to)
 
 
 def test_extract(tmp_path: Path) -> None:

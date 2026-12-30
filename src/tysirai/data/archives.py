@@ -9,6 +9,9 @@ them, so a dataset needs no code of its own:
 - `card.yaml`, section `files.archives`: the address, size and SHA-256 of each archive;
 - `files.yaml`, section `archives`: which archives are extracted and where their files go.
 
+The section `alternatives` of the card names data from somebody other than the authors. It is only
+downloaded when it is asked for by name.
+
 No file of the user is ever replaced or deleted. A file gets its name only when it is complete:
 a download when its SHA-256 is that of the card, an extracted file when it is written.
 
@@ -24,7 +27,7 @@ import zipfile
 import zlib
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import IO, Annotated, Any, Literal
 
@@ -32,7 +35,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from tysirai.catalog.cards import CARD_FILE
-from tysirai.catalog.listed import TREE_FILE, Archive, name_pattern, read_tree
+from tysirai.catalog.listed import TREE_FILE, Alternative, Archive, name_pattern, read_tree
 from tysirai.catalog.tiers import CatalogError, catalog_dirs
 from tysirai.core.schema import load_yaml
 from tysirai.hosts.integrity import IntegrityError, check_relative, sha256_file
@@ -95,6 +98,15 @@ class Release:
     """The official page."""
     archives: dict[str, Archive]
     entries: list[Entry]
+    alternatives: dict[str, Alternative] = field(default_factory=dict)
+
+    def alternative(self, name: str) -> Release:
+        """The release with the archives of an alternative in place of the official ones."""
+        if name not in self.alternatives:
+            known = ", ".join(self.alternatives) or "none"
+            raise ArchiveError(f"{self.name} has no alternative {name!r}; it has: {known}")
+        item = self.alternatives[name]
+        return replace(self, source=item.url, archives=item.archives)
 
 
 @dataclass
@@ -135,9 +147,18 @@ def read(name: str) -> Release:
         archives = {
             _name(key): Archive.model_validate(value) for key, value in dict(listed).items()
         }
+        others = {
+            str(key): Alternative.model_validate(value)
+            for key, value in (card.get("alternatives") or {}).items()
+        }
+        for other in others.values():
+            for key in other.archives:
+                _name(key)
         entries = [Entry.model_validate(e) for e in read_tree(folder, label).get("archives") or []]
         terms, acquire = card.get("license") or {}, card.get("acquire") or {}
-        return Release(label, str(terms.get("name")), str(acquire.get("source")), archives, entries)
+        return Release(
+            label, str(terms.get("name")), str(acquire.get("source")), archives, entries, others
+        )
     except (AttributeError, TypeError, ValidationError, ValueError, yaml.YAMLError) as exc:
         raise ArchiveError(f"{label}: cannot read the archives in {folder}: {exc}") from exc
 
@@ -194,7 +215,7 @@ def plan_download(release: Release, folder: Path) -> Plan:
     if not release.archives:
         raise ArchiveError(
             f"{release.name}: the card has no addresses of archives. "
-            f"Get the files from the official page: {release.source}"
+            f"Get the files from the page: {release.source}"
         )
     plan = Plan(release, folder)
     for name, archive in release.archives.items():

@@ -247,6 +247,20 @@ def test_a_card_with_a_fault(tmp_path: Path, change: dict[str, Any], message: st
         DatasetCard.load(folder)
 
 
+def test_alternatives_are_not_in_the_hash_of_a_card(tmp_path: Path) -> None:
+    plain = DatasetCard.load(make_card(tmp_path / "a"))
+    other = {
+        "what": "crops",
+        "url": "https://example.net",
+        "by": "somebody",
+        "same_as_official": "unknown",
+        "checked": "2026-12-30",
+    }
+    card = DatasetCard.load(make_card(tmp_path / "b", alternatives={"cropped": other}))
+    assert card.model_dump(mode="json") == plain.model_dump(mode="json")
+    assert yaml.safe_load(card.to_yaml())["alternatives"] == {"cropped": other}
+
+
 def test_a_changed_file_beside_the_card_is_refused(catalog: Path) -> None:
     write(catalog / "Toy/files.yaml", "files: files/1\n")
     with pytest.raises(CardError, match="does not match its SHA-256"):

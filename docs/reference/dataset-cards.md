@@ -499,7 +499,13 @@ archives:
    content.
 5. A dataset behind a form or an account has no addresses. Download it by hand; the extraction
    works the same.
-6. The cards of `tysirai/catalog` have no `files` section yet. Until then, give a card folder:
+6. A card can name `alternatives`: data from somebody other than the authors, such as a copy of
+   files that the official page no longer has. TysirAI never uses one in place of the official
+   files; `tysirai data download NAME --alternative cropped --to FOLDER` asks for it. Each has
+   `what`, `url`, `by`, `same_as_official` (`true`, `false` or `unknown`) and `checked` (date),
+   and can have `revision`, `replaces`, `differs`, `license_note` and `archives`, in the form
+   above. The section is not in the hash of the card.
+7. The cards of `tysirai/catalog` have no `files` section yet. Until then, give a card folder:
    `file://PATH`.
 
 ## 15. Cards of the format 3

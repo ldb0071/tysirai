@@ -784,19 +784,29 @@ def data_make(name: str, source: Path, out: Path, variant: str | None = None) ->
         return make_variant(name, variant, source, out).summary()
 
 
-def data_download(name: str, to: Path, yes: bool = False) -> dict[str, Any]:
+def data_download(
+    name: str, to: Path, yes: bool = False, alternative: str | None = None
+) -> dict[str, Any]:
     """The archives of a dataset (`org/name@v1`, or a card folder as `file://PATH`) that are not
     in the folder `to` yet; with `yes` they are downloaded and checked against the card
-    (`tysirai.data.archives`)."""
+    (`tysirai.data.archives`). `alternative` names data of the card from somebody other than the
+    authors, which is then downloaded in place of the official files; without it, the result
+    lists the `alternatives`."""
     from tysirai.data import archives
 
     _check_bool("yes", yes)
     with _archive_errors():
-        plan = archives.plan_download(archives.read(name), Path(to))
+        release = archives.read(name)
+        known = {k: v.model_dump(mode="json") for k, v in release.alternatives.items()}
+        if alternative is not None:
+            release = release.alternative(alternative)
+        plan = archives.plan_download(release, Path(to))
         if yes:
             archives.download(plan)
     files = {n: {"files": 1, "size": a.size} for n, a in plan.todo.items()}
-    return _archive_plan(plan, files, yes)
+    if alternative is None:
+        return {**_archive_plan(plan, files, yes), "alternatives": known}
+    return {**_archive_plan(plan, files, yes), "alternative": known[alternative]}
 
 
 def data_extract(

@@ -17,6 +17,7 @@ Built on: pydantic, gzip, re.
 
 from __future__ import annotations
 
+import datetime as dt
 import gzip
 import hashlib
 import re
@@ -31,7 +32,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from tysirai.core.schema import load_yaml
 from tysirai.hosts.integrity import check_relative
 
-__all__ = ["DatasetFiles", "Listed", "file_code", "name_pattern", "read_listed", "read_tree"]
+__all__ = ["Alternative", "Archive", "DatasetFiles", "Listed", "file_code", "name_pattern", "read_listed", "read_tree"]
 
 TREE_FILE = "files.yaml"
 Sha256 = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
@@ -51,6 +52,29 @@ class Archive(_Strict):
     url: str = Field(pattern=r"^https?://")
     size: int = Field(gt=0)
     sha256: Sha256
+
+
+class Alternative(_Strict):
+    """Data of the dataset from somebody other than its authors (`alternatives` of a card), such
+    as a copy of files that the official page no longer has. It is never used in place of the
+    official files: a user asks for it by name."""
+
+    what: Line
+    url: str = Field(pattern=r"^https?://")
+    """The page."""
+    revision: NonEmpty | None = None
+    """The commit of the page that was read, when it has one."""
+    by: Line
+    """Who gives it, for example `py97, not the authors`."""
+    replaces: Line | None = None
+    """What the official source no longer has."""
+    same_as_official: bool | Literal["unknown"]
+    """Whether the files are those of the authors, compared by content."""
+    differs: Line | None = None
+    license_note: Line | None = None
+    archives: dict[NonEmpty, Archive] = Field(default_factory=dict)
+    """By file name, for `tysirai data download --alternative`; none when only the page is known."""
+    checked: dt.date
 
 
 class DatasetFiles(_Strict):
