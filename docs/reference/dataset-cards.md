@@ -504,7 +504,8 @@ archives:
    files; `tysirai data download NAME --alternative cropped --to FOLDER` asks for it. Each has
    `what`, `url`, `by`, `same_as_official` (`true`, `false` or `unknown`) and `checked` (date),
    and can have `revision`, `replaces`, `differs`, `license_note` and `archives`, in the form
-   above. The section is not in the hash of the card.
+   above. Its archives are extracted as they are, or by the entry of `files.yaml` with exactly
+   their name. The section is not in the hash of the card.
 7. The cards of `tysirai/catalog` have no `files` section yet. Until then, give a card folder:
    `file://PATH`.
 
@@ -563,7 +564,32 @@ sha256:                               # the files beside the card that belong to
 
    The file belongs to the image with the same parts and the same text at each `*`. In the list it
    has an empty `split`. An image without this file has no value; when the label is asked for with
-   `needs`, this is an error, and `missing="drop"` leaves the image out.
+   `needs`, this is an error, and `missing="drop"` leaves the image out. `read: file` is for a
+   second image of the same sample, which is another medium of the card, such as the face that the
+   authors cut out.
+
+   Labels in a CSV or TSV file with a header have a place with `table`:
+
+   ```yaml
+   tree:
+     - {path: "{split}/{number}.jpg", field: image}
+     - path: "labels_{split}.csv"
+       table:
+         of: "{split}/{file_name}"        # the image of a row
+         columns: {age: real_age, gender: gender}
+     - path: "votes_{split}.csv"
+       table:
+         of: "{split}/{file_name}"
+         columns: {votes: vote, voter_age: voter_age}
+         rows: many
+         missing: ["-1"]
+   ```
+
+   In `of`, a `{name}` is a part of the path of the table or a column. `columns` gives the column
+   of each layer; the text is read with the `values` or the `range` of the layer. With `rows: many`
+   an image has several rows, and its labels are lists in the order of the file. An empty cell, or
+   a text in `missing`, is no value. A second row of an image without `rows: many`, a value that the
+   card does not have and a missing column are errors. A table has an empty `split` in the list.
 5. `protocols.yaml`, beside the card, has the protocols of the dataset. `tysirai evaluate MODEL
    --protocol org/dataset/age@v2` runs one. `tysirai data scan FOLDER --protocol age@v2` checks
    only the files that it needs, and records nothing; the exit code is 0 when one folder has all.

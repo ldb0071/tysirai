@@ -920,8 +920,13 @@ def _read_files(card: DatasetCard, path: Path) -> Listed:
         name for name, layer in card.layers.items()
         if layer.range is None and not all(v.isdigit() for v in layer.values or ["name"])
     ]  # fmt: skip
+    words.append("split")  # a folder or a table for each split
     try:
-        return read_listed(card.files, path.parent, f"{card.name}@{card.version}", sizes, words)
+        listed = read_listed(card.files, path.parent, f"{card.name}@{card.version}", sizes, words)
+        columns = {name for entry in listed.tree if entry.table for name in entry.table.columns}
+        if unknown := sorted(columns - card.layers.keys()):
+            raise ValueError(f"files.yaml: table: the card has no layers {unknown}")
+        return listed
     except (OSError, EOFError, ValueError) as exc:  # EOFError: a cut gzip file
         raise CardError([f"files: {exc}"], str(path)) from None
 

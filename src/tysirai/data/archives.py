@@ -106,7 +106,8 @@ class Release:
             known = ", ".join(self.alternatives) or "none"
             raise ArchiveError(f"{self.name} has no alternative {name!r}; it has: {known}")
         item = self.alternatives[name]
-        entries = [Entry(name=key, use="extract") for key in item.archives]
+        rules = {entry.name: entry for entry in self.entries}  # only by the exact name
+        entries = [rules.get(key, Entry(name=key, use="extract")) for key in item.archives]
         return replace(self, source=item.url, archives=item.archives, entries=entries)
 
 

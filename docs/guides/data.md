@@ -112,6 +112,15 @@ data = tysirai.load_dataset(
 data["train"], data["test"]
 ```
 
+When the datasets have other splits, `split` is a list too, with one for each. A dataset can be in
+the list again with another split:
+
+```python
+tysirai.load_dataset(
+    ["org/A@v1", "org/C@v1", "org/C@v1"], split=["all", "train", "test"], needs=["age"]
+)
+```
+
 1. The same seed gives the same parts on every computer. The sizes are close to the shares, not
    equal to them.
 2. A person or a patient that the card of a dataset names is never in two parts. The same person

@@ -136,6 +136,11 @@ def test_an_alternative_is_only_used_by_name(tmp_path: Path, web: dict[str, byte
     assert written(to) == {"crops.zip": other}
     made = service.data_extract(name, to, tmp_path / "out", yes=True, alternative="cropped")
     assert made["done"] and written(tmp_path / "out") == {"y": b"2"}
+    tree = yaml.safe_load((tmp_path / "Toy/files.yaml").read_text(encoding="utf-8"))
+    tree["archives"].append({"name": "crops.zip", "use": "extract", "into": "crops"})
+    (tmp_path / "Toy/files.yaml").write_text(yaml.safe_dump(tree), encoding="utf-8")
+    service.data_extract(name, to, tmp_path / "out2", yes=True, alternative="cropped")
+    assert written(tmp_path / "out2") == {"crops/y": b"2"}
     with pytest.raises(service.ServiceError, match="has no alternative 'small'; it has: cropped"):
         service.data_download(name, to, alternative="small")
     with pytest.raises(service.ServiceError, match="no addresses"):

@@ -27,6 +27,7 @@ Built on: datasets (Hugging Face), the dataset cards and the scanner.
 from __future__ import annotations
 
 import contextlib
+import csv
 import warnings
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -180,6 +181,8 @@ class SplitSource:
     """Of an alternative: each file to the path of its sample, which gives the id and the labels."""
     beside: dict[str, dict[str, str]] = field(default_factory=dict)
     """Of each layer in a file of its own: the image to that file."""
+    tables: tuple[str, ...] = ()
+    """The files with labels of many images."""
     left_out: int = 0
     """Samples of the split that the alternative does not have (`missing="drop"`)."""
     selection: Selection | None = None
@@ -398,6 +401,11 @@ def _resolve_listed(
             asked = [k for k, a in card.alternatives.items() if a.field in needs]
             if asked and (wrong := sorted(needs & beside.keys())):
                 raise DataNotFoundError(f"{ref}: {wrong} are for the official images only")
+            tables = card.listed.tables(listed)
+            for path, entry in card.listed.tables(card.listed.names.values()).items():
+                asks = needs & set(entry.table.columns if entry.table else ())
+                if asks and path not in tables:  # a list with hidden names cannot tell
+                    raise DataNotFoundError(f"{ref}: {path}, which has {sorted(asks)}, is missing")
             whole = [rel for rel in files if all(rel in beside[f] for f in needs & beside.keys())]
             left_out = len(files) - len(whole)
             if left_out and missing != "drop":
@@ -407,9 +415,11 @@ def _resolve_listed(
                 )
             files = {rel: files[rel] for rel in whole}
             more = {rel: listed[rel] for of in beside.values() for rel in of.values()}
+            more |= {rel: listed[rel] for rel in tables}
             source = SplitSource(
                 card.with_copy(LISTED, files | more, {split: list(files)}), copy, split, files,
                 needs, found, {code: rel for code, (rel, _) in have.items()}, beside=beside,
+                tables=tuple(tables),
                 left_out=left_out,
             )  # fmt: skip
             if not asked:
@@ -542,7 +552,11 @@ def _read_split(source: SplitSource, registry: Registry, *, rehash: bool) -> Any
     # shortcut: every layer with files of its own is read, also when it is not asked for; read only
     # those of `needs` when a dataset has many large ones
     verify_files(
-        copy, card, [f for of in source.beside.values() for f in of.values()], registry, rehash
+        copy,
+        card,
+        [*source.tables, *(f for of in source.beside.values() for f in of.values())],
+        registry,
+        rehash,
     )
     variant = card.variants[copy.variant]
     try:
@@ -607,11 +621,17 @@ def _read_images(source: SplitSource, paths: list[Path]) -> Any:
             import tysirai.data.functions  # noqa: F401  (registers them)
 
             for name, of in source.beside.items():
-                read = {e.field: function(str(e.read)) for e in card.listed.tree if e.read}[name]
-                for rel, path in of.items():
-                    if rel in labels:
-                        labels[rel][name] = read((Path(copy.root) / path).read_bytes())
-        except ValueError as exc:
+                how = next(str(e.read) for e in card.listed.tree if e.read and e.field == name)
+                for rel in labels.keys() & of.keys():
+                    path = Path(copy.root) / of[rel]
+                    second = how == "file"
+                    labels[rel][name] = str(path) if second else function(how)(path.read_bytes())
+            if source.tables:
+                tabled = card.listed.table_labels(
+                    Path(copy.root), source.tables, labels, card.layers
+                )
+                labels = {rel: of | tabled[rel] for rel, of in labels.items()}
+        except (ValueError, csv.Error) as exc:
             raise DataNotFoundError(f"{card.name}: {exc}") from None
     columns: dict[str, list[Any]] = {
         "sample_id": [
@@ -622,6 +642,9 @@ def _read_images(source: SplitSource, paths: list[Path]) -> Any:
     for name, column in variant.columns.items():
         if name in card.media:
             given = [labels.get(rel, {}).get(column) for rel in rels]
+            if name in source.beside:
+                columns[name] = given  # never the first image in place of a missing second one
+                continue
             columns[name] = [str(p) if g is None else g for g, p in zip(given, paths, strict=True)]
         else:
             columns[name] = [labels.get(rel, {}).get(column) for rel in rels]
@@ -675,7 +698,7 @@ def _read_records(source: SplitSource, paths: list[Path]) -> Any:
 
 def load_dataset(
     name: str | Sequence[str],
-    split: str,
+    split: str | Sequence[str],
     *,
     parts: Mapping[str, float] | None = None,
     seed: int = 0,
@@ -699,8 +722,9 @@ def load_dataset(
     `needs=["face"]` asks for a field that the dataset makes from another one, after `tysirai data
     prepare`. A sample where no face was found has its full image; `missing="drop"` leaves it out.
 
-    With a list of datasets, `split` is read from each and the samples come back as one table: the
-    fields of `needs`, or those that all of them have, and `dataset`, the name of the dataset. A
+    With a list of datasets, `split` is read from each and the samples come back as one table;
+    when the names of the splits differ, `split` is a list too, one for each dataset. The table has
+    the fields of `needs`, or those that all of them have, and `dataset`, the name of the dataset. A
     label with the same name but another type (real age, age group) is an error.
 
     `parts={"train": 0.8, "test": 0.2}` divides the samples at random, with `seed`, and gives a
@@ -720,6 +744,8 @@ def load_dataset(
             name, split, registry=registry, catalogs=catalogs, needs=list(needs),
             missing=missing, rehash=rehash, trust_code=trust_code, parts=parts, seed=seed,
         )  # fmt: skip
+    if not isinstance(split, str):
+        raise ValueError(f"{name}: a list of splits goes with a list of datasets")
     if is_file_name(name) or name.count("/") == 2:
         if parts is not None:
             raise ValueError(f"{name}: a protocol says itself how it is divided: no parts")
@@ -754,8 +780,8 @@ def _divide(data: Any, card: DatasetCard, rule: Selection) -> Any:
 
 
 def _load_several(
-    names: Sequence[str], split: str, *, catalogs: list[Path] | None, needs: list[str],
-    parts: Mapping[str, float] | None, **how: Any,
+    names: Sequence[str], split: str | Sequence[str], *, catalogs: list[Path] | None,
+    needs: list[str], parts: Mapping[str, float] | None, **how: Any,
 ) -> Any:  # fmt: skip
     """The samples of several datasets as one table, or as one table per part."""
     import datasets
@@ -764,12 +790,15 @@ def _load_several(
         raise ValueError("name one dataset or more")
     if wrong := [n for n in names if is_file_name(n) or n.count("/") == 2]:
         raise ValueError(f"{wrong}: a list takes datasets, not protocols")
+    splits = [split] * len(names) if isinstance(split, str) else [*split]
+    if len(splits) != len(names):
+        raise ValueError(f"{len(names)} datasets and {len(splits)} splits: give one split for each")
     cards = [find_card(name, catalogs).card for name in names]
-    if len({card.name for card in cards}) < len(cards):
+    if len({(card.name, part) for card, part in zip(cards, splits, strict=True)}) < len(cards):
         raise ValueError(f"a dataset is in the list twice: {[*names]}")
     loaded = [
-        load_dataset(name, split, catalogs=catalogs, needs=needs, parts=parts, **how)
-        for name in names
+        load_dataset(name, part, catalogs=catalogs, needs=needs, parts=parts, **how)
+        for name, part in zip(names, splits, strict=True)
     ]
     keys = [None] if parts is None else [*parts]
     out = {

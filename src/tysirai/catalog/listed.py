@@ -17,13 +17,17 @@ Built on: pydantic, gzip, re.
 
 from __future__ import annotations
 
+import csv
 import datetime as dt
 import gzip
 import hashlib
+import io
+import math
 import re
 from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+from string import Formatter
 from typing import Annotated, Any, Literal
 
 import yaml
@@ -137,6 +141,20 @@ class DatasetFiles(_Strict):
         return self
 
 
+class LabelTable(_Strict):
+    """How a CSV or TSV file with a header gives labels to the images."""
+
+    of: NonEmpty
+    """The path of the image of a row, for example `images/{split}/{file_name}`: each `{name}` is a
+    part of the path of the table, or a column."""
+    columns: dict[NonEmpty, NonEmpty] = Field(min_length=1)
+    """Layer to column."""
+    rows: Literal["one", "many"] = "one"
+    """`many`: an image has several rows, and its labels are lists, such as the votes of people."""
+    missing: tuple[str, ...] = ()
+    """The texts that mean no value, such as `-1`; an empty cell always does."""
+
+
 class TreeEntry(_Strict):
     """One place of the folder tree (`tree` of `files.yaml`)."""
 
@@ -150,7 +168,10 @@ class TreeEntry(_Strict):
     """The parts with the name of a layer are its labels."""
     read: NonEmpty | None = None
     """The function that reads the layer `field` from the file, for example `points.pts@1`. The
-    file belongs to the image whose name has the same parts and the same text at each `*`."""
+    file belongs to the image whose name has the same parts and the same text at each `*`. `file`
+    is for a second image of the sample, the medium `field`."""
+    table: LabelTable | None = None
+    """The file is a table with labels of many images."""
     required: bool = False
     about: Line | None = None
 
@@ -158,6 +179,8 @@ class TreeEntry(_Strict):
     def _check(self) -> TreeEntry:
         if self.read is not None and (not isinstance(self.field, str) or self.labels is not None):
             raise ValueError("read: for a file with one layer, named by `field`, and no `labels`")
+        if self.table is not None and (self.field or self.labels or self.read):
+            raise ValueError("table: its columns name the layers, so no field, labels or read")
         return self
 
 
@@ -221,19 +244,49 @@ class Listed:
             return {}
         out: dict[str, Any] = {}
         for name, text in found.groupdict().items():
-            if (layer := layers.get(name)) is None:
-                continue
-            if layer.values is not None:
-                if text not in layer.values:
-                    raise ValueError(f"{path}: {name} is {text!r}, the card has {[*layer.values]}")
-                out[name] = layer.values[text]
-            elif layer.range is not None:
-                low, high = layer.range
-                if not text.isdigit() or not low <= int(text) <= high:
-                    raise ValueError(f"{path}: {name} is {text!r}, the card has {low} to {high}")
-                out[name] = int(text)
-            else:
-                out[name] = text
+            if (layer := layers.get(name)) is not None:
+                out[name] = _label(text, name, layer, path)
+        return out
+
+    def tables(self, paths: Iterable[str]) -> dict[str, TreeEntry]:
+        """Those of `paths` that are tables with labels."""
+        places = {path: self.place(path) for path in paths if any(e.table for e in self.tree)}
+        return {p: at[0] for p, at in places.items() if at is not None and at[0].table is not None}
+
+    def table_labels(
+        self, root: Path, paths: Iterable[str], images: Iterable[str], layers: dict[str, Any]
+    ) -> dict[str, dict[str, Any]]:
+        """The labels that the tables `paths` under `root` give to `images`. Raises `ValueError`."""
+        out: dict[str, dict[str, Any]] = {image: {} for image in images}
+        paths = [*paths]
+        for path, entry in self.tables(paths).items():
+            table, found = entry.table, self.place(path)
+            assert table is not None and found is not None
+            parts: dict[str, str] = dict(t for t in found[1] if isinstance(t, tuple))
+            text = (root / path).read_text(encoding="utf-8-sig")
+            tab = Path(path).suffix == ".tsv"
+            rows = csv.DictReader(io.StringIO(text), delimiter="\t" if tab else ",")
+            used = {n for _, n, _, _ in Formatter().parse(table.of) if n} - parts.keys()
+            if lost := sorted({*used, *table.columns.values()} - set(rows.fieldnames or [])):
+                raise ValueError(f"{path} has no column {lost}; it has {rows.fieldnames}")
+            for number, row in enumerate(rows, start=2):
+                if (labels := out.get(table.of.format_map(row | parts))) is None:
+                    continue  # an image of another split
+                for name, column in table.columns.items():
+                    cell = row[column]
+                    where = f"{path}, line {number}"
+                    if cell is None:
+                        raise ValueError(f"{where}: a column is missing")
+                    none = cell == "" or cell in table.missing
+                    value = None if none else _label(cell, name, layers[name], where)
+                    if table.rows == "many":
+                        labels.setdefault(name, []).append(value)
+                    elif name in labels:
+                        raise ValueError(f"{where}: a second row of an image; write rows: many")
+                    else:
+                        labels[name] = value
+        if out and not any(out.values()):
+            raise ValueError(f"no row of {sorted(self.tables(paths))} names an image: check `of`")
         return out
 
     def place(self, path: str) -> tuple[TreeEntry, tuple[Any, ...]] | None:
@@ -295,6 +348,24 @@ def read_tree(folder: Path, card: str) -> dict[str, Any]:
     if data.get("card") != card:
         raise ValueError(f"{TREE_FILE} is of {data.get('card')}, not of {card}")
     return data
+
+
+def _label(text: str, name: str, layer: Any, where: str) -> str | int | float:
+    """A label as the card describes it: the meaning of a stored value, a number, or the text."""
+    if layer.values is not None:
+        if text not in layer.values:
+            raise ValueError(f"{where}: {name} is {text!r}, the card has {[*layer.values]}")
+        return str(layer.values[text])
+    if layer.range is None:
+        return text
+    low, high = layer.range
+    try:
+        value = int(text) if text.isdigit() else float(text)
+    except ValueError:
+        value = math.nan
+    if not low <= value <= high:
+        raise ValueError(f"{where}: {name} is {text!r}, the card has {low} to {high}")
+    return value
 
 
 def read_listed(
