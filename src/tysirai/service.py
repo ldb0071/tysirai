@@ -1356,6 +1356,8 @@ def runs_score(run_id: str, metrics: list[str]) -> dict[str, Any]:
     with _raised(failed=(OSError, ValueError)):
         protocol = load_protocol(run.record["protocol"])
     data = protocol.model_dump(exclude_unset=True) | {"metrics": metrics, "primary": metrics[0]}
+    if "mae" not in metrics:
+        data.pop("by_layers", None)  # the MAE per value of a layer
     try:
         again = Protocol.model_validate(data)
     except (ProtocolError, ValueError) as exc:

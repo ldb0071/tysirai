@@ -228,6 +228,29 @@ def test_end_to_end(env: dict[str, Any]) -> None:
     assert run.record["complexity"]["input_shape"] == [1, 3, 8, 8]  # measured on a face crop
 
 
+def test_a_run_is_scored_again_without_mae(
+    env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The protocol has `by_layers`, the MAE per gender, which needs `mae`."""
+    from tysirai import service
+
+    core = tmp_path / "core"
+    find_card("lab/Faces-Age@v1", env["catalogs"]).card.save(core / "datasets" / "Faces-Age")
+    text = env["protocol"].model_dump_json(exclude_unset=True)
+    (core / "protocols" / "toy" / "age-v1.yaml").write_text(text, encoding="utf-8")
+    monkeypatch.setenv("TYSIRAI_RUNS", str(tmp_path / "runs"))
+    run = evaluate(
+        GraphModel(MODEL),
+        env["protocol"],
+        device="cpu",
+        catalogs=env["catalogs"],
+        store=env["store"],
+    )
+    again = service.runs_score(run.id, ["cs@4"])["datasets"]["both"]
+    assert again["cs@4"] == 0.6 and "mae_by_layer" not in again  # a, d and e of 5 images
+    assert "mae_by_layer" in service.runs_score(run.id, ["mae"])["datasets"]["both"]
+
+
 def test_the_prefix_runs_once_per_dataset(
     env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
