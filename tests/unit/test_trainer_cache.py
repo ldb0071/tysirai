@@ -3,6 +3,8 @@ that are read memory-mapped (#943)."""
 
 from __future__ import annotations
 
+import errno
+import io
 import json
 import os
 import shutil
@@ -254,9 +256,11 @@ def test_the_cache_is_off_when_it_does_not_fit(
     assert said == ["feature cache: off, the outputs need 512B, more than freeze_cache: 500B"]
     with monkeypatch.context() as patch:
         usage = shutil.disk_usage(tmp_path)
-        patch.setattr(shutil, "disk_usage", lambda path: usage._replace(free=511))
+        patch.setattr(shutil, "disk_usage", lambda path: usage._replace(free=560))
         _, said = _run(_recipe(tmp_path), tmp_path / "disk")
-    assert said == ["feature cache: off, the outputs need 512B and the cache folder has 511B free"]
+    assert said == [
+        "feature cache: off, the outputs need 512B, more than 90% (504B) of the free disk space"
+    ]
     assert not list(cache.glob("*.npy"))
     _, said = _run(_recipe(tmp_path, freeze_cache="512B"), tmp_path / "fits")
     assert said == ["feature cache: computed 16 rows"]
@@ -315,6 +319,36 @@ def test_a_cache_that_is_not_finished_leaves_no_file(
     assert {p.suffix for p in cache.iterdir()} <= {".lock"}
     _, said = _run(_recipe(tmp_path), tmp_path / "again")
     assert said == ["feature cache: computed 16 rows"]
+
+
+class FullDisk(io.FileIO):
+    """A file on a disk that has room for `room` more bytes."""
+
+    room = 0
+
+    def write(self, data: Any) -> int:
+        if self.tell() + len(data) > self.room:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return super().write(data)
+
+
+@pytest.mark.parametrize("room", [0, 128, 400])  # the header has 128 bytes, the file 640
+def test_a_disk_that_gets_full_does_not_stop_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cache: Path, room: int
+) -> None:
+    """The refused bytes stay in the buffer of the file, and its `close` writes them again."""
+
+    def full(path: Path, mode: str, opener: Any) -> io.BufferedWriter:
+        return io.BufferedWriter(FullDisk(path, mode, opener=opener))
+
+    monkeypatch.setattr(FullDisk, "room", room)
+    monkeypatch.setattr(trainer, "open", full, raising=False)
+    _, said = _run(_recipe(tmp_path), tmp_path / "full")
+    assert said == ["feature cache: off, it cannot be written (No space left on device)"]
+    assert {p.suffix for p in cache.iterdir()} <= {".lock"}  # closed: Windows can delete it
+    monkeypatch.undo()
+    _run(_recipe(tmp_path, freeze_cache="off"), tmp_path / "off")
+    assert _losses(tmp_path / "full") == _losses(tmp_path / "off")
 
 
 def test_two_runs_do_not_fill_the_same_file(tmp_path: Path, cache: Path) -> None:
@@ -381,7 +415,7 @@ def test_all_processes_of_a_run_use_the_cache_or_none(tmp_path: Path) -> None:
     mp.spawn(_worker, args=(store, str(tmp_path)), nprocs=2)
     said = json.loads((tmp_path / "said.json").read_text(encoding="utf-8"))
     assert [m for m in said if m.startswith("feature cache: off")] == [
-        "feature cache: off, the outputs need 512B and the cache folder has 0B free"
+        "feature cache: off, the outputs need 512B, more than 90% (0B) of the free disk space"
     ]
     _run(recipe, tmp_path / "one")
     assert np.allclose(_losses(tmp_path / "run"), _losses(tmp_path / "one"), atol=1e-4)

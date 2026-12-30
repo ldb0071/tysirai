@@ -1261,16 +1261,16 @@ def _prefix_features(
 
 def _check_room(need: int, recipe: Recipe, folder: Path | None) -> None:
     """Refuse outputs of `need` bytes that are above the limit of the recipe, or that `folder`
-    has no space for."""
+    has no space for: a tenth of the free space is left, for the checkpoints of the run."""
     limit, size = recipe.freeze_cache, _size(need)
     if isinstance(limit, int) and need > limit:
         raise _NotCachedError(f"the outputs need {size}, more than freeze_cache: {_size(limit)}")
     if folder is not None:
         with _writing():
             free = shutil.disk_usage(folder).free
-        if need > free:
+        if need > (most := free * 9 // 10):
             raise _NotCachedError(
-                f"the outputs need {size} and the cache folder has {_size(free)} free"
+                f"the outputs need {size}, more than 90% ({_size(most)}) of the free disk space"
             )
 
 
@@ -1301,9 +1301,7 @@ def _write_arrays(paths: list[Path], batches: Iterator[list[np.ndarray]], count:
             for now in batches:
                 with _writing():
                     if not files:
-                        files = [
-                            opened.enter_context(open(p, "wb", opener=_private)) for p in staged
-                        ]
+                        files = [opened.enter_context(_closing(p)) for p in staged]
                         for file, v in zip(files, now, strict=True):
                             np.lib.format.write_array_header_1_0(file, {
                                 "descr": np.lib.format.dtype_to_descr(v.dtype),
@@ -1321,8 +1319,21 @@ def _write_arrays(paths: list[Path], batches: Iterator[list[np.ndarray]], count:
                 replace(part, path)
     except BaseException:
         for part in staged:
-            part.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):  # the reason to stop is the first error
+                part.unlink(missing_ok=True)
         raise
+
+
+@contextlib.contextmanager
+def _closing(path: Path) -> Iterator[Any]:
+    """A new file at `path`, whose `close` does not raise: it writes again what a full disk
+    refused. The caller flushes every write, so no other error is lost."""
+    file = open(path, "wb", opener=_private)  # noqa: SIM115
+    try:
+        yield file
+    finally:
+        with contextlib.suppress(OSError):
+            file.close()
 
 
 def _private(path: str, flags: int) -> int:
