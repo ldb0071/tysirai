@@ -31,14 +31,14 @@ import warnings
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from string import Formatter
 from typing import Any
 
 from tysirai.catalog.cards import DatasetCard
 from tysirai.catalog.listed import file_code
-from tysirai.catalog.protocols import ProtocolFileError, fold_codes
+from tysirai.catalog.protocols import ProtocolFileError, fold_codes, version_codes
 from tysirai.catalog.scanner import LISTED, Copy, Registry, verify_split
 from tysirai.catalog.tiers import Found, find_card
 
@@ -160,6 +160,23 @@ class SplitSource:
     needs: frozenset[str] = frozenset()
     """The media and layers that will be read: `read_split` refuses a missing array or scan."""
 
+    found: Found | None = None
+    """Of a card of the format 3: the card as it was found, for the splits of `ids_of`."""
+    known: dict[str, str] = field(default_factory=dict)
+    """Of a card of the format 3: code of each sample of the copy to its path."""
+
+    def ids_of(self, dataset: str, split: str) -> set[str] | None:
+        """The ids of the samples of the copy that are in `split` of `dataset` (`name@version`, a
+        version that the card knows). None when the card cannot tell."""
+        if self.found is None:
+            return None
+        try:
+            codes = version_codes(self.found, dataset.partition("@")[2], split)
+            rule = self.card.samples.id
+            return {rule.format(path=self.known[c]) for c in codes & self.known.keys()}
+        except (ProtocolFileError, LookupError):  # LookupError: an id that needs more than a path
+            return None
+
     @property
     def size(self) -> int:
         """The number of samples: the size in the card, or of a fold of a benchmark, which is of
@@ -269,8 +286,9 @@ def _resolve_listed(
         if want <= have.keys() and Path(copy.root).is_dir():
             files = dict(sorted(have[code] for code in want))
             return SplitSource(
-                card.with_copy(LISTED, files, {split: list(files)}), copy, split, files, needs
-            )
+                card.with_copy(LISTED, files, {split: list(files)}), copy, split, files, needs,
+                found, {code: rel for code, (rel, _) in have.items()},
+            )  # fmt: skip
     raise DataNotFoundError(
         f"no local copy of {ref} has all the files of {split!r} ({most} of {len(want)}). Obtain "
         f"the data ({card.acquire.source}), then run: tysirai data scan FOLDER"

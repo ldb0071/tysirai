@@ -36,6 +36,7 @@ __all__ = [
     "fold_codes",
     "needed",
     "test_sets",
+    "version_codes",
 ]
 
 PROTOCOLS_FILE = "protocols.yaml"
@@ -213,8 +214,49 @@ def fold_codes(found: Found, split: str) -> frozenset[str]:
     return folds[int(fold)]
 
 
+def version_codes(found: Found, version: str, split: str) -> frozenset[str]:
+    """The codes of `split` of the version `version` of a dataset: that of the card, or one that
+    the card names in `same_samples`. Without a version, the first of them that has the split."""
+    card = found.card
+    versions = [version] if version else [card.version, *card.same_samples]
+    for name in versions:
+        if name == card.version:
+            if version or split in card.splits or "#" in split:
+                return fold_codes(found, split)
+        elif name in card.same_samples:
+            ref = card.same_samples[name].splits
+            if ref is None:
+                return fold_codes(found, split)
+            parts = _benchmark(found, ref)[1]
+            if split in parts:
+                return frozenset(parts[split])
+    raise ProtocolFileError(f"{card.name}@{card.version} does not know split {split!r} of {version}")
+
+
 def _folds(found: Found, ref: str) -> list[frozenset[str]]:
     """The codes of the test part of each fold of a benchmark."""
+    spec, parts, path = _benchmark(found, ref)
+    out = [set[str]() for _ in spec.folds]
+    for i, fold in enumerate(spec.folds):
+        if not fold.get("test") or (unknown := sorted(set(fold["test"]) - set(parts))):
+            raise ProtocolFileError(f"{path}: fold {i} has no test part of {sorted(parts)}")
+        out[i] = set().union(*(parts[name] for name in fold["test"]))
+    if spec.exclude is not None:
+        gone = [set[str]() for _ in spec.folds]
+        for fold_id, code in _table(path.parent, spec.exclude, ["fold", "code"]):
+            if not fold_id.isdigit() or int(fold_id) >= len(gone):
+                raise ProtocolFileError(f"{spec.exclude.file}: no fold {fold_id}")
+            gone[int(fold_id)].add(code)
+        if [len(g) for g in gone] != spec.exclude.per_fold or any(
+            not g <= test for g, test in zip(gone, out, strict=True)
+        ):
+            raise ProtocolFileError(f"{path}: exclude does not fit the folds")
+        out = [test - g for test, g in zip(out, gone, strict=True)]
+    return [frozenset(test) for test in out]
+
+
+def _benchmark(found: Found, ref: str) -> tuple[PartsBenchmark, dict[str, set[str]], Path]:
+    """A benchmark of the dataset, the codes of its parts, and its file."""
     card, (base, _, version) = found.card, ref.partition("@")
     try:
         check_relative(f"{base}-{version}.yaml")
@@ -239,24 +281,8 @@ def _folds(found: Found, ref: str) -> list[frozenset[str]]:
         parts.setdefault(part, set()).add(code)
     if (sizes := {name: len(codes) for name, codes in parts.items()}) != spec.parts.sizes:
         raise ProtocolFileError(f"{path}: the parts have the sizes {sizes}")
-    out = [set[str]() for _ in spec.folds]
-    for i, fold in enumerate(spec.folds):
-        if not fold.get("test") or (unknown := sorted(set(fold["test"]) - set(parts))):
-            raise ProtocolFileError(f"{path}: fold {i} has no test part of {sorted(parts)}")
-        out[i] = set().union(*(parts[name] for name in fold["test"]))
-    if spec.exclude is not None:
-        gone = [set[str]() for _ in spec.folds]
-        for fold_id, code in _table(path.parent, spec.exclude, ["fold", "code"]):
-            if not fold_id.isdigit() or int(fold_id) >= len(gone):
-                raise ProtocolFileError(f"{spec.exclude.file}: no fold {fold_id}")
-            gone[int(fold_id)].add(code)
-        if [len(g) for g in gone] != spec.exclude.per_fold or any(
-            not g <= test for g, test in zip(gone, out, strict=True)
-        ):
-            raise ProtocolFileError(f"{path}: exclude does not fit the folds")
-        out = [test - g for test, g in zip(out, gone, strict=True)]
-    _known(card, set().union(*out), path)
-    return [frozenset(test) for test in out]
+    _known(card, set().union(*parts.values()), path)
+    return spec, parts, path
 
 
 def _known(card: DatasetCard, codes: set[str], path: Path) -> None:

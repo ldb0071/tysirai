@@ -733,6 +733,11 @@ def _check_training_data(
                 f"{entry.name}: split {local['split']} is the training data of the model "
                 "(the splits recorded by its training)"
             )
+        if local["ids"] is None and _same_data(local, srcs[0].card, names):
+            _refuse_leak(
+                entry.name, ids, srcs[0].ids_of(local["dataset"], local["split"]) or set(),
+                f"split {local['split']} of {local['dataset']}, recorded by its training",
+            )  # fmt: skip
     used = [] if card is None else card.lineage.training_data
     for item in used if isinstance(used, list) else []:
         if item.benchmark is None or item.part is None:
@@ -752,16 +757,21 @@ def _check_training_data(
         card_, variant = srcs[0].card, srcs[0].copy.variant
         if part.official is None:
             trained = set(benchmark.file_ids(part))
+        elif srcs[0].found is not None:
+            trained = srcs[0].ids_of(benchmark.dataset, part.official) or set()
         elif part.official in card_.variants[variant].splits:
             trained = set(split_ids(card_, srcs[0].copy, part.official))
         else:  # the variant read has no file of that split, so no scored sample is in it
             continue
-        leaked = [i for i in ids if i in trained]
-        if leaked:
-            raise EvaluationError(
-                f"{entry.name}: {len(leaked)} test samples are in the training data of the "
-                f"model ({benchmark.ref}, part {item.part}), for example {leaked[0]}"
-            )
+        _refuse_leak(entry.name, ids, trained, f"{benchmark.ref}, part {item.part}")
+
+
+def _refuse_leak(name: str, ids: list[str], trained: set[str], what: str) -> None:
+    if leaked := [i for i in ids if i in trained]:
+        raise EvaluationError(
+            f"{name}: {len(leaked)} test samples are in the training data of the "
+            f"model ({what}), for example {leaked[0]}"
+        )
 
 
 def _compared(srcs: list[SplitSource]) -> Compared:
@@ -826,16 +836,26 @@ def _leak_check(
         source = " with a source in common" if names.related(dataset, ref) else ""
         return f"trained on {dataset}, another dataset{source}"
 
+    def shares(split: dict[str, Any]) -> bool | None:
+        """Whether a split of the tested card has samples that are scored; None: not known."""
+        if srcs[0].found is None:  # ids are unique in a card, so another split shares no sample
+            return any(src.split == split["split"] for src in srcs)
+        known = srcs[0].ids_of(split["dataset"], split["split"])
+        rule = tested.samples.id
+        if known is None:
+            return None
+        return any(rule.format(path=rel) in known for src in srcs for rel in src.files)
+
     reasons = []
     local, record = _trained_on(model), _training_record(model) or {}
     chosen = [
         f"the model was selected on split {s['split']}, which is scored here"
         for s in record.get("selected_on", [])
-        if _same_data(s, tested, names) and any(src.split == s["split"] for src in srcs)
+        if _same_data(s, tested, names) and shares(s)
     ]
     if local is not None and record.get("init", "scratch") != "scratch":
         reasons.append("the training started from other weights, whose data is not recorded")
-    for split in local or []:  # ids are unique in a card, so another split shares no sample
+    for split in local or []:
         if "@" not in split["dataset"]:  # the version that was read is not in the record
             same = names.same(split["dataset"], ref)
             what = f"trained on {split['dataset']}" if same else other(split["dataset"])
@@ -847,7 +867,9 @@ def _leak_check(
             reasons.append(f"{other(split['dataset'])}: {known}")
         elif not _same_data(split, tested, names):
             reasons.append(f"trained on {split['dataset']}; the test is on {ref}")
-        elif split["ids"] is not None and any(s.split == split["split"] for s in srcs):
+        elif (common := shares(split)) is None:
+            reasons.append(f"{ref} does not know split {split['split']} of {split['dataset']}")
+        elif split["ids"] is not None and common:
             reasons.append(
                 f"trained on a part of split {split['split']} chosen by an ids file: its "
                 "samples are not compared"
@@ -877,7 +899,10 @@ def _leak_check(
             else:
                 official = benchmark.part(item.part, item.fold or 0).official
                 splits = tested.variants[srcs[0].copy.variant].splits
-                if official is not None and official not in splits:
+                if official is not None and srcs[0].found is not None:
+                    if srcs[0].ids_of(benchmark.dataset, official) is None:
+                        reasons.append(f"{ref} does not know split {official} of {benchmark.ref}")
+                elif official is not None and official not in splits:
                     reasons.append(
                         f"variant {srcs[0].copy.variant} has no file of split {official} "
                         f"(part {item.part} of {benchmark.ref})"
@@ -1199,6 +1224,9 @@ def evaluate(
     sources = resolve_sources(protocol, registry, catalogs)
     _check_arrays(model, protocol, sources, say)  # also before a stored run is given again
     names = known_names()  # read once, so that every check of this run knows the same names
+    for _, srcs in sources:
+        card = srcs[0].card
+        names = names.with_versions(card.name, card.version, card.same_samples)
     identity, prefix_doc = run_identity(model, protocol, sources, limit, trust_code)
     model_id = identity["model"]
     rid = run_id(identity)

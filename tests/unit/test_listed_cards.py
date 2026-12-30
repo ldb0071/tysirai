@@ -6,6 +6,7 @@ import gzip
 import hashlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -15,11 +16,13 @@ from typer.testing import CliRunner
 from tysirai import service
 from tysirai.catalog.cards import DatasetCard
 from tysirai.catalog.listed import file_code, name_pattern
+from tysirai.catalog.names import Names
 from tysirai.catalog.scanner import Registry, damaged, scan
 from tysirai.cli.main import app
 from tysirai.data.loaders import DataNotFoundError, load_dataset, resolve_split
+from tysirai.eval.evaluator import EvaluationError, _check_training_data, _leak_check
 from tysirai.eval.protocol import ProtocolError, load_protocol
-from tysirai.models.cards import CardError
+from tysirai.models.cards import CardError, TrainingData
 from tysirai.service import UsageError
 
 FILES = {f"part{1 + n % 2}/{20 + n}_{n % 2}_x{n}.jpg": f"picture {n}".encode() for n in range(6)}
@@ -293,6 +296,64 @@ def test_a_fold_needs_only_its_files(catalog: Path, tmp_path: Path) -> None:
     for absent in ("train", "age/toy@v1#7", "age/toy@v9#0"):
         with pytest.raises(DataNotFoundError, match=r"no split|no fold|not found"):
             resolve_split("lab/Toy@v2", absent)
+
+
+def test_the_leak_check_compares_the_samples_of_versions_and_folds(
+    catalog: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_card(catalog, same_samples={"v1": {"splits": "age/toy@v1"}})
+    old = {"official": "a", "size": 2}, {"official": "c", "size": 1}, {"official": "x", "size": 1}
+    data = {
+        "benchmark": "benchmark/1",
+        "name": "age/old",
+        "version": "v1",
+        "title": "The splits of v1",
+        "dataset": "lab/Toy@v1",
+        "defined_by": "nobody",
+        "kind": "official",
+        "folds": [{"parts": dict(zip("acx", old, strict=True))}],
+    }
+    write(tmp_path / "core/benchmarks/age/old-v1.yaml", data)
+    service.data_scan([tmp_path / "data"])
+    srcs = [resolve_split("lab/Toy@v2", "age/toy@v1#0")]  # the part `a` of v1
+    ids, entry = list(srcs[0].files), SimpleNamespace(name="fold0")
+    card = srcs[0].card
+    names = Names().with_versions(card.name, card.version, card.same_samples)
+
+    def carded(part: str) -> Any:
+        used = [TrainingData(dataset="lab/Toy@v1", benchmark="age/old@v1", part=part)]
+        return SimpleNamespace(card=SimpleNamespace(lineage=SimpleNamespace(training_data=used)))
+
+    def trained(split: str, dataset: str = "lab/Toy@v2", ids: str | None = None) -> Any:
+        record = {"data": [{"dataset": dataset, "split": split, "ids": ids}]}
+        return SimpleNamespace(card=None, checkpoint={"training": record})
+
+    leaks = [
+        carded("a"),
+        trained("a", "lab/Toy@v1"),
+        trained("a", "lab/Toy"),
+        trained("all"),  # another name, but it holds the fold
+        trained("age/toy@v1#0"),
+    ]
+    for model in leaks:
+        with pytest.raises(EvaluationError, match="training data of the model"):
+            _check_training_data(model, entry, srcs, ids, names)
+    for model in (carded("c"), trained("c", "lab/Toy@v1"), trained("age/toy@v1#1")):
+        _check_training_data(model, entry, srcs, ids, names)
+        assert _leak_check(model, srcs, names) == {"status": "checked"}
+    unsure = {
+        "does not know split x": [carded("x"), trained("x", "lab/Toy@v1")],
+        "chosen by an ids file": [trained("all", ids="0" * 64)],
+        "the test is on lab/Toy@v2": [trained("a", "lab/Toy@v0")],
+    }
+    for reason, models in unsure.items():
+        for model in models:
+            _check_training_data(model, entry, srcs, ids, names)
+            found = _leak_check(model, srcs, names)
+            assert found["status"] == "unknown" and reason in found["reasons"][0]
+    chosen = trained("c", "lab/Toy@v1")
+    chosen.checkpoint["training"]["selected_on"] = [{"dataset": "lab/Toy@v2", "split": "all"}]
+    assert _leak_check(chosen, srcs, names)["status"] == "selected"
 
 
 def test_load_dataset(catalog: Path, tmp_path: Path) -> None:

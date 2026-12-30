@@ -556,3 +556,13 @@ sha256:                               # the files beside the card that belong to
 6. The test part of a fold of a benchmark is read like a split:
    `load_dataset("org/dataset@v2", split="age/name-5splits@v1#0")`. A copy with only the files of
    that fold is enough.
+7. `same_samples` names the earlier versions with the same sample ids, which can have fewer
+   samples. The leak check then compares a model trained on one of them, by the samples and not by
+   the names of the splits, so a model trained on the whole release is refused on a fold. When the
+   splits of that version are not in this card, `splits` names the benchmark that has them as
+   parts. The section is not in the hash of the card.
+
+   ```yaml
+   same_samples:
+     v1: {splits: age/name-5splits@v1}
+   ```

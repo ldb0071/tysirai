@@ -32,7 +32,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from tysirai.core.schema import load_yaml
 from tysirai.hosts.integrity import check_relative
 
-__all__ = ["Alternative", "Archive", "DatasetFiles", "Listed", "file_code", "name_pattern", "read_listed", "read_tree"]
+__all__ = ["Alternative", "Archive", "DatasetFiles", "EarlierVersion", "Listed", "file_code", "name_pattern", "read_listed", "read_tree"]
 
 TREE_FILE = "files.yaml"
 Sha256 = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
@@ -75,6 +75,15 @@ class Alternative(_Strict):
     archives: dict[NonEmpty, Archive] = Field(default_factory=dict)
     """By file name, for `tysirai data download --alternative`; none when only the page is known."""
     checked: dt.date
+
+
+class EarlierVersion(_Strict):
+    """An earlier version of the card whose sample ids name the same samples in this one, which
+    can have more (`same_samples` of a card)."""
+
+    splits: NonEmpty | None = None
+    """The benchmark whose parts have the names of the splits of that version, when they are not
+    splits of this card, for example `age/utkface-5splits@v1`."""
 
 
 class DatasetFiles(_Strict):

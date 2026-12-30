@@ -48,7 +48,7 @@ from pydantic import (
     model_validator,
 )
 
-from tysirai.catalog.listed import TREE_FILE, Alternative, DatasetFiles, Listed, read_listed
+from tysirai.catalog.listed import TREE_FILE, Alternative, DatasetFiles, EarlierVersion, Listed, read_listed
 from tysirai.core.schema import load_yaml
 from tysirai.hosts.integrity import IntegrityError, check_relative
 from tysirai.hosts.names import RefError, check_version, parse_ref
@@ -643,6 +643,9 @@ class DatasetCard(_Strict):
     """The copy of a card of the format 3, in place of `variants`."""
     sha256: dict[str, Sha256] = Field(default_factory=dict)
     """Of a card of the format 3: the files beside the card that belong to this version."""
+    same_samples: dict[NonEmpty, EarlierVersion] = Field(default_factory=dict)
+    """Of a card of the format 3: the earlier versions with the same sample ids, so the leak check
+    compares a model trained on one of them. Not in the hash of the card, like `names.yaml`."""
     alternatives: dict[NonEmpty, Alternative] = Field(default_factory=dict)
     """Data from somebody other than the authors, by name. Not in the hash of the card, since
     such pages come and go."""
@@ -655,7 +658,8 @@ class DatasetCard(_Strict):
     @model_serializer(mode="wrap")
     def _without_no_files(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         data: dict[str, Any] = handler(self)
-        data.pop("alternatives", None)  # `to_yaml` writes them
+        for name in ("alternatives", "same_samples"):  # `to_yaml` writes them
+            data.pop(name, None)
         for name in ("files", "sha256"):  # the hash of a card is in the id of every run
             if not data.get(name):
                 data.pop(name, None)
@@ -688,8 +692,8 @@ class DatasetCard(_Strict):
             for rel in (TREE_FILE, self.files.list):
                 if rel not in self.sha256:
                     problems.append(f"sha256: no entry for {rel}")
-        elif self.sha256:
-            problems.append("sha256: only in a card of the format 3")
+        elif self.sha256 or self.same_samples:
+            problems.append("sha256 and same_samples: only in a card of the format 3")
         fields = set(self.samples.media) | set(self.layers)
         for key, variant in self.variants.items():
             unknown = sorted(set(variant.splits) - set(self.splits))
@@ -788,11 +792,12 @@ class DatasetCard(_Strict):
         data = self.model_dump(mode="json", exclude_none=True)
         if not data["notes"]:
             del data["notes"]
-        if self.alternatives:
-            data["alternatives"] = {
-                name: item.model_dump(mode="json", exclude_defaults=True)
-                for name, item in self.alternatives.items()
-            }
+        for section in ("same_samples", "alternatives"):
+            if items := getattr(self, section):
+                data[section] = {
+                    name: item.model_dump(mode="json", exclude_defaults=True)
+                    for name, item in items.items()
+                }
         for variant in data.get("variants", {}).values():
             if "manifest" in variant:  # the manifest holds them
                 del variant["files"], variant["splits"]
