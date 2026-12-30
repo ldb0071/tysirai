@@ -7,13 +7,14 @@ import io
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 import yaml
 from test_listed_cards import catalog, sha, write  # noqa: F401  (fixture)
 
 from tysirai import service
 from tysirai.catalog.cards import CardError, DatasetCard
-from tysirai.catalog.listed import TreeEntry
+from tysirai.catalog.listed import TreeEntry, file_code
 from tysirai.data.loaders import DataNotFoundError, load_dataset
 
 NAME = "lab/Tables@v1"
@@ -53,6 +54,7 @@ def build(folder: Path, root: Path, base: dict[str, Any], **change: Any) -> None
                 files[f"{split}/{name}"] = ("" if "face" in name else split, buffer.getvalue())
         files[f"mean_{split}.csv"] = ("", change.get("mean", MEAN).encode())
         files[f"votes_{split}.csv"] = ("", VOTES.encode())
+    files |= {path: ("", data) for path, data in change.get("more", {}).items()}
     rows = ["split\tpath\tsize\tsha256"]
     for path, (split, data) in files.items():
         write(root / path, data)
@@ -107,6 +109,58 @@ def test_labels_and_lists_from_tables(where: Any) -> None:
         load_dataset([NAME, NAME], ["train"])
     with pytest.raises(ValueError, match="list of datasets"):
         load_dataset(NAME, ["train", "test"])
+
+
+def test_a_table_in_a_matlab_file(where: Any) -> None:
+    savemat = pytest.importorskip("scipy.io").savemat
+    images = {
+        "file": np.array(["1.png", "2.png"], dtype=object),
+        "years": np.array([20, 30], np.uint8),
+        "mean": np.array([21.5, np.nan]),
+    }
+    buffer = io.BytesIO()
+    savemat(buffer, {"images": images, "other": [1, 2]})
+    table = {"of": "{split}/{file}", "variable": "images", "missing": ["nan"]}
+    columns = {"age": "years", "apparent": "mean"}
+    entry = {"path": "labels_{split}.mat", "table": table | {"columns": columns}}
+    more = {"labels_test.mat": buffer.getvalue()}
+    build(*where, tree=[*TREE[:2], entry], more=more)
+    service.data_scan([where[1]])
+    one, two = load_dataset(NAME, "test")
+    assert (one["age"], one["apparent"], two["age"], two["apparent"]) == (20, 21.5, 30, None)
+    for change, error in (
+        ({"variable": "pictures"}, "no structure 'pictures'"),
+        ({"variable": "other"}, "no structure 'other'"),
+        ({"columns": {"age": "months"}}, r"no column \['months'\]; it has \['file', 'years'"),
+    ):
+        wrong = entry | {"table": entry["table"] | change}
+        build(*where, tree=[*TREE[:2], wrong], more=more)
+        service.data_scan([where[1]])
+        with pytest.raises(DataNotFoundError, match=error):
+            load_dataset(NAME, "test")
+    with pytest.raises(ValueError, match="structure of a"):
+        TreeEntry.model_validate(entry | {"path": "labels.csv"})
+
+
+def test_labels_of_a_table_with_the_images_of_an_alternative(where: Any, tmp_path: Path) -> None:
+    build(*where)
+    folder, root, _ = where
+    rows = ["path\tsize\tsha256\tsample"]
+    for n in (1, 2):
+        data = (root / f"test/{n}.png_face.png").read_bytes()
+        write(tmp_path / f"crops/crops/{n}.png", data)
+        sample = file_code(f"test/{n}.png", sha((root / f"test/{n}.png").read_bytes()))
+        rows.append(f"crops/{n}.png\t{len(data)}\t{sha(data)}\t{sample}")
+    listed = write(folder / "manifests/crops.tsv.gz", gzip.compress("\n".join(rows).encode()))
+    files = {"list": "manifests/crops.tsv.gz", "sha256": listed, "tree": ["crops/{n}.png"]}
+    about = {"what": "crops", "url": "https://example.net", "by": "somebody", "files": files}
+    about |= {"same_as_official": False, "checked": "2026-12-30", "field": "image_cropped"}
+    card = yaml.safe_load((folder / "card.yaml").read_text(encoding="utf-8"))
+    write(folder / "card.yaml", card | {"alternatives": {"crops": about}})
+    service.data_scan([root, tmp_path / "crops"])
+    one, two = load_dataset(NAME, "test", needs=["image_cropped"])
+    assert (one["image_cropped"].size, one["age"], two["votes"]) == ((4, 4), 20, [29])
+    assert "image_face" not in one
 
 
 def test_an_overlap_compares_the_first_image(where: Any) -> None:

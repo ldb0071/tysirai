@@ -123,7 +123,7 @@ class Plan:
     skipped: dict[str, str] = field(default_factory=dict)
     """Archives left alone, and why."""
     missing: list[str] = field(default_factory=list)
-    """Archives of the card that are not in the folder (extraction only)."""
+    """Archives of the card that are not in the folder; of a download, those without an address."""
     size: int = 0
     """Bytes to write."""
 
@@ -223,9 +223,12 @@ def plan_download(release: Release, folder: Path) -> Plan:
     plan = Plan(release, folder)
     for name, archive in release.archives.items():
         path = folder / name
-        if not path.exists():
+        if not path.exists() and archive.url is None:
+            plan.missing.append(name)
+        elif not path.exists():
             plan.todo[name] = archive
             plan.size += archive.size
+        if not path.exists():
             continue
         _check(path, archive, "Move it away, it is never replaced")
         plan.ready.append(name)
@@ -281,6 +284,7 @@ def plan_extract(release: Release, source: Path, target: Path) -> Plan:
         raise ArchiveError(f"not a folder: {source}")
     plan = Plan(release, target)
     plan.missing = [n for n in release.archives if not (source / n).is_file()]
+    others = {n: key for key, item in release.alternatives.items() for n in item.archives}
     owner: dict[str, str] = {}
     for archive in sorted(p for p in source.iterdir() if p.name.endswith(ENDINGS)):
         found = (
@@ -293,6 +297,9 @@ def plan_extract(release: Release, source: Path, target: Path) -> Plan:
             )
             continue
         known = release.archives.get(archive.name)
+        if known is None and archive.name in others:
+            plan.skipped[archive.name] = f"of --alternative {others[archive.name]}"
+            continue
         if known is not None and archive.stat().st_size != known.size:
             raise ArchiveError(f"{archive} does not have the size of the card; is it complete?")
         todo = []

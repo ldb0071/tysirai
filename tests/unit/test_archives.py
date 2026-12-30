@@ -105,6 +105,23 @@ def test_download(tmp_path: Path, web: dict[str, bytes]) -> None:
     assert (to / "part1.zip").read_bytes() == b"mine"
 
 
+def test_an_archive_without_an_address(tmp_path: Path, web: dict[str, bytes]) -> None:
+    data = zipped({"x": b"1"})
+    name, to = card(tmp_path, {"part1.zip": data}), tmp_path / "in"
+    path = tmp_path / "Toy/card.yaml"
+    about = yaml.safe_load(path.read_text(encoding="utf-8"))
+    del about["files"]["archives"]["part1.zip"]["url"]
+    path.write_text(yaml.safe_dump(about), encoding="utf-8")
+    plan = service.data_download(name, to, yes=True)
+    assert plan["missing"] == ["part1.zip"] and not plan["todo"]
+    shown = CliRunner().invoke(app, ["data", "download", name, "--to", str(to), "--yes"])
+    assert "no address" in shown.output and "complete" not in shown.output
+    to.mkdir()
+    (to / "part1.zip").write_bytes(data)
+    assert service.data_download(name, to)["ready"] == ["part1.zip"]
+    assert service.data_extract(name, to, tmp_path / "out", yes=True)["done"]
+
+
 def test_an_alternative_is_only_used_by_name(tmp_path: Path, web: dict[str, bytes]) -> None:
     official, other = zipped({"x": b"1"}), zipped({"y": b"2"})
     name, to = card(tmp_path, {"part1.zip": official}), tmp_path / "in"
@@ -141,6 +158,10 @@ def test_an_alternative_is_only_used_by_name(tmp_path: Path, web: dict[str, byte
     (tmp_path / "Toy/files.yaml").write_text(yaml.safe_dump(tree), encoding="utf-8")
     service.data_extract(name, to, tmp_path / "out2", yes=True, alternative="cropped")
     assert written(tmp_path / "out2") == {"crops/y": b"2"}
+    (to / "part1.zip").write_bytes(official)
+    made = service.data_extract(name, to, tmp_path / "out3", yes=True)
+    assert made["skipped"] == {"crops.zip": "of --alternative cropped"}
+    assert written(tmp_path / "out3") == {"p1/x": b"1"}
     with pytest.raises(service.ServiceError, match="has no alternative 'small'; it has: cropped"):
         service.data_download(name, to, alternative="small")
     with pytest.raises(service.ServiceError, match="no addresses"):

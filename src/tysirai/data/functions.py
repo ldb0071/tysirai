@@ -39,6 +39,16 @@ def read_pts(data: bytes) -> list[list[float]]:
     return points
 
 
+@register_function("points.xy@1")
+def read_xy(data: bytes) -> list[list[float]]:
+    """The points of a text file with one `x y` per line, as they are written."""
+    points = [[float(v) for v in line.split()] for line in data.decode("latin-1").splitlines()]
+    points = [p for p in points if p]
+    if not points or any(len(p) != 2 for p in points):
+        raise ValueError("not a file with one x y per line")
+    return points
+
+
 @register_function("number.round@1")
 def round_number(value: float, step: float = 1) -> float | int:
     """A number to the nearest multiple of `step`; a half goes to the even multiple."""

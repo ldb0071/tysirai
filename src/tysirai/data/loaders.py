@@ -183,6 +183,8 @@ class SplitSource:
     """Of each layer in a file of its own: the image to that file."""
     tables: tuple[str, ...] = ()
     """The files with labels of many images."""
+    official: SplitSource | None = None
+    """Of an alternative: the official files, which have the tables."""
     left_out: int = 0
     """Samples of the split that the alternative does not have (`missing="drop"`)."""
     selection: Selection | None = None
@@ -394,18 +396,21 @@ def _resolve_listed(
         if want <= have.keys():
             files = dict(sorted(have[code] for code in want))
             listed = {rel: sha for code, (rel, sha) in have.items() if code in card.listed.names}
+            apart = {str(e.field) for e in card.listed.tree if e.read}
+            wanted = apart & needs if needs else apart  # there can be one such file per sample
             try:
-                beside = card.listed.beside(files, listed)
+                beside = card.listed.beside(files, listed) if wanted else {}
             except ValueError as exc:
                 raise DataNotFoundError(f"{ref}: {exc}") from None
             asked = [k for k, a in card.alternatives.items() if a.field in needs]
-            if asked and (wrong := sorted(needs & beside.keys())):
+            if asked and (wrong := sorted(needs & apart)):
                 raise DataNotFoundError(f"{ref}: {wrong} are for the official images only")
             tables = card.listed.tables(listed)
             for path, entry in card.listed.tables(card.listed.names.values()).items():
                 asks = needs & set(entry.table.columns if entry.table else ())
                 if asks and path not in tables:  # a list with hidden names cannot tell
                     raise DataNotFoundError(f"{ref}: {path}, which has {sorted(asks)}, is missing")
+            beside = {name: of for name, of in beside.items() if name in wanted}
             whole = [rel for rel in files if all(rel in beside[f] for f in needs & beside.keys())]
             left_out = len(files) - len(whole)
             if left_out and missing != "drop":
@@ -464,6 +469,8 @@ def _resolve_alternative(
                 files=files,
                 samples={rel: sample for sample, rel, _ in order},
                 beside={},
+                tables=(),
+                official=source,
                 left_out=left_out,
             )
     raise DataNotFoundError(
@@ -549,15 +556,10 @@ def _sensor_columns(card: DatasetCard, names: Iterable[str]) -> dict[str, str]:
 def _read_split(source: SplitSource, registry: Registry, *, rehash: bool) -> Any:
     card, copy, split = source.card, source.copy, source.split
     paths = verify_split(copy, card, split, registry, rehash=rehash)
-    # shortcut: every layer with files of its own is read, also when it is not asked for; read only
-    # those of `needs` when a dataset has many large ones
-    verify_files(
-        copy,
-        card,
-        [*source.tables, *(f for of in source.beside.values() for f in of.values())],
-        registry,
-        rehash,
-    )
+    beside = [f for of in source.beside.values() for f in of.values()]
+    verify_files(copy, card, [*source.tables, *beside], registry, rehash)
+    if (first := source.official) is not None:
+        verify_files(first.copy, first.card, [*first.tables], registry, rehash)
     variant = card.variants[copy.variant]
     try:
         import datasets
@@ -626,11 +628,13 @@ def _read_images(source: SplitSource, paths: list[Path]) -> Any:
                     path = Path(copy.root) / of[rel]
                     second = how == "file"
                     labels[rel][name] = str(path) if second else function(how)(path.read_bytes())
-            if source.tables:
+            first = source.official or source
+            if first.tables:
+                samples = {rel: source.sample_of(rel) for rel in labels}
                 tabled = card.listed.table_labels(
-                    Path(copy.root), source.tables, labels, card.layers
+                    Path(first.copy.root), first.tables, samples.values(), card.layers
                 )
-                labels = {rel: of | tabled[rel] for rel, of in labels.items()}
+                labels = {rel: of | tabled[samples[rel]] for rel, of in labels.items()}
         except (ValueError, csv.Error) as exc:
             raise DataNotFoundError(f"{card.name}: {exc}") from None
     columns: dict[str, list[Any]] = {
@@ -639,7 +643,10 @@ def _read_images(source: SplitSource, paths: list[Path]) -> Any:
             for i, r in enumerate(rels)
         ]
     }
-    for name, column in variant.columns.items():
+    apart = {str(e.field) for e in card.listed.tree if e.read} if card.listed else set()
+    names = [name for name in variant.columns if name not in apart or name in source.beside]
+    for name in names:
+        column = variant.columns[name]
         if name in card.media:
             given = [labels.get(rel, {}).get(column) for rel in rels]
             if name in source.beside:
@@ -650,9 +657,9 @@ def _read_images(source: SplitSource, paths: list[Path]) -> Any:
             columns[name] = [labels.get(rel, {}).get(column) for rel in rels]
     data = datasets.Dataset.from_dict(columns)
     for name, kind in card.media.items():
-        if kind == "image" and name in variant.columns:
+        if kind == "image" and name in names:
             data = data.cast_column(name, datasets.Image())
-    return data.select_columns(["sample_id", *variant.columns])
+    return data.select_columns(["sample_id", *names])
 
 
 def _read_records(source: SplitSource, paths: list[Path]) -> Any:

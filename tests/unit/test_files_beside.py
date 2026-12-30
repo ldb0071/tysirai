@@ -14,7 +14,7 @@ from test_listed_cards import catalog, sha, write  # noqa: F401  (fixture)
 from tysirai import service
 from tysirai.catalog.listed import TreeEntry, name_pattern
 from tysirai.catalog.scanner import ScanError
-from tysirai.data.functions import read_pts
+from tysirai.data.functions import read_pts, read_xy
 from tysirai.data.loaders import DataNotFoundError, load_dataset
 
 NAME = "lab/Beside@v1"
@@ -78,6 +78,12 @@ def test_each_image_has_its_points(beside: Path) -> None:
     ]
 
 
+def test_only_the_files_that_are_asked_for_are_read(beside: Path) -> None:
+    (beside / "points/001a05b.pts").write_bytes(b"other")
+    data = load_dataset(NAME, "all", needs=["image", "age"])
+    assert len(data) == 4 and "points" not in data.column_names
+
+
 def test_a_changed_or_missing_file_with_a_label(beside: Path) -> None:
     file = beside / "points/001a05b.pts"
     file.write_bytes(pts(9) + b" ")
@@ -102,5 +108,8 @@ def test_a_part_with_a_width() -> None:
 def test_wrong_points_and_wrong_entries() -> None:
     with pytest.raises(ValueError, match="number of points"):
         read_pts(b"n_points: 3\n{\n1 2\n}")
+    assert read_xy(b"1.5 2\n3 4\n\n") == [[1.5, 2.0], [3.0, 4.0]]
+    with pytest.raises(ValueError, match="one x y"):
+        read_xy(b"1 2 3\n")
     with pytest.raises(ValueError, match="one layer"):
         TreeEntry.model_validate({"path": "a", "field": ["b", "c"], "read": "points.pts@1"})

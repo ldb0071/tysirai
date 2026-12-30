@@ -497,8 +497,8 @@ archives:
 3. A path outside the folder, a link in an archive, and two archives with the same file are refused.
 4. An extracted file that is already there is compared by its size; `tysirai data scan` checks the
    content.
-5. A dataset behind a form or an account has no addresses. Download it by hand; the extraction
-   works the same.
+5. An archive behind a form or an account, or whose link is gone, has no `url`: only its size and
+   SHA-256. The download names it as missing. Get it by hand; the extraction works the same.
 6. A card can name `alternatives`: data from somebody other than the authors, such as a copy of
    files that the official page no longer has. TysirAI never uses one in place of the official
    files; `tysirai data download NAME --alternative cropped --to FOLDER` asks for it. Each has
@@ -562,9 +562,11 @@ sha256:                               # the files beside the card that belong to
      - {path: "points/{identity:3}a{age:2}*.pts", field: landmarks, read: points.pts@1}
    ```
 
+   `points.pts@1` reads the format of `.pts` files, `points.xy@1` one `x y` per line.
    The file belongs to the image with the same parts and the same text at each `*`. In the list it
    has an empty `split`. An image without this file has no value; when the label is asked for with
-   `needs`, this is an error, and `missing="drop"` leaves the image out. `read: file` is for a
+   `needs`, this is an error, and `missing="drop"` leaves the image out. With `needs`, only the files
+   of the labels that it names are read; the others are no columns then. `read: file` is for a
    second image of the same sample, which is another medium of the card, such as the face that the
    authors cut out.
 
@@ -590,6 +592,8 @@ sha256:                               # the files beside the card that belong to
    an image has several rows, and its labels are lists in the order of the file. An empty cell, or
    a text in `missing`, is no value. A second row of an image without `rows: many`, a value that the
    card does not have and a missing column are errors. A table has an empty `split` in the list.
+   A `.mat` file of MATLAB (before version 7.3) also needs `variable`, the structure that has one
+   field per column: `table: {variable: images, of: "photos/{name}", columns: {year: year}}`.
 5. `protocols.yaml`, beside the card, has the protocols of the dataset. `tysirai evaluate MODEL
    --protocol org/dataset/age@v2` runs one. `tysirai data scan FOLDER --protocol age@v2` checks
    only the files that it needs, and records nothing; the exit code is 0 when one folder has all.

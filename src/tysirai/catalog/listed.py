@@ -26,6 +26,7 @@ import math
 import re
 from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from string import Formatter
 from typing import Annotated, Any, Literal
@@ -54,7 +55,8 @@ class _Strict(BaseModel):
 class Archive(_Strict):
     """One archive of the official release."""
 
-    url: str = Field(pattern=r"^https?://")
+    url: str | None = Field(default=None, pattern=r"^https?://")
+    """Empty when there is no address any more, or only behind a form."""
     size: int = Field(gt=0)
     sha256: Sha256
 
@@ -142,7 +144,8 @@ class DatasetFiles(_Strict):
 
 
 class LabelTable(_Strict):
-    """How a CSV or TSV file with a header gives labels to the images."""
+    """How a CSV or TSV file with a header, or a table in a MATLAB file, gives labels to the
+    images."""
 
     of: NonEmpty
     """The path of the image of a row, for example `images/{split}/{file_name}`: each `{name}` is a
@@ -153,6 +156,8 @@ class LabelTable(_Strict):
     """`many`: an image has several rows, and its labels are lists, such as the votes of people."""
     missing: tuple[str, ...] = ()
     """The texts that mean no value, such as `-1`; an empty cell always does."""
+    variable: NonEmpty | None = None
+    """Of a `.mat` file: the structure with one field per column."""
 
 
 class TreeEntry(_Strict):
@@ -181,6 +186,8 @@ class TreeEntry(_Strict):
             raise ValueError("read: for a file with one layer, named by `field`, and no `labels`")
         if self.table is not None and (self.field or self.labels or self.read):
             raise ValueError("table: its columns name the layers, so no field, labels or read")
+        if self.table is not None and (self.table.variable is None) == self.path.endswith(".mat"):
+            raise ValueError("table: `variable` names the structure of a .mat file, of no other")
         return self
 
 
@@ -250,7 +257,8 @@ class Listed:
 
     def tables(self, paths: Iterable[str]) -> dict[str, TreeEntry]:
         """Those of `paths` that are tables with labels."""
-        places = {path: self.place(path) for path in paths if any(e.table for e in self.tree)}
+        fits = [p for e, (_, p) in zip(self.tree, self.patterns, strict=True) if e.table]
+        places = {path: self.place(path) for path in paths if any(p.fullmatch(path) for p in fits)}
         return {p: at[0] for p, at in places.items() if at is not None and at[0].table is not None}
 
     def table_labels(
@@ -263,12 +271,18 @@ class Listed:
             table, found = entry.table, self.place(path)
             assert table is not None and found is not None
             parts: dict[str, str] = dict(t for t in found[1] if isinstance(t, tuple))
-            text = (root / path).read_text(encoding="utf-8-sig")
-            tab = Path(path).suffix == ".tsv"
-            rows = csv.DictReader(io.StringIO(text), delimiter="\t" if tab else ",")
             used = {n for _, n, _, _ in Formatter().parse(table.of) if n} - parts.keys()
-            if lost := sorted({*used, *table.columns.values()} - set(rows.fieldnames or [])):
-                raise ValueError(f"{path} has no column {lost}; it has {rows.fieldnames}")
+            used |= set(table.columns.values())
+            rows: Iterable[dict[str, str]]
+            if table.variable is not None:
+                fields, rows = _read_mat(root / path, table.variable, used)
+            else:
+                text = (root / path).read_text(encoding="utf-8-sig")
+                tab = Path(path).suffix == ".tsv"
+                rows = csv.DictReader(io.StringIO(text), delimiter="\t" if tab else ",")
+                fields = [*(rows.fieldnames or [])]
+            if lost := sorted(used - set(fields)):
+                raise ValueError(f"{path} has no column {lost}; it has {fields}")
             for number, row in enumerate(rows, start=2):
                 if (labels := out.get(table.of.format_map(row | parts))) is None:
                     continue  # an image of another split
@@ -350,6 +364,28 @@ def read_tree(folder: Path, card: str) -> dict[str, Any]:
     return data
 
 
+def _read_mat(
+    path: Path, variable: str, used: set[str]
+) -> tuple[list[str], list[dict[str, str]]]:
+    """The fields of a structure in a MATLAB file, and its rows with the fields `used` as text."""
+    try:
+        from scipy.io import loadmat
+    except ImportError as exc:  # pragma: no cover - depends on the environment
+        raise ImportError(f"{path.name} needs scipy: pip install 'tysirai[data]'") from exc
+    try:
+        found = loadmat(path, squeeze_me=True, variable_names=[variable])
+    except NotImplementedError as exc:  # version 7.3 is an HDF5 file
+        raise ValueError(f"{path.name}: a MATLAB file before the version 7.3 is expected") from exc
+    fields = [*(getattr(found.get(variable), "dtype", None) and found[variable].dtype.names or ())]
+    if not fields or found[variable].shape != ():
+        raise ValueError(f"{path.name} has no structure {variable!r} with one row per image")
+    cells = {f: found[variable][f].item().reshape(-1).tolist() for f in fields if f in used}
+    if len({len(c) for c in cells.values()}) > 1:
+        raise ValueError(f"{path.name}: the columns {sorted(cells)} have other lengths")
+    rows = zip(*cells.values(), strict=True)
+    return fields, [dict(zip(cells, map(str, row), strict=True)) for row in rows]
+
+
 def _label(text: str, name: str, layer: Any, where: str) -> str | int | float:
     """A label as the card describes it: the meaning of a stored value, a number, or the text."""
     if layer.values is not None:
@@ -421,12 +457,15 @@ def _patterns(
 
 def read_table(path: Path) -> tuple[list[str], list[list[str]]]:
     """The header and the lines of a TSV, compressed or not."""
-    raw = path.read_bytes()
-    text = (gzip.decompress(raw) if path.suffix == ".gz" else raw).decode("utf-8")
+    return _table(path.name, path.read_bytes())
+
+
+def _table(name: str, raw: bytes) -> tuple[list[str], list[list[str]]]:
+    text = (gzip.decompress(raw) if name.endswith(".gz") else raw).decode("utf-8")
     header, *lines = [line.split("\t") for line in text.splitlines()] or [[]]
     for number, line in enumerate(lines, start=2):
         if len(line) != len(header):
-            raise ValueError(f"{path.name}: line {number}: expected {len(header)} columns")
+            raise ValueError(f"{name}: line {number}: expected {len(header)} columns")
     return header, lines
 
 
@@ -434,15 +473,22 @@ def _read_list(
     path: Path, hidden: bool, splits: list[str], linked: bool = False
 ) -> tuple[dict[str, str], dict[str, int], dict[str, set[str]], dict[str, str]]:
     """Of a list: code to name, code to size, split to codes, and code to `sample` if `linked`."""
-    header, lines = read_table(path)
+    return _parse_list(path.name, path.read_bytes(), hidden, tuple(splits), linked)
+
+
+@lru_cache(maxsize=4)  # one load reads the card more than once, and a list can have 300,000 lines
+def _parse_list(
+    file: str, raw: bytes, hidden: bool, splits: tuple[str, ...], linked: bool
+) -> tuple[dict[str, str], dict[str, int], dict[str, set[str]], dict[str, str]]:
+    header, lines = _table(file, raw)
     if linked != ("sample" in header):
-        raise ValueError(f"{path.name}: the column sample is for the list of an alternative")
+        raise ValueError(f"{file}: the column sample is for the list of an alternative")
     columns = frozenset(header) - {"split", "sample"}
     if columns not in _COLUMNS or len(set(header)) != len(header) or ("code" in columns) != hidden:
         want = "size, code" if hidden else "path, size, sha256"
-        raise ValueError(f"{path.name}: expected the columns {want}, and split if needed")
+        raise ValueError(f"{file}: expected the columns {want}, and split if needed")
     if "split" not in header and len(splits) != 1:
-        raise ValueError(f"{path.name}: a card with several splits needs the column split")
+        raise ValueError(f"{file}: a card with several splits needs the column split")
     names: dict[str, str] = {}
     sizes: dict[str, int] = {}
     samples: dict[str, str] = {}
@@ -450,7 +496,7 @@ def _read_list(
     by_split: dict[str, set[str]] = {s: set() for s in splits}
     for number, line in enumerate(lines, start=2):
         row = dict(zip(header, line, strict=True))
-        where = f"{path.name}: line {number}"
+        where = f"{file}: line {number}"
         if not _SHA256.fullmatch(row["code" if hidden else "sha256"]) or not row["size"].isdigit():
             raise ValueError(f"{where}: not a size and a SHA-256")
         if hidden:

@@ -572,7 +572,8 @@ def _show_archives(result: dict[str, Any], verb: str, as_json: bool) -> None:
     for name, why in result["skipped"].items():
         console.print(f"  {escape(name)}: left alone, {escape(why)}")
     for name in result["missing"]:
-        console.print(f"  [bold red]{escape(name)}: missing[/]")
+        why = f", no address; look at {result['source']}" if verb == "download" else ""
+        console.print(f"  [bold red]{escape(name)}: missing[/]{escape(why)}")
     folder = escape(result["folder"])
     if not result["done"]:
         console.print(f"Nothing is written yet. Add --yes to {verb} into {folder}")
