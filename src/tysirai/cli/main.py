@@ -967,14 +967,20 @@ def sweep_command(
     trust_code: Annotated[
         bool, typer.Option("--trust-code", help="Allow code named by the graph.")
     ] = False,
+    show: Annotated[
+        bool, typer.Option("--show", help="Print the last result in --out again; train nothing.")
+    ] = False,
     json_out: Annotated[bool, typer.Option("--json", help="Machine-readable output.")] = False,
 ) -> None:
-    """Train every configuration of a sweep file (a recipe and values of its fields); a
-    complete configuration is skipped, so the same command continues a stopped sweep."""
+    """Train every configuration of a sweep file (a recipe and values of its fields) and rank
+    them by the score of `select`; a complete configuration is skipped, so the same command
+    continues a stopped sweep."""
+    from tysirai.train.sweep import ranking_lines
+
     try:
         summary = service.sweep(
             file, out, devices=device, trust_code=trust_code,
-            progress=lambda m: errors.print(escape(m)),
+            progress=lambda m: errors.print(escape(m)), show=show,
         )  # fmt: skip
     except ServiceError as exc:
         _fail(exc)
@@ -987,6 +993,8 @@ def sweep_command(
         typer.echo(f"{row['name']}  {row['status']:<8} {values}")
     failed = sum(r["status"] == "failed" for r in rows)
     typer.echo(f"{len(rows) - failed} of {len(rows)} configurations complete; {out / 'sweep.json'}")
+    for line in ranking_lines(summary):
+        typer.echo(line)
     if failed:
         raise typer.Exit(1)
 
