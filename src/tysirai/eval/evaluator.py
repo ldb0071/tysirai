@@ -348,10 +348,35 @@ def _run_prefix(
     cache: PrefixCache | None,
 ) -> tuple[Any, list[bool] | None]:
     """The prefix output that feeds the model, and the found flags, read from the cache for
-    the samples it holds and computed (then stored) for the others."""
+    the samples it holds and computed (then stored) for the others. With `not_found: image`, a
+    sample that is not found has its full image; the cache keeps what the prefix gave."""
     assert protocol.prefix is not None
     (input_name,) = protocol.inputs
-    return run_prefix(prefix, protocol.prefix, input_name, tensors, sample_ids, cache)
+    crops, found = run_prefix(prefix, protocol.prefix, input_name, tensors, sample_ids, cache)
+    full = getattr(protocol.prefix, "not_found", "drop") == "image"
+    if full and found is not None and not all(found):
+        crops = [
+            crop if ok else full_image(image, crop)
+            for crop, ok, image in zip(crops, found, tensors, strict=True)
+        ]
+        crops = torch.stack([c.cpu() for c in crops])
+    return crops, found
+
+
+def full_image(image: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
+    """`image` scaled into the height and width of the crop `like`, in the middle of black
+    borders."""
+    from torchvision.transforms.v2.functional import resize
+
+    if like.dtype != torch.uint8 or like.ndim != 3 or like.shape[0] != image.shape[0]:
+        raise EvaluationError("the full image can only take the place of an RGB crop")
+    high, wide = like.shape[-2:]
+    scale = min(high / image.shape[-2], wide / image.shape[-1])
+    size = [max(1, round(side * scale)) for side in image.shape[-2:]]
+    top, left = (high - size[0]) // 2, (wide - size[1]) // 2
+    out = torch.zeros_like(like, device="cpu")  # on the CPU: the same pixels on every device
+    out[:, top : top + size[0], left : left + size[1]] = resize(image.cpu(), size, antialias=True)
+    return out
 
 
 def run_prefix(
@@ -1798,6 +1823,9 @@ def _evaluate_into(
             protocol, entry, RecordFile(target), cluster=cluster
         )
         say(f"{entry.name}: {line}")
+        if protocol.prefix is not None and protocol.prefix.not_found == "image":
+            full = sum(not r["found"] for r in RecordFile(target))
+            say(f"{entry.name}: {full} samples scored on the full image, nothing was found in them")
         leak_checks[entry.name] |= _overlap(
             protocol, entry, RecordFile(target), compared, say, cluster
         )

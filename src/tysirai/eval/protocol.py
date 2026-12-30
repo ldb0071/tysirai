@@ -188,6 +188,10 @@ class Prefix(_Strict):
     `prefixes/yunet-align5-v1.json`."""
     model: NonEmpty | None = None
     """In place of `graph`, a published model with its version: `tysirai/YuNet-FaceCrop@v1`."""
+    not_found: Literal["drop", "image"] = "drop"
+    """A sample where `found` is false: not scored (`drop`), or the model gets the full image,
+    scaled into the size of the output with black borders (`image`). A protocol of a
+    `protocols.yaml` has `image`, unless its data says `missing: drop`."""
     output: NonEmpty
     """Output of the prefix that feeds the model input, for example `faces`."""
     found: NonEmpty | None = None
@@ -206,6 +210,8 @@ class Prefix(_Strict):
             ref = parse_ref(self.model)  # a RefError is a ValueError
             if ref.kind != "logical" or ref.version in (None, LATEST):
                 raise ValueError(f"model: expected org/name@v1, got {self.model!r}")
+        if self.not_found == "image" and (self.found is None or self.valid is not None):
+            raise ValueError("not_found: image needs `found`, and an output of one image")
         return self
 
 
@@ -341,7 +347,8 @@ class DatasetEntry(_Strict):
     """Verification metrics: the trials scored on this dataset."""
     missing: Literal["drop"] | None = None
     """`drop`: the samples without the images of an alternative of the card are left out; without
-    it they are an error."""
+    it they are an error. In a `protocols.yaml` it also leaves out the samples where the model of
+    a made field found nothing; without it they are scored on the full image."""
 
     @model_validator(mode="after")
     def _pinned(self) -> DatasetEntry:
@@ -705,8 +712,9 @@ class Protocol(_Strict):
 
     @property
     def prefix_found(self) -> bool:
-        """The prefix marks the samples where it found its object."""
-        return self.prefix is not None and self.prefix.found is not None
+        """The prefix marks the samples where it found its object, and only these are scored."""
+        prefix = self.prefix
+        return prefix is not None and prefix.found is not None and prefix.not_found == "drop"
 
     @property
     def ref(self) -> str:
@@ -723,6 +731,8 @@ class Protocol(_Strict):
                 del data[name]
         if data.get("prefix") and data["prefix"]["valid"] is None:  # added after tysirai 0.1.1
             del data["prefix"]["valid"]
+        if data.get("prefix") and data["prefix"]["not_found"] == "drop":  # added after 0.1.9
+            del data["prefix"]["not_found"]
         for name in ("graph", "model"):  # `model` was added after tysirai 0.1.9
             if data.get("prefix") and data["prefix"][name] is None:
                 del data["prefix"][name]
@@ -1114,16 +1124,22 @@ def scored_by(dataset: str, split: str) -> list[str]:
     return found
 
 
+def find_source(name: str, catalogs: list[Path] | None = None) -> ProtocolSource | None:
+    """The entry of a `protocols.yaml` with this name: `org/dataset/age@v2`, or `age@v2` when one
+    dataset has it."""
+    from tysirai.catalog.tiers import catalog_dirs, imported_catalogs, list_cards
+
+    if name.count("/") == 2:  # the dataset is named, so only its card is read
+        found = find_card(name.rpartition("/")[0], catalogs)
+        return find_protocol(name, {found.card.name: found})
+    return find_protocol(name, list_cards([*catalog_dirs(catalogs), *imported_catalogs()]))
+
+
 def _dataset_protocol(name: str, catalogs: list[Path] | None) -> Protocol:
-    from tysirai.catalog.tiers import CatalogError, catalog_dirs, core_catalog, list_cards
+    from tysirai.catalog.tiers import CatalogError, core_catalog
 
     try:
-        if name.count("/") == 2:  # the dataset is named, so only its card is read
-            found = find_card(name.rpartition("/")[0], catalogs)
-            cards = {found.card.name: found}
-        else:
-            cards = list_cards(catalog_dirs(catalogs))
-        source = find_protocol(name, cards)
+        source = find_source(name, catalogs)
         if source is None:
             raise ProtocolError([f"protocol {name} not found"])
         protocol = _of_dataset(source)
@@ -1159,14 +1175,17 @@ def _of_dataset(source: ProtocolSource) -> Protocol:
     made = {key: name for key, name in inputs.items() if name in source.fields}
     if len(made) > 1:
         problems.append("inputs: only one field made from another one is supported yet")
-    field = None
+    field = prefix = None
     for key, name in made.items():
         try:
             field = made_field(source.found, name, source.fields[name])
         except ProtocolError as exc:
             problems += exc.errors
         else:
-            inputs[key] = field.source
+            inputs[key], prefix = field.source, field.prefix
+            if field.prefix.found is not None and field.prefix.valid is None:
+                rule = "drop" if missing == "drop" else "image"
+                prefix = field.prefix.model_copy(update={"not_found": rule})
     if problems:
         raise ProtocolError(problems, ref)
     for key in ("status", "old_names"):
@@ -1179,7 +1198,7 @@ def _of_dataset(source: ProtocolSource) -> Protocol:
             "name": name,
             "version": version,
             "inputs": inputs,
-            "prefix": None if field is None else field.prefix.model_dump(),
+            "prefix": None if prefix is None else prefix.model_dump(),
             "age_groups": groups,
             "by_layers": by,
             "groups": {"test": {"title": "Test sets"}},
@@ -1217,6 +1236,9 @@ def made_field(found: Found, name: str, about: Mapping[str, Any]) -> MadeField:
     source = about.pop("from", None)
     if not isinstance(source, str) or not source:
         raise ProtocolError([f"{where}: from: name the field it is made of"], found.card.name)
+    if "not_found" in about:
+        problem = f"{where}: not_found: write data: {{missing: drop}} in the protocol"
+        raise ProtocolError([problem], found.card.name)
     if about.pop("when", "once") != "once":
         raise ProtocolError([f"{where}: when: only once is supported yet"], found.card.name)
     try:

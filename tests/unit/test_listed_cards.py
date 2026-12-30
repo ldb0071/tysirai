@@ -27,7 +27,12 @@ from tysirai.core.node import Node
 from tysirai.core.registry import register_node
 from tysirai.core.types import Port, Tensor
 from tysirai.data.loaders import DataNotFoundError, load_dataset, resolve_split
-from tysirai.eval.evaluator import EvaluationError, _check_training_data, _leak_check
+from tysirai.eval.evaluator import (
+    EvaluationError,
+    _check_training_data,
+    _leak_check,
+    full_image,
+)
 from tysirai.eval.protocol import ProtocolError, load_protocol
 from tysirai.hosts.filesystem import FilesystemHost
 from tysirai.models.cards import CardError, TrainingData
@@ -595,8 +600,9 @@ def test_prepare_a_field_once(photos: Path) -> None:
     again = service.data_prepare("lab/Toy@v2", "face", device="cpu")
     assert (again["made"], again["folders"], Corner.calls) == (0, done["folders"], 6)
 
-    with pytest.raises(DataNotFoundError, match="not found in 1 of the 6"):
-        load_dataset("lab/Toy@v2", "all", needs=["face"])
+    whole = load_dataset("lab/Toy@v2", "all", needs=["face"])  # the full image, never left out
+    last = whole["sample_id"].index(list(FILES)[5])
+    assert len(whole) == 6 and whole[last]["face"].size == (4, 4)
     data = load_dataset("lab/Toy@v2", "all", needs=["face"], missing="drop")
     assert data.column_names == ["sample_id", "face", "age", "gender"] and len(data) == 5
     black = list(FILES)[5]
@@ -633,3 +639,35 @@ def test_a_made_field_with_a_fault(photos: Path, change: dict[str, Any], message
     write(file, data)
     with pytest.raises(service.ServiceError, match=message):
         service.data_prepare("lab/Toy@v2", "face", device="cpu")
+
+
+AGE = {
+    "title": "Age",
+    "task": "facial-age-estimation",
+    "inputs": {"images": "face"},
+    "target": "age",
+    "prediction": "age:years",
+    "preprocessing": "none",
+    "metrics": ["mae"],
+    "primary": "mae",
+}
+
+
+@pytest.mark.parametrize(("data", "rule"), [({}, "image"), ({"missing": "drop"}, "drop")])
+def test_a_sample_without_a_face_has_its_full_image(
+    photos: Path, data: dict[str, Any], rule: str
+) -> None:
+    file = photos / "Toy/protocols.yaml"
+    text = yaml.safe_load(file.read_text(encoding="utf-8"))
+    text["age@v1"] |= AGE
+    text["age@v1"]["data"] |= data
+    write(file, text)
+    prefix = load_protocol("lab/Toy/age@v1").prefix
+    assert prefix is not None and prefix.not_found == rule
+
+
+def test_the_full_image_keeps_its_shape() -> None:
+    image = torch.full((3, 20, 10), 200, dtype=torch.uint8)
+    out = full_image(image, torch.zeros(3, 8, 8, dtype=torch.uint8))
+    assert out.shape == (3, 8, 8) and bool((out[:, :, 2:6] == 200).all())
+    assert not out[:, :, :2].any() and not out[:, :, 6:].any()

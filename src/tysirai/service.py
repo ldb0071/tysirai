@@ -928,6 +928,41 @@ def data_prepare(
             raise NotFoundError(str(exc)) from exc
 
 
+def protocol_export(name: str, out: Path, yes: bool = False) -> dict[str, Any]:
+    """What an export of the protocol `name` (`org/dataset/age@v2`) would have: the `files` with
+    their sizes, the `names` of the data (`hidden` or `readable`), the `test_sets`, the `metrics`,
+    the `model` of a made field. With `yes` it is written to the zip file `out`."""
+    from tysirai.eval import exchange
+
+    _check_bool("yes", yes)
+    with _exchange_errors():
+        export = exchange.write_export(name, Path(out) if yes else None)
+        return {**export.about(), "written": str(out) if yes else None}
+
+
+def protocol_import(path: Path) -> dict[str, Any]:
+    """Read an export into the folder of imported protocols: what `protocol_export` gives, and
+    the `folder`, None when the same protocol was known already."""
+    from tysirai.eval import exchange
+
+    with _exchange_errors():
+        export, folder = exchange.import_protocol(Path(path))
+        return {**export.about(), "folder": None if folder is None else str(folder)}
+
+
+@contextmanager
+def _exchange_errors() -> Iterator[None]:
+    from tysirai.catalog.cards import CardError
+    from tysirai.catalog.protocols import ProtocolFileError
+    from tysirai.catalog.tiers import CatalogError
+    from tysirai.eval.exchange import ExchangeError
+    from tysirai.eval.protocol import ProtocolError
+
+    failed = (CardError, CatalogError, ExchangeError, OSError, ProtocolError, ProtocolFileError)
+    with _raised(failed=failed):
+        yield
+
+
 def data_show(name: str) -> dict[str, Any]:
     """One dataset (`org/name@v2`; without a version, the latest): its `fields`, `splits`,
     `protocols` and `alternatives`, the `copies` that the last scan recorded, the splits that no

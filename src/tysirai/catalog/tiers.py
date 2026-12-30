@@ -17,7 +17,7 @@ from pathlib import Path
 from tysirai.catalog.cards import CARD_FILE, DatasetCard, load_catalog
 from tysirai.catalog.names import load_names
 from tysirai.catalog.source import core_root
-from tysirai.hosts.config import load_config
+from tysirai.hosts.config import home, load_config
 from tysirai.hosts.names import LATEST, RefError, parse_ref
 
 __all__ = [
@@ -27,6 +27,8 @@ __all__ = [
     "catalog_dirs",
     "core_catalog",
     "find_card",
+    "imported_catalogs",
+    "imports_folder",
     "list_cards",
 ]
 
@@ -61,13 +63,24 @@ def catalog_dirs(extra: list[Path] | None = None, *, core: bool = True) -> list[
     return [d for d in dirs if d.is_dir()]
 
 
+def imports_folder() -> Path:
+    """The folder of the protocols of other people (`tysirai protocol import`)."""
+    return home() / "protocols"
+
+
+def imported_catalogs(dataset: str = "*/*") -> list[Path]:
+    """The folders of the imported protocols of `org/name`, each a small catalog with the card and
+    the benchmark that it needs. They are searched after every catalog."""
+    return sorted(imports_folder().glob(f"{dataset}/[!.]*"))
+
+
 def list_cards(dirs: list[Path] | None = None) -> dict[str, Found]:
     """Every card of the catalogs, by name; a name is taken from the first catalog that has it.
 
     A catalog folder holds one version of each dataset (`<name>/card.yaml`).
     """
     found: dict[str, Found] = {}
-    for folder in dirs if dirs is not None else catalog_dirs():
+    for folder in dirs if dirs is not None else [*catalog_dirs(), *imported_catalogs()]:
         for name, card in load_catalog(folder).items():
             found.setdefault(name, Found(card, folder, True))
     return found
@@ -80,7 +93,7 @@ def all_cards(dirs: list[Path] | None = None) -> list[DatasetCard]:
     recognized.
     """
     seen: dict[tuple[str, str], DatasetCard] = {}
-    for folder in dirs if dirs is not None else catalog_dirs():
+    for folder in dirs if dirs is not None else [*catalog_dirs(), *imported_catalogs()]:
         for card in load_catalog(folder).values():
             seen.setdefault((card.name, card.version), card)
     return list(seen.values())
@@ -126,6 +139,8 @@ def find_card(name: str, dirs: list[Path] | None = None) -> Found:
         names = load_names(folders[-1].parent).all(ref.repo) if folders else [ref.repo]
         # the name asked first, then the others: a private catalog can still have the old one
         found = search(folders, [ref.repo, *(n for n in names if n != ref.repo)])
+        if dirs is None and not enough(found):
+            found += search(imported_catalogs(ref.repo), [ref.repo])
     if not found:
         raise CatalogError(f"{ref.repo} is in no catalog")
     if ref.version is None or ref.version == LATEST:

@@ -611,8 +611,26 @@ sha256:                               # the files beside the card that belong to
    The result is kept in the cache folder, one file per batch, so the command can be stopped and
    started again. All splits and folds of the dataset share it, and an evaluation reads it and
    fills it. The outputs of a GPU and of the CPU are kept apart. After it,
-   `load_dataset("org/name@v2", split="all", needs=["face"], missing="drop")` gives the faces in
-   place of the images. `missing="drop"` leaves out the samples where the model found nothing; they
-   are an error otherwise. The first load writes the faces once more as PNG files into the cache
-   folder. Another model gives other faces, so it is another field and a protocol
-   with another name.
+   `load_dataset("org/name@v2", split="all", needs=["face"])` gives the faces in place of the
+   images. The first load writes the faces once more as PNG files into the cache folder. Another
+   model gives other faces, so it is another field and a protocol with another name.
+10. A sample where the model of a made field finds nothing is not left out: it has its full image,
+    scaled into the size of the others with black borders, in Python and in an evaluation, which
+    says how many there are. With `missing="drop"`, or `data: {missing: drop}` in a protocol, the
+    sample is left out, and an evaluation counts it in `no_face`. A protocol of the folder
+    `protocols/` of the catalog does this too, unless its `prefix` has `not_found: image`.
+11. A protocol can be given to somebody else as one file:
+
+    ```bash
+    tysirai protocol export org/name/age@v2 --out age.zip          # shows what is inside
+    tysirai protocol export org/name/age@v2 --out age.zip --yes    # writes it
+    tysirai protocol import age.zip                                # on the other computer
+    ```
+
+    The file has the protocol with what it extends, the card, the lists of files, the benchmark
+    and the graph of a made field; a published model and a metric of another package are only
+    named. It has no data and no code. With `names: readable`, everybody who has the file can read
+    the file names. An import checks every hash, that the protocol measures the same as where it
+    was exported, and that no card, benchmark or protocol of the same name is different here. It
+    writes `<TYSIRAI_HOME>/protocols/<org>/<name>/<protocol>/`; to remove the protocol, delete
+    this folder. The other person then scans their own copy of the data.

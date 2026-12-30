@@ -63,6 +63,8 @@ KINDS: dict[str, tuple[str, ...]] = {
     "data_download": ("to",),
     "data_extract": ("source", "to"),
     "data_prepare": (),
+    "protocol_export": ("out",),
+    "protocol_import": ("path",),
     "runs_merge": ("source",),
     "runs_score": (),
     "catalog_refresh": (),

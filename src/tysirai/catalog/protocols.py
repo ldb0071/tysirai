@@ -24,7 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from tysirai.catalog.cards import DatasetCard
 from tysirai.catalog.listed import Line, NonEmpty, Sha256, read_table
-from tysirai.catalog.tiers import Found
+from tysirai.catalog.tiers import Found, imported_catalogs
 from tysirai.core.schema import load_yaml
 from tysirai.hosts.integrity import IntegrityError, check_relative
 
@@ -35,7 +35,9 @@ __all__ = [
     "dataset_entries",
     "find_protocol",
     "fold_codes",
+    "imported",
     "needed",
+    "read_benchmark",
     "read_protocols",
     "test_sets",
     "version_codes",
@@ -156,19 +158,38 @@ def read_protocols(found: Found) -> tuple[dict[str, Any], dict[str, Any]]:
     return {key: value for key, value in data.items() if "@" in key}, data.get("fields") or {}
 
 
+def imported(card: DatasetCard, any_version: bool = False) -> list[Found]:
+    """The imported protocols of this version of a dataset (`tysirai protocol import`), each
+    with its own copy of the card."""
+    out = []
+    for folder in imported_catalogs(card.name):
+        path = folder / card.short_name
+        if (path / PROTOCOLS_FILE).is_file():
+            other = DatasetCard.load(path)
+            if any_version or other.version == card.version:
+                out.append(Found(other, folder, True))
+    return out
+
+
 def dataset_entries(found: Found) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
-    """The protocols of the `protocols.yaml` of a dataset, each with what it extends, and the
-    fields made from other fields."""
-    path = found.catalog / found.card.short_name / PROTOCOLS_FILE
-    entries, fields = read_protocols(found)
-    return {name: _entry(entries, name, path, ()) for name in entries}, fields
+    """The protocols of a dataset, of its `protocols.yaml` and the imported ones, each with what
+    it extends, and the fields made from other fields."""
+    out: dict[str, dict[str, Any]] = {}
+    made: dict[str, Any] = {}
+    for each in (found, *imported(found.card)):
+        path = each.catalog / each.card.short_name / PROTOCOLS_FILE
+        entries, fields = read_protocols(each)
+        out = {name: _entry(entries, name, path, ()) for name in entries} | out
+        made = fields | made
+    return out, made
 
 
 def find_protocol(name: str, cards: dict[str, Found]) -> ProtocolSource | None:
     """The protocol `org/dataset/age@v2`, or of `age@v2` when one
     dataset has it. None when no `protocols.yaml` has the name."""
     dataset, _, short = name.rpartition("/")
-    hits = []
+    hits: list[ProtocolSource] = []
+    known: list[str] = []
     for found in cards.values():
         card = found.card
         path = found.catalog / card.short_name / PROTOCOLS_FILE
@@ -179,7 +200,17 @@ def find_protocol(name: str, cards: dict[str, Found]) -> ProtocolSource | None:
             entry = _entry(entries, short, path, ())
             hits.append(ProtocolSource(found, f"{card.name}/{short}", entry, fields))
         elif dataset:
-            raise ProtocolFileError(f"{card.name} has no protocol {short!r}; it has {[*entries]}")
+            known += entries
+    if not hits:  # an imported protocol; the catalog can have another version of its card
+        for card in (f.card for f in cards.values() if dataset in ("", f.card.name)):
+            for other in imported(card, any_version=True):
+                entries, fields = read_protocols(other)
+                if short in entries:
+                    path = other.catalog / other.card.short_name / PROTOCOLS_FILE
+                    entry = _entry(entries, short, path, ())
+                    hits.append(ProtocolSource(other, f"{other.card.name}/{short}", entry, fields))
+    if known and not hits:
+        raise ProtocolFileError(f"{dataset} has no protocol {short!r}; it has {known}")
     if len(hits) > 1:
         raise ProtocolFileError(f"{name}: several datasets have it: {[h.name for h in hits]}")
     return hits[0] if hits else None
@@ -246,7 +277,7 @@ def version_codes(found: Found, version: str, split: str) -> frozenset[str]:
             ref = card.same_samples[name].splits
             if ref is None:
                 return fold_codes(found, split)
-            parts = _benchmark(found, ref)[1]
+            parts = read_benchmark(found, ref)[1]
             if split in parts:
                 return frozenset(parts[split])
     raise ProtocolFileError(f"{card.name}@{card.version} does not know split {split!r} of {version}")
@@ -254,7 +285,7 @@ def version_codes(found: Found, version: str, split: str) -> frozenset[str]:
 
 def _folds(found: Found, ref: str) -> list[frozenset[str]]:
     """The codes of the test part of each fold of a benchmark."""
-    spec, parts, path = _benchmark(found, ref)
+    spec, parts, path = read_benchmark(found, ref)
     out = [set[str]() for _ in spec.folds]
     for i, fold in enumerate(spec.folds):
         if not fold.get("test") or (unknown := sorted(set(fold["test"]) - set(parts))):
@@ -274,7 +305,7 @@ def _folds(found: Found, ref: str) -> list[frozenset[str]]:
     return [frozenset(test) for test in out]
 
 
-def _benchmark(found: Found, ref: str) -> tuple[PartsBenchmark, dict[str, set[str]], Path]:
+def read_benchmark(found: Found, ref: str) -> tuple[PartsBenchmark, dict[str, set[str]], Path]:
     """A benchmark of the dataset, the codes of its parts, and its file."""
     card, (base, _, version) = found.card, ref.partition("@")
     try:
@@ -283,6 +314,7 @@ def _benchmark(found: Found, ref: str) -> tuple[PartsBenchmark, dict[str, set[st
         raise ProtocolFileError(f"benchmark {ref!r}: {exc}") from None
     # beside the cards of a private catalog, or beside `datasets/` as in tysirai/catalog
     places = [d / "benchmarks" / f"{base}-{version}.yaml" for d in (found.catalog, found.catalog.parent)]
+    places += [d / "benchmarks" / f"{base}-{version}.yaml" for d in imported_catalogs(card.name)]
     path = next((p for p in places if p.is_file()), None)
     if path is None:
         raise ProtocolFileError(f"benchmark {ref} not found in {places[0].parent.parent}")

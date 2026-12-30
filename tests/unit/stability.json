@@ -184,6 +184,17 @@
    "--trust-code",
    "name"
   ],
+  "protocol": [],
+  "protocol export": [
+   "--json",
+   "--out",
+   "--yes",
+   "name"
+  ],
+  "protocol import": [
+   "--json",
+   "path"
+  ],
   "render": [
    "--format",
    "--out",
@@ -641,6 +652,14 @@
   ],
   "modules_list": [],
   "nodes_list": [],
+  "protocol_export": [
+   "name",
+   "out",
+   "yes"
+  ],
+  "protocol_import": [
+   "path"
+  ],
   "read_image": [
    "path",
    "*upright"

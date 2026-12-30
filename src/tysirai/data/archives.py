@@ -36,7 +36,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from tysirai.catalog.cards import CARD_FILE
 from tysirai.catalog.listed import Alternative, Archive, name_pattern, read_tree
-from tysirai.catalog.tiers import CatalogError, catalog_dirs
+from tysirai.catalog.tiers import CatalogError, catalog_dirs, imported_catalogs
 from tysirai.core.schema import load_yaml
 from tysirai.hosts.integrity import IntegrityError, check_relative, sha256_file
 from tysirai.hosts.names import LATEST, parse_ref
@@ -206,6 +206,7 @@ def _folders(repo: str) -> Iterator[Path]:
     private = catalog_dirs(core=False)
     yield from (d / short for d in private)
     yield from (d / short for d in catalog_dirs()[len(private) :])
+    yield from (d / short for d in imported_catalogs(repo))
 
 
 # --- download -----------------------------------------------------------------------------

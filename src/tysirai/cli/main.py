@@ -1333,6 +1333,66 @@ def doctor_command(
     _print_checks(checks, as_json)
 
 
+protocol_app = typer.Typer(help="Give a protocol to somebody else.", no_args_is_help=True)
+app.add_typer(protocol_app, name="protocol")
+
+
+def _show_export(about: dict[str, Any], as_json: bool) -> None:
+    if as_json:
+        typer.echo(json.dumps(about, indent=2))
+        return
+    sets = ", ".join(f"{name} {n:,}" for name, n in about["test_sets"].items())
+    readable = ", anybody with the file can read them" if about["names"] == "readable" else ""
+    lines = [
+        f"{about['protocol']}  of {about['dataset']}",
+        f"  test samples  {sets}",
+        f"  metrics       {', '.join(about['metrics'])}",
+        *([f"  model         {about['model']}"] if about["model"] else []),
+        *([f"  not in tysirai {', '.join(about['requires'])}"] if about["requires"] else []),
+        f"  license       {about['license']}",
+        f"  file names    {about['names']}{readable}",
+        "  files, no data and no code",
+        *(f"    {name}  {size:,} bytes" for name, size in about["files"].items()),
+    ]
+    for line in lines:
+        console.print(escape(line), soft_wrap=True)
+
+
+@protocol_app.command("export")
+def protocol_export(
+    name: Annotated[str, typer.Argument(help="Protocol, e.g. tysirai/UTKFace/age@v2.")],
+    out: Annotated[Path, typer.Option("--out", help="The zip file to write.")],
+    yes: Annotated[bool, _YES] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Machine-readable output.")] = False,
+) -> None:
+    """Write a protocol, its card and its lists into one zip file, without data."""
+    try:
+        about = service.protocol_export(name, out, yes)
+    except ServiceError as exc:
+        _fail(exc)
+    _show_export(about, as_json)
+    if not as_json:
+        done = f"written: {out}" if yes else f"nothing is written; add --yes to write {out}"
+        console.print(escape(done), soft_wrap=True)
+
+
+@protocol_app.command("import")
+def protocol_import(
+    path: Annotated[Path, typer.Argument(help="The zip file of `tysirai protocol export`.")],
+    as_json: Annotated[bool, typer.Option("--json", help="Machine-readable output.")] = False,
+) -> None:
+    """Read the protocol of somebody else; no catalog is changed."""
+    try:
+        about = service.protocol_import(path)
+    except ServiceError as exc:
+        _fail(exc)
+    _show_export(about, as_json)
+    if not as_json:
+        folder = about["folder"]
+        done = "known already, nothing is written" if folder is None else f"imported: {folder}"
+        console.print(escape(done), soft_wrap=True)
+
+
 runs_app = typer.Typer(help="List, merge and show evaluation runs.", no_args_is_help=True)
 app.add_typer(runs_app, name="runs")
 

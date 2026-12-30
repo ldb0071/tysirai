@@ -19,7 +19,7 @@ from typing import Any
 import torch
 from filelock import FileLock
 
-from tysirai.catalog.protocols import read_protocols
+from tysirai.catalog.protocols import imported, read_protocols
 from tysirai.catalog.scanner import Registry
 from tysirai.catalog.tiers import Found, find_card
 from tysirai.data.loaders import DataNotFoundError, SplitSource, read_split, resolve_split
@@ -29,6 +29,7 @@ from tysirai.eval.evaluator import (
     _Progress,
     _read_rows,
     _to_tensor,
+    full_image,
     load_prefix,
     prefix_cache,
     run_prefix,
@@ -44,7 +45,12 @@ READ = 64
 
 def made_fields(found: Found) -> dict[str, MadeField]:
     """The fields of a dataset that are made from another one, by name."""
-    return {k: made_field(found, k, about) for k, about in read_protocols(found)[1].items()}
+    out: dict[str, MadeField] = {}
+    for each in (found, *imported(found.card)):
+        for name, about in read_protocols(each)[1].items():
+            if name not in out:
+                out[name] = made_field(each, name, about)
+    return out
 
 
 def _load(field: MadeField) -> tuple[PrefixGraph, str]:
@@ -69,7 +75,9 @@ def prepare(
     card, known = found.card, made_fields(found)
     ref = f"{card.name}@{card.version}"
     if field not in known:
-        raise DataNotFoundError(f"{ref} has no field {field!r} made from another; it has {[*known]}")
+        raise DataNotFoundError(
+            f"{ref} has no field {field!r} made from another; it has {[*known]}"
+        )
     made = known[field]
     registry = registry if registry is not None else Registry()
     device = device or default_device()
@@ -141,22 +149,23 @@ def _png(image: torch.Tensor) -> bytes:
     return buffer.getvalue()
 
 
-def _images(folder: Path, name: str, ids: Sequence[str]) -> Iterator[dict[str, Any]]:
+def _images(
+    folder: Path, name: str, ids: Sequence[str], full: dict[str, bytes]
+) -> Iterator[dict[str, Any]]:
     cache = PrefixCache(folder.name, folder.parent)
     with ThreadPoolExecutor() as pool:
         for start in range(0, len(ids), READ):
             some = list(ids[start : start + READ])
             held = cache.get(some)
-            for png in pool.map(_png, [held[sid][0] for sid in some]):
+            pngs = pool.map(lambda sid, held=held: full.get(sid) or _png(held[sid][0]), some)
+            for png in pngs:
                 yield {name: {"bytes": png, "path": None}}
 
 
-def attach(
-    data: Any, made: MadeField, source: SplitSource, missing: str, keep_source: bool
-) -> Any:
+def attach(data: Any, made: MadeField, source: SplitSource, missing: str, keep_source: bool) -> Any:
     """`data` with the prepared field in place of the one it is made from (beside it when
-    `keep_source`). Samples where the model found nothing are an error, or left out when
-    `missing` is `drop`."""
+    `keep_source`). A sample where the model found nothing has its full image, in the size of the
+    others, or is left out when `missing` is `drop`."""
     import datasets
 
     ids = [str(i) for i in data["sample_id"]]
@@ -173,27 +182,26 @@ def attach(
             f"{absent} of the {len(ids)} samples of {ref} {source.split!r} have no prepared "
             f"{made.name!r}. Run: tysirai data prepare {ref} --field {made.name}"
         )
-    flags = cache.found(ids)
-    if made.prefix.found is not None and not all(flags):
-        if missing != "drop":
-            raise DataNotFoundError(
-                f"{made.name!r} was not found in {flags.count(False)} of the {len(ids)} samples "
-                f"of {ref} {source.split!r}; to leave them out: missing='drop'"
-            )
-        data = data.select([i for i, ok in enumerate(flags) if ok])
-        ids = [sid for sid, ok in zip(ids, flags, strict=True) if ok]
     if ids:
         first = cache.get(ids[:1])[ids[0]][0]
         if first.dtype != torch.uint8 or first.ndim != 3 or first.shape[0] != 3:
             # shortcut: only RGB images are read here, until a dataset has another made field
             raise DataNotFoundError(f"{made.name!r} is not an RGB image: use it in a protocol")
+    flags = cache.found(ids) if made.prefix.found is not None else [True] * len(ids)
+    full: dict[str, bytes] = {}
+    if missing == "drop":
+        data = data.select([i for i, ok in enumerate(flags) if ok])
+        ids = [sid for sid, ok in zip(ids, flags, strict=True) if ok]
+    else:
+        for i in (i for i, ok in enumerate(flags) if not ok):
+            full[ids[i]] = _png(full_image(_to_tensor(data[i][made.source]), first))
     # shortcut: a second copy as PNG on the disk, until a dataset can read the cache itself
     column = datasets.Dataset.from_generator(
         _images,
         features=datasets.Features({made.name: datasets.Image()}),
         cache_dir=str(cache.folder / "arrow"),
         # a tuple: `datasets` splits a list over calls of the generator, one for each id
-        gen_kwargs={"folder": cache.folder, "name": made.name, "ids": tuple(ids)},
+        gen_kwargs={"folder": cache.folder, "name": made.name, "ids": tuple(ids), "full": full},
     )
     names = [n for n in data.column_names if n != "sample_id" and (keep_source or n != made.source)]
     data = datasets.concatenate_datasets([data.flatten_indices(), column], axis=1)

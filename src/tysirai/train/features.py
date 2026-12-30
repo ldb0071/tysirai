@@ -235,6 +235,7 @@ def split_features(
             "types": canonical_hash({n: b.node_type.name for n, b in before.graph.nodes.items()}),
             "output": protocol.prefix.output,
             "found": protocol.prefix.found,
+            **({"not_found": "image"} if protocol.prefix.not_found == "image" else {}),
         }
         before.to(device).eval()
     key = feature_key(identity, output, data_id)
@@ -258,7 +259,7 @@ def split_features(
                 )
                 tensors = list(images)
             block = _run(runner, model, input_name, output, tensors, device)
-            if flags is not None:
+            if flags is not None and protocol is not None and protocol.prefix_found:
                 block[~np.asarray(flags)] = np.nan
             chunks.append(block)
     found = SplitFeatures(

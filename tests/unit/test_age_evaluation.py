@@ -228,6 +228,18 @@ def test_end_to_end(env: dict[str, Any]) -> None:
     assert run.record["complexity"]["input_shape"] == [1, 3, 8, 8]  # measured on a face crop
 
 
+def test_an_image_without_a_face_is_scored_on_the_full_image(env: dict[str, Any]) -> None:
+    protocol = env["protocol"].model_copy(deep=True)
+    protocol.prefix.not_found = "image"
+    lines: list[str] = []
+    args = {"device": "cpu", "catalogs": env["catalogs"], "store": env["store"]}
+    run = evaluate(GraphModel(MODEL), protocol, progress=lines.append, **args)
+    both = run.metrics["datasets"]["both"]
+    assert (both["n"], both["total"], both["no_face"]) == (5, 5, 0)
+    assert any("both: 1 samples scored on the full image" in line for line in lines)
+    assert run.id != evaluate(GraphModel(MODEL), env["protocol"], **args).id
+
+
 def test_a_run_is_scored_again_without_mae(
     env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

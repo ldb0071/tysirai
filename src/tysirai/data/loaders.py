@@ -574,7 +574,7 @@ def load_dataset(
     `needs=["image_cropped"]` asks for the field of an alternative of the card, in place of the
     official images; `missing="drop"` leaves out the samples that it does not have.
     `needs=["face"]` asks for a field that the dataset makes from another one, after `tysirai data
-    prepare`; `missing="drop"` also leaves out the samples where no face was found.
+    prepare`. A sample where no face was found has its full image; `missing="drop"` leaves it out.
 
     The files of the split are checked against the card first; `rehash=True` hashes every file
     instead of trusting the registry for files whose size and time did not change.
