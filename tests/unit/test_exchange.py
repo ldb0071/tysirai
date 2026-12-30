@@ -1,4 +1,4 @@
-"""Export and import of a protocol: the same samples on the other side, and nothing else accepted."""
+"""Export and import of a protocol: the same samples on the other side, nothing else accepted."""
 
 from __future__ import annotations
 
@@ -11,11 +11,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import test_listed_cards as toy
 import yaml
+from test_listed_cards import AGE, catalog, write  # noqa: F401  (a fixture)
 from typer.testing import CliRunner
 
-import test_listed_cards as toy
-from test_listed_cards import AGE, catalog, write  # noqa: F401  (a fixture)
 from tysirai import service
 from tysirai.catalog.protocols import needed
 from tysirai.cli.main import app
@@ -66,7 +66,8 @@ def test_the_other_side_gets_the_same_samples(
         text = b"".join(z.read(n) for n in z.namelist()).decode(errors="ignore")
         only = yaml.safe_load(z.read("Toy/protocols.yaml"))
         assert "Toy/prefixes/face.json" in z.namelist()
-    assert set(only) == {"protocols", "dataset", "fields", "age@v2"} and set(only["fields"]) == {"face"}
+    assert set(only) == {"protocols", "dataset", "fields", "age@v2"}
+    assert set(only["fields"]) == {"face"}
     assert not any(Path(p).name in text for p in toy.FILES)  # the names are hidden in the card
 
     home = receiver()

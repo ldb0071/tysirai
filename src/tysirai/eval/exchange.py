@@ -18,7 +18,6 @@ from __future__ import annotations
 import gzip
 import hashlib
 import io
-import json
 import shutil
 import tempfile
 import zipfile
@@ -53,6 +52,7 @@ MANIFEST = "export.json"
 LIMIT = 512 * 2**20
 """The most bytes that an export can have after it is unpacked."""
 FILES = 200
+_BROKEN = (OSError, zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError)
 _TYPES = (".yaml", ".json", ".tsv", ".tsv.gz")
 _PART = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 
@@ -119,9 +119,8 @@ def write_export(name: str, out: Path | None = None, catalogs: list[Path] | None
     assert card.files is not None
     folder, short = source.found.catalog / card.short_name, card.short_name
     lists = [item.files.list for item in card.alternatives.values() if item.files is not None]
-    paths = {
-        f"{short}/{rel}": folder / rel for rel in (CARD_FILE, card.files.tree, card.files.list, *lists)
-    }
+    beside = (CARD_FILE, card.files.tree, card.files.list, *lists)
+    paths = {f"{short}/{rel}": folder / rel for rel in beside}
     used = {key: source.fields[key] for key in _inputs(source) if key in source.fields}
     for key, about in used.items():
         graph = made_field(source.found, key, about)
@@ -214,7 +213,7 @@ def read_export(path: Path) -> tuple[Manifest, dict[str, bytes]]:
             if sum(item.file_size for item in items) > LIMIT:
                 raise ExchangeError(f"{path}: the files have more than {LIMIT >> 20} MB")
             data = {name: z.read(name) for name in names}
-    except (OSError, zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError) as e:
+    except _BROKEN as e:
         raise ExchangeError(f"cannot read {path}: {e}") from None
     try:
         manifest = Manifest.model_validate_json(data.pop(MANIFEST))

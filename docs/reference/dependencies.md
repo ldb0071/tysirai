@@ -20,6 +20,7 @@ This page is written by `scripts/dependency_licenses.py` and checked in CI.
 | [fiftyone](https://github.com/voxel51/fiftyone) | Apache; Apache Software License | ui |
 | [filelock](https://github.com/tox-dev/filelock) | MIT | core |
 | [fsspec](https://github.com/fsspec/filesystem_spec) | BSD-3-Clause | core |
+| [gdown](https://github.com/wkentaro/gdown) | MIT; MIT License | data |
 | [h5py](https://www.h5py.org/) | BSD-3-Clause | matlab |
 | [httpx](https://github.com/encode/httpx) | BSD-3-Clause | dev |
 | [huggingface_hub](https://github.com/huggingface/huggingface_hub) | Apache Software License; Apache-2.0 | core |
