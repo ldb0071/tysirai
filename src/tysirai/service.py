@@ -693,15 +693,14 @@ def _scan_protocol(roots: Sequence[Path], name: str, verify: bool) -> dict[str, 
     from tysirai.catalog.scanner import Registry, check_listed, listed_folders
     from tysirai.catalog.tiers import list_cards
 
-    hit = find_protocol(name, list_cards())
-    if hit is None:
+    source = find_protocol(name, list_cards())
+    if source is None:
         raise UsageError(f"no protocols.yaml of a dataset has {name!r}, e.g. org/dataset/age@v2")
-    found_card, full, entry = hit
-    sets = needed(found_card, full, entry)
+    sets = needed(source)
     want = frozenset[str]().union(*sets.values())
     registry = None if verify else Registry()
     copies = []
-    for card, folder in listed_folders(list(roots), [found_card.card]):
+    for card, folder in listed_folders(list(roots), [source.found.card]):
         # shortcut: nothing is recorded, so a new copy is hashed again by the next scan
         copy, found = check_listed(card, folder, registry, want)
         if found:
@@ -717,7 +716,7 @@ def _scan_protocol(roots: Sequence[Path], name: str, verify: bool) -> dict[str, 
                     "ready": want <= found,
                 }
             )
-    return {"protocol": full, "copies": copies}
+    return {"protocol": source.name, "copies": copies}
 
 
 def _dataset_split(text: str) -> tuple[str, str]:

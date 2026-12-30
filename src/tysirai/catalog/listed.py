@@ -131,6 +131,35 @@ class Listed:
         """Whether a path, relative to the folder of the copy, is a place of the tree."""
         return any(p.fullmatch(path) for _, p in self.patterns)
 
+    def labels(self, path: str, layers: dict[str, Any]) -> dict[str, Any]:
+        """The labels in the name of a file, by the first place of the tree that it fits: the
+        meaning of a stored value, or a number in the range of the layer. A layer that the place
+        does not name is missing. `layers` are those of the card."""
+        fits = (
+            (entry, found)
+            for entry, (_, pattern) in zip(self.tree, self.patterns, strict=True)
+            if (found := pattern.fullmatch(path)) is not None
+        )
+        entry, found = next(fits, (None, None))
+        if entry is None or found is None or entry.labels is None:
+            return {}
+        out: dict[str, Any] = {}
+        for name, text in found.groupdict().items():
+            if (layer := layers.get(name)) is None:
+                continue
+            if layer.values is not None:
+                if text not in layer.values:
+                    raise ValueError(f"{path}: {name} is {text!r}, the card has {[*layer.values]}")
+                out[name] = layer.values[text]
+            elif layer.range is not None:
+                low, high = layer.range
+                if not text.isdigit() or not low <= int(text) <= high:
+                    raise ValueError(f"{path}: {name} is {text!r}, the card has {low} to {high}")
+                out[name] = int(text)
+            else:
+                out[name] = text
+        return out
+
     def folder_of(self, path: Path) -> Path | None:
         """The folder of the copy that a file would belong to, by its last names."""
         for count, pattern in self.patterns:

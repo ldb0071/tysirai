@@ -55,7 +55,8 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, model_validator
 
 from tysirai.catalog.names import Names
-from tysirai.catalog.source import core_root
+from tysirai.catalog.protocols import ProtocolFileError, ProtocolSource, find_protocol, test_sets
+from tysirai.catalog.source import core_root, current, revision
 from tysirai.catalog.tiers import CatalogError, find_card
 from tysirai.core.schema import load_yaml
 from tysirai.eval.metrics.card import MetricCard, card_for, in_family
@@ -124,6 +125,8 @@ ADDED_FIELDS = (
 """Fields added after `protocol/1` (tysirai 0.0.5); a new field joins this list, so that the
 identity of a protocol that does not use it does not change (`Protocol.identity`)."""
 _NAME = re.compile(r"[a-z0-9_]+/[a-z0-9_-]+")
+_DATASET_NAME = re.compile(r"[A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*/[a-z0-9_-]+")
+"""A protocol of the `protocols.yaml` of a dataset: `org/dataset/age`."""
 MULTILABEL_METRIC = re.compile(r"^(auroc|ece|brier)_[a-z0-9_]+$")
 
 
@@ -410,7 +413,7 @@ class Protocol(_Strict):
     @model_validator(mode="after")
     def _check(self) -> Protocol:
         problems = []
-        if not _NAME.fullmatch(self.name):
+        if not (_NAME.fullmatch(self.name) or _DATASET_NAME.fullmatch(self.name)):
             problems.append(f"name: expected '<pack>/<name>', got {self.name!r}")
         try:
             check_version(self.version)
@@ -725,7 +728,7 @@ class Protocol(_Strict):
                 problems.append(f"{entry.name}: {exc}")
                 continue
             for split in entry.splits:
-                if split not in card.splits:
+                if card.files is None and split not in card.splits:  # else `_of_dataset` checked
                     problems.append(f"{entry.name}: {card.name} has no split {split!r}")
             if entry.benchmark is not None:
                 problems.extend(f"{entry.name}: {p}" for p in _benchmark_problems(entry))
@@ -1088,13 +1091,99 @@ def scored_by(dataset: str, split: str) -> list[str]:
     return found
 
 
+def _dataset_protocol(name: str, catalogs: list[Path] | None) -> Protocol:
+    from tysirai.catalog.tiers import CatalogError, catalog_dirs, core_catalog, list_cards
+
+    try:
+        if name.count("/") == 2:  # the dataset is named, so only its card is read
+            found = find_card(name.rpartition("/")[0], catalogs)
+            cards = {found.card.name: found}
+        else:
+            cards = list_cards(catalog_dirs(catalogs))
+        source = find_protocol(name, cards)
+        if source is None:
+            raise ProtocolError([f"protocol {name} not found"])
+        protocol = _of_dataset(source)
+    except (CatalogError, ProtocolFileError) as exc:
+        raise ProtocolError([str(exc)]) from None
+    core = source.found.catalog == core_catalog()
+    protocol._catalog = current()[1] if core else "local folder"
+    protocol._catalog_revision = revision(protocol._catalog)
+    return protocol
+
+
+_ENTRY_FIELDS = {
+    "title", "task", "status", "old_names", "data", "inputs", "target", "target_std", "prediction",
+    "preprocessing", "clip", "classes", "metrics", "primary", "score", "notes",
+}  # fmt: skip
+
+
+def _of_dataset(source: ProtocolSource) -> Protocol:
+    """The protocol of an entry of the `protocols.yaml` of a dataset."""
+    entry, card = dict(source.entry), source.found.card
+    ref = source.name
+    problems = [f"unknown field {key!r}" for key in sorted(set(entry) - _ENTRY_FIELDS)]
+    sets = test_sets(source)
+    if entry.pop("data").get("missing", "error") != "error":
+        problems.append("data.missing: only error is supported yet")
+    score = dict(entry.pop("score", None) or {})
+    if score.pop("folds", "mean") != "mean":
+        problems.append("score.folds: only mean is supported yet")
+    groups, by = score.pop("age_groups", None) or [], score.pop("by", None) or []
+    problems += [f"score: unknown field {key!r}" for key in sorted(score)]
+    inputs, prefix = dict(entry.pop("inputs", None) or {}), None
+    made = {key: name for key, name in inputs.items() if name in source.fields}
+    if len(made) > 1:
+        problems.append("inputs: only one field made from another one is supported yet")
+    for key, name in made.items():
+        about = dict(source.fields[name])
+        inputs[key] = about.pop("from", "")
+        about.pop("when", None)  # the prefix cache keeps its outputs
+        prefix = about
+    if problems:
+        raise ProtocolError(problems, ref)
+    for key in ("status", "old_names"):
+        entry.pop(key, None)
+    name, _, version = ref.rpartition("@")
+    protocol = Protocol.parse(
+        {
+            **entry,
+            "protocol": PROTOCOL_SCHEMA,
+            "name": name,
+            "version": version,
+            "inputs": inputs,
+            "prefix": prefix,
+            "age_groups": groups,
+            "by_layers": by,
+            "groups": {"test": {"title": "Test sets"}},
+            "datasets": [
+                {"name": key, "dataset": f"{card.name}@{card.version}", "split": splits,
+                 "group": "test"}
+                for key, splits in sets.items()
+            ],
+        },
+        ref,
+    )  # fmt: skip
+    protocol._folder = source.found.catalog / card.short_name
+    if protocol.prefix is not None and not (protocol._folder / protocol.prefix.graph).is_file():
+        # the graph is shared by the protocols of several datasets, so it is in the core catalog
+        shared = sorted((core_root() / "protocols").glob(f"*/{protocol.prefix.graph}"))
+        if len(shared) != 1:
+            raise ProtocolError([f"{len(shared)} files {protocol.prefix.graph} found"], ref)
+        protocol._folder = shared[0].parents[len(Path(protocol.prefix.graph).parts) - 1]
+    return protocol
+
+
 def load_protocol(name: str, catalogs: list[Path] | None = None) -> Protocol:
     """Load `<pack>/<name>@<version>`, for example `str/benchmark@v1`.
 
     The protocol is searched like a dataset card: in `catalogs`, then in the catalogs of the
-    configuration (`protocols/` of each), then in the core catalog.
+    configuration (`protocols/` of each), then in the core catalog. A protocol of one dataset,
+    `org/dataset/age@v2` (or `age@v2` when one dataset has it), is in the `protocols.yaml` beside
+    its card.
     """
-    from tysirai.catalog.source import current, revision
+    if name.count("/") != 1:
+        return _dataset_protocol(name, catalogs)
     from tysirai.catalog.tiers import catalog_dirs
 
     for root in catalog_dirs(catalogs, core=False):

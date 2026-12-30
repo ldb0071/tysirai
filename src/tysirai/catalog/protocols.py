@@ -5,9 +5,9 @@ can extend another one: groups are merged, `null` removes a value, and `old_name
 inherited. The data of an entry are splits of the card, or the test parts of a benchmark file
 (`benchmark/2`), which divides the samples in a way that is not of the authors.
 
-This module reads which files a protocol needs, for `tysirai data scan --protocol`.
-shortcut: only the data of an entry are checked here; the evaluator checks the other fields when
-it reads these protocols.
+This module finds a protocol and the files that it needs; `tysirai.eval.protocol` makes the
+protocol of an evaluation from it. The test part of a fold has a name that is used like that of a
+split: `age/utkface-5splits@v2#0`.
 
 Built on: pydantic, PyYAML.
 """
@@ -15,6 +15,7 @@ Built on: pydantic, PyYAML.
 from __future__ import annotations
 
 import hashlib
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -27,7 +28,15 @@ from tysirai.catalog.tiers import Found
 from tysirai.core.schema import load_yaml
 from tysirai.hosts.integrity import IntegrityError, check_relative
 
-__all__ = ["PROTOCOLS_FILE", "ProtocolFileError", "find_protocol", "needed"]
+__all__ = [
+    "PROTOCOLS_FILE",
+    "ProtocolFileError",
+    "ProtocolSource",
+    "find_protocol",
+    "fold_codes",
+    "needed",
+    "test_sets",
+]
 
 PROTOCOLS_FILE = "protocols.yaml"
 
@@ -82,6 +91,18 @@ class PartsBenchmark(_Strict):
     notes: list[Line] = Field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class ProtocolSource:
+    """One entry of a `protocols.yaml`, with what it extends."""
+
+    found: Found
+    name: str
+    """The full name, `org/dataset/age@v2`."""
+    entry: dict[str, Any]
+    fields: dict[str, Any]
+    """The fields made from other fields, which every entry of the file can use."""
+
+
 def _yaml(path: Path) -> dict[str, Any]:
     try:
         data = load_yaml(path.read_text(encoding="utf-8"))
@@ -115,8 +136,8 @@ def _entry(entries: dict[str, Any], name: str, path: Path, seen: tuple[str, ...]
     return _merged(inherited, own)
 
 
-def find_protocol(name: str, cards: dict[str, Found]) -> tuple[Found, str, dict[str, Any]] | None:
-    """The card, the full name and the entry of `org/dataset/age@v2`, or of `age@v2` when one
+def find_protocol(name: str, cards: dict[str, Found]) -> ProtocolSource | None:
+    """The protocol `org/dataset/age@v2`, or of `age@v2` when one
     dataset has it. None when no `protocols.yaml` has the name."""
     dataset, _, short = name.rpartition("/")
     hits = []
@@ -134,35 +155,62 @@ def find_protocol(name: str, cards: dict[str, Found]) -> tuple[Found, str, dict[
             )
         entries = {key: value for key, value in data.items() if "@" in key}
         if short in entries:
-            hits.append((found, f"{card.name}/{short}", _entry(entries, short, path, ())))
+            entry = _entry(entries, short, path, ())
+            fields = data.get("fields") or {}
+            hits.append(ProtocolSource(found, f"{card.name}/{short}", entry, fields))
         elif dataset:
             raise ProtocolFileError(f"{card.name} has no protocol {short!r}; it has {[*entries]}")
     if len(hits) > 1:
-        raise ProtocolFileError(f"{name}: several datasets have it: {[full for _, full, _ in hits]}")
+        raise ProtocolFileError(f"{name}: several datasets have it: {[h.name for h in hits]}")
     return hits[0] if hits else None
 
 
-def needed(found: Found, name: str, entry: dict[str, Any]) -> dict[str, frozenset[str]]:
-    """The codes of the files of each test set of a protocol."""
-    card = found.card
-    assert card.listed is not None
+def test_sets(source: ProtocolSource) -> dict[str, list[str]]:
+    """The test sets of a protocol, each with the splits or the fold of a benchmark it reads."""
+    name, card = source.name, source.found.card
     try:
-        data = Data.model_validate(entry.get("data"))
+        data = Data.model_validate(source.entry.get("data"))
     except ValidationError as exc:
         raise ProtocolFileError(f"{name}: data: {exc}") from None
     if (data.split is None) == (data.benchmark is None):
         raise ProtocolFileError(f"{name}: data: give either split or benchmark")
     if data.benchmark is None:
         splits = [data.split] if isinstance(data.split, str) else list(data.split or [])
-        if unknown := [s for s in splits if s not in card.listed.splits]:
+        if unknown := [s for s in splits if s not in card.splits]:
             raise ProtocolFileError(f"{name}: {card.name} has no split {unknown}")
-        return {"+".join(splits): frozenset().union(*(card.listed.splits[s] for s in splits))}
-    folds = _folds(found, data.benchmark)
+        return {"-".join(splits): splits}
+    count = len(_folds(source.found, data.benchmark))
     if data.fold == "each":
-        return {f"fold {i}": codes for i, codes in enumerate(folds)}
-    if data.fold is None or not 0 <= data.fold < len(folds):
-        raise ProtocolFileError(f"{name}: data: fold is each, or 0 to {len(folds) - 1}")
-    return {f"fold {data.fold}": folds[data.fold]}
+        return {f"fold{i}": [f"{data.benchmark}#{i}"] for i in range(count)}
+    if data.fold is None or not 0 <= data.fold < count:
+        raise ProtocolFileError(f"{name}: data: fold is each, or 0 to {count - 1}")
+    return {f"fold{data.fold}": [f"{data.benchmark}#{data.fold}"]}
+
+
+def needed(source: ProtocolSource) -> dict[str, frozenset[str]]:
+    """The codes of the files of each test set of a protocol."""
+    return {
+        name: frozenset().union(*(fold_codes(source.found, split) for split in splits))
+        for name, splits in test_sets(source).items()
+    }
+
+
+def fold_codes(found: Found, split: str) -> frozenset[str]:
+    """The codes of the files of a split of a card of the format 3, or of the test part of a fold
+    of a benchmark (`age/utkface-5splits@v2#0`)."""
+    assert found.card.listed is not None
+    if split in found.card.listed.splits:
+        return found.card.listed.splits[split]
+    ref, _, fold = split.partition("#")
+    if "@" not in ref or not fold.isdigit():
+        raise ProtocolFileError(
+            f"{found.card.name}@{found.card.version} has no split {split!r}; it has "
+            f"{sorted(found.card.splits)}"
+        )
+    folds = _folds(found, ref)
+    if int(fold) >= len(folds):
+        raise ProtocolFileError(f"{ref} has no fold {fold}; it has {len(folds)}")
+    return folds[int(fold)]
 
 
 def _folds(found: Found, ref: str) -> list[frozenset[str]]:

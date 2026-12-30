@@ -17,7 +17,8 @@ from tysirai.catalog.cards import DatasetCard
 from tysirai.catalog.listed import file_code, name_pattern
 from tysirai.catalog.scanner import Registry, damaged, scan
 from tysirai.cli.main import app
-from tysirai.data.loaders import DataNotFoundError, resolve_split
+from tysirai.data.loaders import DataNotFoundError, load_dataset, resolve_split
+from tysirai.eval.protocol import ProtocolError, load_protocol
 from tysirai.models.cards import CardError
 from tysirai.service import UsageError
 
@@ -53,7 +54,9 @@ def make_card(catalog: Path, names: str = "hidden", **change: Any) -> Path:
         {
             "files": "files/1",
             "card": "lab/Toy@v2",
-            "tree": [{"path": "part{n}/{age}_{gender}_*", "field": "image"}],
+            "tree": [
+                {"path": "part{n}/{age}_{gender}_*", "field": "image", "labels": "in the name"}
+            ],
         },
     )
     files = {"format": "image-folder", "list": "manifests/release.tsv.gz", "names": names}
@@ -186,8 +189,8 @@ def test_the_files_of_a_protocol(catalog: Path, tmp_path: Path) -> None:
     (copy,) = result["copies"]
     assert result["protocol"] == "lab/Toy/age@v1"
     assert copy["tests"] == {
-        "fold 0": {"needed": 2, "found": 2},
-        "fold 1": {"needed": 1, "found": 1},  # one of two is excluded
+        "fold0": {"needed": 2, "found": 2},
+        "fold1": {"needed": 1, "found": 1},  # one of two is excluded
     }
     assert copy["ready"]
     assert not (tmp_path / "home/data.json").exists()  # nothing is recorded
@@ -197,7 +200,7 @@ def test_the_files_of_a_protocol(catalog: Path, tmp_path: Path) -> None:
     (copy,) = service.data_scan([data], protocol="lab/Toy/age@v1")["copies"]
     assert (copy["ready"], copy["missing"]) == (False, [code(paths[0])])
     (copy,) = service.data_scan([data], protocol="age@v2")["copies"]
-    assert (copy["ready"], copy["tests"]) == (True, {"fold 1": {"needed": 1, "found": 1}})
+    assert (copy["ready"], copy["tests"]) == (True, {"fold1": {"needed": 1, "found": 1}})
 
     run = CliRunner().invoke(app, ["data", "scan", str(data), "--protocol", "whole@v1", "--json"])
     assert run.exit_code == 1
@@ -250,7 +253,76 @@ def test_a_changed_file_beside_the_card_is_refused(catalog: Path) -> None:
         DatasetCard.load(catalog / "Toy")
 
 
-def test_the_data_cannot_be_loaded_yet(catalog: Path, tmp_path: Path) -> None:
+def test_the_labels_are_read_from_the_names(catalog: Path, tmp_path: Path) -> None:
     service.data_scan([tmp_path / "data"])
-    with pytest.raises(DataNotFoundError, match="not loaded yet"):
-        resolve_split("lab/Toy@v2", "all")
+    source = resolve_split("lab/Toy@v2", "all")
+    assert (source.size, list(source.files)) == (6, sorted(FILES))
+    assert source.card.model_dump() == DatasetCard.load(catalog / "Toy").model_dump()
+    assert "20_0_x0" not in source.card.to_yaml()  # the names of the user stay out of the card
+    listed, layers = source.card.listed, source.card.layers
+    assert listed is not None
+    assert listed.labels("part2/21_1_x1.jpg", layers) == {"age": 21, "gender": "b"}
+    for wrong in ("part1/20_7_x.jpg", "part1/200_1_x.jpg"):
+        with pytest.raises(ValueError, match="the card has"):
+            listed.labels(wrong, layers)
+
+
+def test_a_fold_needs_only_its_files(catalog: Path, tmp_path: Path) -> None:
+    paths = list(FILES)
+    (tmp_path / "data/toy" / paths[5]).unlink()  # in no test set
+    (tmp_path / "data/toy" / paths[0]).unlink()  # in fold 0
+    service.data_scan([tmp_path / "data"])
+    source = resolve_split("lab/Toy@v2", "age/toy@v1#1")
+    assert (source.size, list(source.files)) == (1, [paths[3]])
+    with pytest.raises(DataNotFoundError, match="1 of 2"):
+        resolve_split("lab/Toy@v2", "age/toy@v1#0")
+    for absent in ("train", "age/toy@v1#7", "age/toy@v9#0"):
+        with pytest.raises(DataNotFoundError, match=r"no split|no fold|not found"):
+            resolve_split("lab/Toy@v2", absent)
+
+
+def test_load_dataset(catalog: Path, tmp_path: Path) -> None:
+    pytest.importorskip("datasets")
+    service.data_scan([tmp_path / "data"])
+    data = load_dataset("lab/Toy@v2", split="all").select_columns(["sample_id", "age", "gender"])
+    assert data[0] == {"sample_id": "part1/20_0_x0.jpg", "age": 20, "gender": "a"}
+    assert len(data) == 6
+
+
+def test_the_protocol_of_an_evaluation(catalog: Path) -> None:
+    file = catalog / "Toy/protocols.yaml"
+    data = yaml.safe_load(file.read_text(encoding="utf-8"))
+    face = {"from": "image", "graph": "face.json", "output": "faces", "when": "once"}
+    entry = {
+        "title": "Age",
+        "task": "facial-age-estimation",
+        "inputs": {"images": "face"},
+        "target": "age",
+        "prediction": "age:years",
+        "preprocessing": "none",
+        "metrics": ["mae"],
+        "primary": "mae",
+        "score": {"folds": "mean", "by": ["gender"], "age_groups": [0, 20]},
+    }
+    data["age@v1"] |= entry
+    data["photo@v1"] = {"extends": "age@v1", "inputs": {"images": "image"}}
+    data["odd@v1"] = {"extends": "age@v1", "colour": "red"}
+    write(file, data | {"fields": {"face": face}})
+    write(catalog / "Toy/face.json", "{}")
+
+    protocol = load_protocol("age@v1")
+    assert protocol.ref == "lab/Toy/age@v1"
+    assert protocol.identity() == load_protocol(protocol.ref).identity()
+    assert protocol.inputs == {"images": "image"}
+    assert protocol.prefix_path() == catalog / "Toy/face.json"
+    assert (protocol.by_layers, protocol.age_groups) == (["gender"], [0, 20])
+    assert [(d.name, d.splits) for d in protocol.datasets] == [
+        ("fold0", ["age/toy@v1#0"]),
+        ("fold1", ["age/toy@v1#1"]),
+    ]
+    assert protocol.check_datasets() == []
+    assert load_protocol("photo@v1").prefix is None
+    with pytest.raises(ProtocolError, match="unknown field 'colour'"):
+        load_protocol("odd@v1")
+    with pytest.raises(ProtocolError, match="not found"):
+        load_protocol("absent@v1")

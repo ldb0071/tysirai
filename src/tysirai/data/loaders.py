@@ -37,8 +37,10 @@ from string import Formatter
 from typing import Any
 
 from tysirai.catalog.cards import DatasetCard
-from tysirai.catalog.scanner import Copy, Registry, verify_split
-from tysirai.catalog.tiers import find_card
+from tysirai.catalog.listed import file_code
+from tysirai.catalog.protocols import ProtocolFileError, fold_codes
+from tysirai.catalog.scanner import LISTED, Copy, Registry, verify_split
+from tysirai.catalog.tiers import Found, find_card
 
 __all__ = [
     "DataNotFoundError",
@@ -158,6 +160,13 @@ class SplitSource:
     needs: frozenset[str] = frozenset()
     """The media and layers that will be read: `read_split` refuses a missing array or scan."""
 
+    @property
+    def size(self) -> int:
+        """The number of samples: the size in the card, or of a fold of a benchmark, which is of
+        a folder of images, the number of its files."""
+        known = self.card.splits.get(self.split)
+        return len(self.files) if known is None else known.size
+
 
 def resolve_split(
     name: str,
@@ -193,6 +202,11 @@ def resolve_split(
             DeprecatedDatasetWarning,
             stacklevel=stacklevel + 1,
         )
+    needed = set(needs)
+    if card.files is not None:
+        return _resolve_listed(
+            found, split, registry if registry is not None else Registry(), frozenset(needed)
+        )
     if split not in card.splits:
         known = sorted(card.splits)
         raise DataNotFoundError(
@@ -212,12 +226,6 @@ def resolve_split(
                 else ""
             )
         )
-    if card.files is not None:
-        raise DataNotFoundError(
-            f"{card.name}@{card.version} is a card of the format 3, which can be scanned and not "
-            "loaded yet"
-        )
-    needed = set(needs)
     fits = [c for c in copies if needed.isdisjoint(card.variants[c.variant].without)]
     if not fits:
         lacks = {
@@ -236,6 +244,37 @@ def resolve_split(
         card, copy, split, {rel: variant.files[rel] for rel in variant.splits[split]},
         frozenset(needed),
     )  # fmt: skip
+
+
+def _resolve_listed(
+    found: Found, split: str, registry: Registry, needs: frozenset[str]
+) -> SplitSource:
+    """A split of a card of the format 3, or a fold of a benchmark. The copy needs only the files
+    that are read, so a copy with a part of the release is enough for some folds."""
+    card = found.card
+    assert card.files is not None and card.listed is not None
+    ref = f"{card.name}@{card.version}"
+    if card.files.format != "image-folder":
+        raise DataNotFoundError(f"{ref}: format {card.files.format!r} cannot be read yet")
+    try:
+        want = fold_codes(found, split)
+    except ProtocolFileError as exc:
+        raise DataNotFoundError(str(exc)) from None
+    most = 0
+    for copy in registry.copies.values():
+        if (copy.name, copy.version, copy.variant) != (card.name, card.version, LISTED):
+            continue
+        have = {file_code(rel, r.sha256): (rel, r.sha256) for rel, r in copy.files.items()}
+        most = max(most, len(want & have.keys()))
+        if want <= have.keys() and Path(copy.root).is_dir():
+            files = dict(sorted(have[code] for code in want))
+            return SplitSource(
+                card.with_copy(LISTED, files, {split: list(files)}), copy, split, files, needs
+            )
+    raise DataNotFoundError(
+        f"no local copy of {ref} has all the files of {split!r} ({most} of {len(want)}). Obtain "
+        f"the data ({card.acquire.source}), then run: tysirai data scan FOLDER"
+    )
 
 
 def _row_ids(card: DatasetCard, split: str, rows: list[dict[str, Any]]) -> list[str]:
@@ -366,6 +405,11 @@ def _read_images(source: SplitSource, paths: list[Path]) -> Any:
                 f"{card.name}: the label reader {variant.labels!r} gives no labels for "
                 f"{len(missing)} files of split {split!r}, for example {missing[0]}"
             )
+    elif card.listed is not None:
+        try:
+            labels = {rel: card.listed.labels(rel, card.layers) for rel in rels}
+        except ValueError as exc:
+            raise DataNotFoundError(f"{card.name}: {exc}") from None
     columns: dict[str, list[Any]] = {
         "sample_id": [
             card.samples.id.format(split=split, row=i, path=r) for i, r in enumerate(rels)

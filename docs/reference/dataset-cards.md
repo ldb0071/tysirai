@@ -505,8 +505,8 @@ archives:
 ## 15. Cards of the format 3
 
 A card of the format `dataset-card/3` has only what the authors released, so a dataset with no
-official split has one split, and the splits of others are benchmark files. It can be scanned and
-not loaded yet, and no card of `tysirai/catalog` uses it.
+official split has one split, and the splits of others are benchmark files. It can be scanned,
+loaded and evaluated when its `format` is `image-folder`. No card of `tysirai/catalog` uses it yet.
 
 ```yaml
 card: dataset-card/3
@@ -541,6 +541,12 @@ sha256:                               # the files beside the card that belong to
    the path, a line break and the SHA-256 of the file.
 3. With hidden names, a scan cannot name a missing file. A file that is not in the list is
    reported as changed when files are missing, and as extra when none is.
-4. `protocols.yaml`, beside the card, has the protocols of the dataset. `tysirai data scan FOLDER
-   --protocol age@v2` checks only the files that one of them needs, and records nothing. The exit
-   code is 0 when one folder has all of them.
+4. With `labels: in the name`, a part of the name that is a layer of the card is its label: the
+   meaning in `values`, or a number in `range`. The first place of the tree that fits is used, and
+   a layer that it does not name is missing.
+5. `protocols.yaml`, beside the card, has the protocols of the dataset. `tysirai evaluate MODEL
+   --protocol org/dataset/age@v2` runs one. `tysirai data scan FOLDER --protocol age@v2` checks
+   only the files that it needs, and records nothing; the exit code is 0 when one folder has all.
+6. The test part of a fold of a benchmark is read like a split:
+   `load_dataset("org/dataset@v2", split="age/name-5splits@v1#0")`. A copy with only the files of
+   that fold is enough.

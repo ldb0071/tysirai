@@ -607,7 +607,7 @@ def _check_masks(entry: Any, srcs: list[SplitSource], masks: list[Any], registry
     start = 0
     for src in srcs:
         root = Path(src.copy.root).resolve()
-        size = src.card.splits[src.split].size
+        size = src.size
         rels = []
         for mask in masks[start : start + size]:
             path = Path(str(mask)).resolve()
@@ -1795,7 +1795,7 @@ def _combine_shards(
     root = work / "shards"
     sizes = {}
     for entry, srcs in sources:
-        size = sum(src.card.splits[src.split].size for src in srcs)  # checked when read
+        size = sum(src.size for src in srcs)  # checked when read
         sizes[entry.name] = size if limit is None else min(limit, size)
     full = [work / "predictions" / f"{name}.jsonl" for name in sizes]
     if all(f.is_file() for f in full) and all(
@@ -1984,7 +1984,7 @@ def _read_all(srcs: list[SplitSource], registry: Registry) -> Any:
     size its card states."""
     parts = [read_split(src, registry) for src in srcs]
     for src, part in zip(srcs, parts, strict=True):
-        size = src.card.splits[src.split].size
+        size = src.size
         if len(part) != size:
             raise EvaluationError(
                 f"{src.card.name} split {src.split!r} has {len(part)} samples; "

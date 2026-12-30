@@ -34,7 +34,7 @@ import uuid
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Self
 
 import yaml
 from pydantic import (
@@ -655,6 +655,8 @@ class DatasetCard(_Strict):
         for name in ("files", "sha256"):  # the hash of a card is in the id of every run
             if not data.get(name):
                 data.pop(name, None)
+        if self.files is not None:  # `with_copy` puts the names of the user's files there
+            data.pop("variants", None)
         return data
 
     @model_validator(mode="after")
@@ -757,6 +759,16 @@ class DatasetCard(_Strict):
         """The tree and the list of a card of the format 3, read by `load`."""
         return self._listed
 
+    def with_copy(self, key: str, files: dict[str, str], splits: dict[str, list[str]]) -> Self:
+        """This card of the format 3 with the files found on the disk (path to SHA-256) as its
+        variant `key`, so they are read like those of any card."""
+        assert self.files is not None
+        fields = [*self.samples.media, *self.layers]
+        variant = Variant(
+            format=self.files.format, columns={f: f for f in fields}, files=files, splits=splits
+        )
+        return self.model_copy(update={"variants": {key: variant}})
+
     @property
     def overlap_reports(self) -> list[Path]:
         """The files of `overlaps` beside the card, read by the leak check of an evaluation."""
@@ -772,7 +784,7 @@ class DatasetCard(_Strict):
         data = self.model_dump(mode="json", exclude_none=True)
         if not data["notes"]:
             del data["notes"]
-        for variant in data["variants"].values():
+        for variant in data.get("variants", {}).values():
             if "manifest" in variant:  # the manifest holds them
                 del variant["files"], variant["splits"]
         return yaml.safe_dump(data, sort_keys=False, allow_unicode=True, width=100)
