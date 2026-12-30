@@ -341,12 +341,12 @@ def test_a_disk_that_gets_full_does_not_stop_the_run(
     def full(path: Path, mode: str, opener: Any) -> io.BufferedWriter:
         return io.BufferedWriter(FullDisk(path, mode, opener=opener))
 
-    monkeypatch.setattr(FullDisk, "room", room)
-    monkeypatch.setattr(trainer, "open", full, raising=False)
-    _, said = _run(_recipe(tmp_path), tmp_path / "full")
+    with monkeypatch.context() as patch:
+        patch.setattr(FullDisk, "room", room)
+        patch.setattr(trainer, "open", full, raising=False)
+        _, said = _run(_recipe(tmp_path), tmp_path / "full")
     assert said == ["feature cache: off, it cannot be written (No space left on device)"]
     assert {p.suffix for p in cache.iterdir()} <= {".lock"}  # closed: Windows can delete it
-    monkeypatch.undo()
     _run(_recipe(tmp_path, freeze_cache="off"), tmp_path / "off")
     assert _losses(tmp_path / "full") == _losses(tmp_path / "off")
 
