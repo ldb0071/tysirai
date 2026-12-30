@@ -28,7 +28,8 @@ output folder holds:
    logs into it (`tysirai.hosts.mlflow_tracker`).
 
 10. `graph.json`: the graph, written when the run starts, so its checkpoints can be evaluated
-   (`tysirai.train.progress`).
+   (`tysirai.train.progress`). With an `objective`, also `generation.json`, as in `model/`, so
+   they can be sampled (`tysirai.sampling`).
 
 With `seeds`, each seed runs into its own folder `seed-<seed>/`, as a recipe with that `seed`.
 
@@ -81,7 +82,9 @@ from tysirai.core.model import GraphModel, UntrustedCodeError, untrusted_types
 from tysirai.core.schema.graph import load_document, parse_raw
 from tysirai.data.arrays import ArrayError, read_array
 from tysirai.data.images import rgb
+from tysirai.devices import set_rng_states
 from tysirai.files import replace
+from tysirai.sampling import GENERATION
 from tysirai.signals import kept as kept_signals
 from tysirai.train import attempts, checkpoint
 from tysirai.train.losses import (
@@ -437,6 +440,23 @@ def _train(
             base_file.write_text(base + "\n", encoding="utf-8")
     if fsdp:
         _rnn_without_cudnn(inner)
+    sampled_as = None  # `generation.json`: a sampler reads it for the checkpoints and the model
+    if main and recipe.objective is not None:
+        generation = out / GENERATION
+        if not (restoring and generation.is_file()):
+
+            def first_row() -> Any:
+                few = rows[[0]][recipe.data.media]
+                images = _images(few, recipe, inner, input_name, array=array)
+                return _to(images, accelerator.device)
+
+            record = _generation_record(
+                accelerator.unwrap_model(model), first_row, accelerator.device
+            )
+            part = generation.with_name(generation.name + ".tmp")
+            part.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+            replace(part, generation)
+        sampled_as = generation.read_bytes()
 
     step = 0
     log, val_log = out / "log.jsonl", out / "val.jsonl"
@@ -759,12 +779,8 @@ def _train(
         folder = _finish(
             out, inner, recipe, accelerator.device, blob, total, outside, selected, groups
         )
-        if recipe.objective is not None:
-            few = _to(
-                _images(rows[[0]][recipe.data.media], recipe, inner, input_name, array=array),
-                accelerator.device,
-            )
-            _record_generation(folder, _Noisy(inner, recipe), few)
+        if sampled_as is not None:
+            (folder / GENERATION).write_bytes(sampled_as)
         if not (out / "data-in-code").exists():
             _record_training(folder, recipe, out, inner)
         accelerator.wait_for_everyone()
@@ -2133,19 +2149,25 @@ def restore_error(model: GraphModel, recipe: Recipe, images: Any) -> float:
     return error / max(float(data.std()), 1e-3 * size, 1e-6)
 
 
-def _record_generation(folder: Path, noisy: _Noisy, images: Any) -> None:
-    """Write `generation.json` beside the model: what a sampler must know of its training."""
+def _generation_record(noisy: _Noisy, read: Callable[[], Any], device: Any) -> dict[str, Any]:
+    """The content of `generation.json`: what a sampler must know of the training. `read` gives
+    one row, which the training does not count: it moves no random state and no statistics. The
+    model is left in eval mode."""
+    states = checkpoint.process_rng(device)
+    noisy.eval()
+    shape = list(noisy.clean(read()).shape[1:])
+    torch.set_rng_state(states["rng"])
+    set_rng_states(states["device_rng"])
     o = noisy.spec
     record = {
         "schema": "generation/1",
         "objective": o.model_dump(mode="json"),
         "times": getattr(noisy.objective, "times", None),
-        "shape": list(noisy.clean(images).shape[1:]),
+        "shape": shape,
     }
     if o.type == "ddpm" and noisy.objective.betas is not None:
         record["beta_start"], record["beta_end"] = noisy.objective.betas
-    text = json.dumps(record, indent=2) + "\n"
-    (folder / "generation.json").write_text(text, encoding="utf-8")
+    return record
 
 
 def _record_training(folder: Path, recipe: Recipe, out: Path, model: GraphModel) -> None:

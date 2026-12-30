@@ -1366,7 +1366,9 @@ def run_identity(
     }
     if protocol.generation is not None:
         if model.generation is None:
-            raise EvaluationError("the model is not generative: it has no generation.json")
+            from tysirai.sampling import not_generative
+
+            raise EvaluationError(not_generative(model))
         identity["generation"] = canonical_hash(model.generation)  # not in the graph or weights
     return identity, prefix_doc
 

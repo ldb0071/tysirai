@@ -244,7 +244,7 @@ outputs: {velocity: "net:velocity", sample: "restore:images"}
 5. **Draws.** The time and the noise of a row depend on the seed, the epoch and the row number only. They do not depend on `device_batch_size`, the number of processes or a resume.
 6. **Validation.** The score of the validation rows is their mean `loss`, with the same draws after every epoch, so `select: {metric: loss}` compares the epochs on one task. A lower loss does not always mean better samples.
 7. **Check.** `--check` runs `prepare`, then `restore`, on one row, and fails when the result is more than 10 % of the deviation of the data away from it.
-8. **`generation.json`** in the saved model has the objective, the times of the data and of the noise, and the shape of a sample in the space of the model. For `ddpm` with the `linear` schedule it also has `beta_start` and `beta_end`; for a model without them the sampler takes 0.0001 and 0.02, which every number of steps had before they were written.
+8. **`generation.json`**, in the saved model and, from the start of the training, in the run folder, has the objective, the times of the data and of the noise, and the shape of a sample in the space of the model. For `ddpm` with the `linear` schedule it also has `beta_start` and `beta_end`; for a model without them the sampler takes 0.0001 and 0.02, which every number of steps had before they were written.
 9. **Own objectives.** A package adds one with an entry point of the group `tysirai.objectives`: a function or class that takes the settings and returns `(run, batch, draws) -> loss`, where `run(x, t)` runs the network and `draws` holds one random generator per row. `train.json` records the package in `plugins`.
 
 Not yet: FSDP2 and a condition (a class, a text). The moving average of the weights is in Section 1.11. The outputs of frozen nodes are not cached with an objective.
@@ -258,12 +258,20 @@ tysirai sample file://runs/flow/model --n 1000 --first-seed 0 --steps 50 --out r
 1. **Seeds.** Sample `i` uses the seed `first-seed + i` for its first noise and for the noise of every step. Two models are so compared from the same noise. On the CPU with the same versions, shards and a resume give the same samples, and another `--batch-size` gives them up to rounding. On a GPU they are close, not equal.
 2. **Solvers.** `euler` for `flow_matching`, `ancestral` for `ddpm`, both of diffusers (extra `generate`). The one that fits is the default. The `--steps` times are evenly spaced from the noise to the data. The predicted data are not clipped, unlike the default of diffusers, since the data need not be in [-1, 1].
 3. **Files.** The folder has parts of 128 samples, `part-<K>.arrow`, with the columns `seed` and `sample`: a PNG image when the graph input is an image and `restore` gives it back (rounded, and cut to 0 to 255), else a float32 array. `tysirai.sampling.load_samples(folder)` reads a complete folder as one dataset.
-4. **`sample.json`** (`sample/1`) has the model, the hashes of its graph and weights, the arguments changed at load (`overrides`), the content of `generation.json`, the solver, the steps, the seeds and the precision. `made_by` has the parts of each call, with the device, the batch size, the code and the environment.
+4. **`sample.json`** (`sample/1`) has the model, the hashes of its graph and weights, the arguments changed at load (`overrides`), the content of `generation.json`, the solver, the steps, the seeds and the precision; for a training checkpoint also its step (`checkpoint`). `made_by` has the parts of each call, with the device, the batch size, the code and the environment.
 5. **Long runs.** `--resume` keeps the finished parts. `--shard I/N`, one per GPU, writes its parts into the same folder; the folder is complete when all shards are done. Another model or other settings in the same folder are refused.
 6. **Half precision.** `--precision fp16` or `bf16` runs the network under `torch.autocast`, which is faster on most GPUs. The noise, the solver and `restore` stay in float32. The samples are close to those of full precision, not equal. `sample.json` records it (`precision.autocast`), and a folder has samples of one precision only. `fp16` needs a GPU. The default, `no`, runs the network in the dtype of its weights.
 7. **Python.** `tysirai.sample("file://runs/flow/model", "runs/flow-samples", n=1000)`, with the options of the command as arguments.
 
-A training checkpoint has no `generation.json`, so only the final model is sampled. A protocol with a `generation` section scores the samples ([Protocols](../reference/protocols.md), Section 16).
+A training checkpoint is sampled in the same way, also while the training runs:
+
+```bash
+tysirai sample file://runs/flow/checkpoints/step-000010000 --n 64 --out runs/flow-at-10000
+```
+
+It reads `generation.json` of the run folder and writes nothing there. With `ema`, it samples the averaged weights, so without `select` the last checkpoint gives the samples of the final model. A run started by an older version has the file after its training is resumed or done.
+
+A protocol with a `generation` section scores the samples ([Protocols](../reference/protocols.md), Section 16).
 
 ### 1.10 Worker processes for the images
 
@@ -327,6 +335,7 @@ A recipe without `ema` trains as before. Tests: `tests/unit/test_trainer_ema.py`
 |---|---|
 | `recipe.json` | the recipe as it was run |
 | `graph.json` | the graph of the model, with the version of each node, written when the run starts; the checkpoints are read with it (Section 3.4) |
+| `generation.json` | with an `objective`, what a sampler needs (Section 1.8), written when the run starts; the checkpoints are sampled with it (Section 1.9) |
 | `log.jsonl` | one line per step: `step`, `loss`, `lr` |
 | `checkpoints/step-<N>/` | the weights (`model.safetensors`) and the state (`state.pt`: step, optimizer, schedule, random states, those of each process in a run on several; with `ema`, the averaged weights), read with `weights_only=True` |
 | `model/` | the trained model, a normal saved model: evaluate it as `file://<out>/model`. With an `objective`, also `generation.json` (Section 1.8) |
