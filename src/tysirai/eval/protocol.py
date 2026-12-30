@@ -44,9 +44,12 @@ Built on: pydantic, pyyaml.
 
 from __future__ import annotations
 
+import bisect
 import difflib
+import itertools
+import math
 import re
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -77,6 +80,7 @@ __all__ = [
     "DatasetEntry",
     "Detection",
     "Group",
+    "GroupsBy",
     "Multiclass",
     "Multilabel",
     "Normalization",
@@ -119,10 +123,13 @@ def pack_card(family: str, name: str) -> MetricCard | None:
 ADDED_FIELDS = (
     "target_std", "prefix", "clip", "age_groups", "classes", "detection", "verification",
     "binary", "multilabel", "vqa", "multiclass", "by_layers",
-    "generation",
+    "generation", "groups_by", "min_group",
 )  # fmt: skip
 """Fields added after `protocol/1` (tysirai 0.0.5); a new field joins this list, so that the
 identity of a protocol that does not use it does not change (`Protocol.identity`)."""
+GROUPED = ("text", "number", "binary", "multiclass", "multilabel")
+"""The families of metrics that take `groups_by`."""
+UNKNOWN_GROUP = "unknown"
 _NAME = re.compile(r"[a-z0-9_]+/[a-z0-9_-]+")
 MULTILABEL_METRIC = re.compile(r"^(auroc|ece|brier)_[a-z0-9_]+$")
 
@@ -254,6 +261,71 @@ class Vqa(_Strict):
     """Layer of the card with the kind of each question, for example `answer_type`."""
     values: dict[str, Literal["closed", "open"]] = Field(default_factory=dict)
     """Value of the layer to the kind, for example `{"CLOSED": "closed", "OPEN": "open"}`."""
+
+
+class GroupsBy(_Strict):
+    """A layer whose values split the samples into groups, each with its own scores
+    (`tysirai.eval.scorers`). A sample without a value is in the group `unknown`."""
+
+    layer: NonEmpty | Annotated[list[NonEmpty], Field(min_length=2)]
+    """Layer of the card, for example `hospital`, or several: `[hospital, sex]` gives a group for
+    each pair of values, named `north, F`."""
+    values: dict[str, NonEmpty] = Field(default_factory=dict)
+    """Value of the layer to the name shown, for example `{"F": "women", "M": "men"}`; values
+    with one name are one group."""
+    edges: list[float] = Field(default_factory=list)
+    """Edges of the groups of a layer of numbers, increasing: `[18, 65]` gives `<18`,
+    `18 to <65` and `>=65`."""
+
+    @model_validator(mode="after")
+    def _one_way(self) -> GroupsBy:
+        if len(set(self.layers)) != len(self.layers):
+            raise ValueError("a layer is repeated")
+        if self.values and self.edges:
+            raise ValueError("give values or edges, not both")
+        if len(self.layers) > 1 and (self.values or self.edges):
+            raise ValueError("values and edges are for one layer")
+        if self.edges != sorted(set(self.edges)) or not all(map(math.isfinite, self.edges)):
+            raise ValueError("the edges must increase")
+        return self
+
+    @property
+    def layers(self) -> list[str]:
+        return [self.layer] if isinstance(self.layer, str) else self.layer
+
+    @property
+    def key(self) -> str:
+        """Its name in the scores: `hospital`, or `hospital, sex`."""
+        return ", ".join(self.layers)
+
+    def group(self, values: Mapping[str, Any]) -> str:
+        """The group of a sample, from its layers. `ValueError` for a value that names none."""
+        return ", ".join(self._group(values.get(layer)) for layer in self.layers)
+
+    def _group(self, value: Any) -> str:
+        if value is None or value == "" or value != value:  # NaN: no value in a table of numbers
+            return UNKNOWN_GROUP
+        if not isinstance(value, str | int | float):
+            raise ValueError(f"a group is a text or a number, not {type(value).__name__}")
+        if not self.edges:
+            return self.values.get(str(value), str(value))
+        if isinstance(value, str | bool):
+            raise ValueError(f"edges need numbers, got {value!r}")
+        return self._ranges[bisect.bisect_right(self.edges, value)]
+
+    @property
+    def _ranges(self) -> list[str]:
+        shown = [str(int(e)) if e.is_integer() else str(e) for e in self.edges]
+        between = [f"{a} to <{b}" for a, b in itertools.pairwise(shown)]
+        return [f"<{shown[0]}", *between, f">={shown[-1]}"] if shown else []
+
+    def in_order(self, groups: Iterable[str]) -> list[str]:
+        """Each group once: by the edges, else in text order; `unknown` last."""
+        ranges = self._ranges
+        return sorted(
+            set(groups),
+            key=lambda g: (g == UNKNOWN_GROUP, ranges.index(g) if g in ranges else 0, g),
+        )
 
 
 class Features(_Strict):
@@ -403,6 +475,13 @@ class Protocol(_Strict):
     with two model inputs, the images and the questions."""
     generation: Generation | None = None
     """Metrics of generated sets: `frechet` and `mmd`."""
+    groups_by: list[GroupsBy] = Field(default_factory=list)
+    """Layers of the datasets whose values split the samples into groups (hospital, sex, age):
+    every metric is also given per group, with the worst group, the gap and the mean over the
+    groups of the primary metric. Text, numeric, binary, single-label and multi-label metrics."""
+    min_group: int = Field(default=100, ge=1)
+    """A group with fewer samples is reported, and left out of the worst group, the gap and the
+    mean: its score is mostly chance."""
     groups: dict[str, Group] = Field(min_length=1)
     datasets: list[DatasetEntry] = Field(min_length=1)
     notes: list[Line] = Field(default_factory=list)
@@ -455,6 +534,14 @@ class Protocol(_Strict):
             problems.append("by_layers: only for numeric metrics with mae")
         if len(set(self.by_layers)) != len(self.by_layers):
             problems.append("by_layers: a layer is repeated")
+        if self.groups_by and self.family not in GROUPED:
+            problems.append(f"groups_by: not for {self.family} metrics")
+        keys = [g.key for g in self.groups_by]
+        problems += [
+            f"groups_by: {k!r} is repeated" for k in sorted(set(keys)) if keys.count(k) > 1
+        ]
+        if "min_group" in self.model_fields_set and not self.groups_by:
+            problems.append("min_group: needs groups_by")
         if self.age_groups != sorted(set(self.age_groups)):
             problems.append("age_groups: the edges must increase")
         if self.classes != sorted(set(self.classes)):
@@ -607,8 +694,14 @@ class Protocol(_Strict):
         key = None if self.verification is None else self.verification.key
         kind = None if self.vqa is None else self.vqa.kind
         by = None if self.binary is None else self.binary.by
-        named = (self.target, self.target_std, *self.subsets, *self.by_layers, key, kind, by)
+        named = (self.target, self.target_std, *self.subsets, *self.by_layers, key, kind, by,
+                 *self.group_layers)  # fmt: skip
         return {layer for layer in named if layer}
+
+    @property
+    def group_layers(self) -> list[str]:
+        """The layers that name the groups of `groups_by`, each once."""
+        return list(dict.fromkeys(layer for g in self.groups_by for layer in g.layers))
 
     @property
     def core_metrics(self) -> list[str]:

@@ -6,8 +6,8 @@
 For each dataset of the protocol, the split is found in the local data registry, its files are
 checked against the card, and the model is run on batches of samples. The predictions are
 written per dataset (`predictions/<name>.jsonl`: `sample_id`, `prediction`, `label`; `found`
-with a prefix, `label_std` with `target_std`, `layers` with `by_layers`: the values of those
-layers of the sample), then scored by the protocol.
+with a prefix, `label_std` with `target_std`, `layers` with `by_layers` or `groups_by`: the
+values of those layers of the sample), then scored by the protocol.
 
 A protocol with a prefix graph (age: face detection and alignment) runs it on the images of
 each batch; its output feeds the model, and its `found` output marks the samples that are
@@ -85,7 +85,7 @@ from tysirai.eval.metrics.card import card_for
 from tysirai.eval.overlap_reports import Compared, Without, read_reports
 from tysirai.eval.prefix_cache import PrefixCache, prefix_key
 from tysirai.eval.protocol import Protocol, load_protocol
-from tysirai.eval.scorers import RecordFile, count_records, score_records
+from tysirai.eval.scorers import RecordFile, count_records, groups_problem, score_records
 from tysirai.files import replace
 from tysirai.nodes import oracle
 from tysirai.runs.plugins import changed, plugins
@@ -1553,6 +1553,11 @@ def _evaluate_into(
     cut: dict[str, int] = {}  # per dataset, the answers cut by their token limit
     sample_input: dict[str, Any] | None = None
     caches: dict[str, str] = {}
+    if protocol.groups_by:  # refused before any entry is scored
+        for entry, srcs in sources:
+            problem = groups_problem(protocol, srcs[0].card.layers, _read_all(srcs, registry))
+            if problem is not None:
+                raise EvaluationError(f"{entry.name}: {problem}")
     if oracle.oracles(model):  # refused before any entry is scored
         if protocol.family in _DATASET_RECORDS:
             raise EvaluationError(f"oracles are not supported in {protocol.family} protocols")
@@ -1691,6 +1696,9 @@ def _evaluate_into(
                         made, batch = _RECORDS[protocol.family](b)
                     for i in b.cut:
                         made[i]["cut"] = True
+                    for i, record in enumerate(made if protocol.groups_by else []):
+                        named = {layer: rows[layer][i] for layer in protocol.group_layers}
+                        record["layers"] = record.get("layers", {}) | named
                     _append_part(part, made)  # saved at once, also when the next batch fails
                     done += len(made)
                     progress.update(done)
