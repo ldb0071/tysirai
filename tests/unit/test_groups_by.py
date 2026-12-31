@@ -171,7 +171,8 @@ def test_a_group_whose_labels_cannot_be_scored_does_not_stop_the_run() -> None:
     found = scored(protocol("text", [{"layer": "hospital"}], min_group=2), rows)
     by = found["groups_by"]["hospital"]
     assert by["groups"]["west"]["word_accuracy"] is None
-    assert "removes every character" in by["groups"]["west"]["problem"]
+    problem = by["groups"]["west"]["problem"]  # published by a board: no label of the dataset
+    assert "removes every character" in problem and rows[20]["label"] not in problem
     assert by["left_out"] == ["west"] and by["worst"]["group"] in ("north", "south")
 
 
@@ -231,13 +232,17 @@ def test_values_with_a_comma_do_not_join_two_groups() -> None:
     one = both.group({"city": "Paris, North", "sex": "F"})
     assert one == '"Paris, North", F' != both.group({"city": "Paris", "sex": "North, F"})
     assert GroupsBy(layer="city").group({"city": "Paris, North"}) == "Paris, North"
+    quoted = both.group({"city": 'a, b", "c', "sex": "d, e"})
+    assert quoted != both.group({"city": "a, b", "sex": 'c", "d, e'})
 
 
 def test_a_group_name_stays_on_the_line_of_the_log() -> None:
-    rows = [{**r, "layers": {"hospital": "north\nrun 1 saved"}} for r in records("binary", 20)]
+    rows = [
+        {**r, "layers": {"hospital": "north\nrun 1\x1b[2J saved"}} for r in records("binary", 20)
+    ]
     spec = Protocol.parse(protocol("binary", [{"layer": "hospital"}], min_group=5))
     _, line = score_records(spec, spec.datasets[0], rows, cluster=None)
-    assert "worst north run 1 saved" in line and "\n" not in line
+    assert "worst north run 1 [2J saved" in line and line.isprintable()
 
 
 def test_only_the_kinds_with_one_label_per_sample_take_groups() -> None:

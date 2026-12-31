@@ -47,6 +47,7 @@ from __future__ import annotations
 import bisect
 import difflib
 import itertools
+import json
 import math
 import re
 from collections.abc import Collection, Iterable, Mapping, Sequence
@@ -302,7 +303,9 @@ class GroupsBy(_Strict):
         """The group of a sample, from its layers. `ValueError` for a value that names none."""
         names = [self._group(values.get(layer)) for layer in self.layers]
         if len(names) > 1:  # "Paris, North" of one layer is not "Paris" and "North" of two
-            names = [f'"{n}"' if ", " in n else n for n in names]
+            names = [
+                json.dumps(n, ensure_ascii=False) if ", " in n or '"' in n else n for n in names
+            ]
         return ", ".join(names)
 
     def _group(self, value: Any) -> str:

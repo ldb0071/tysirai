@@ -305,7 +305,9 @@ def _by_group(
         try:
             scores = score(part)
         except ValueError as exc:  # the dataset was scored: a fault of this group only
-            groups[name] = {**dict.fromkeys(protocol.metrics), **found, "problem": str(exc)}
+            # a board publishes it, and the message can quote a label: only a reason without one
+            why = getattr(exc, "reason", "the samples of this group cannot be scored")
+            groups[name] = {**dict.fromkeys(protocol.metrics), **found, "problem": why}
             continue
         groups[name] = {**scores.as_dict(), **found}
         value = scores.get(primary)
@@ -329,7 +331,8 @@ def _group_line(found: dict[str, dict[str, Any]], digits: str) -> str:
     for key, by in found.items():
         shown = "no group to compare"
         if by["worst"] is not None:
-            name = " ".join(by["worst"]["group"].split())  # a value of the data: one line
+            name = by["worst"]["group"]  # a value of the data: one line, no control character
+            name = " ".join("".join(c if c.isprintable() else " " for c in name).split())
             shown = f"worst {name} {by['worst']['value']:{digits}}"
             shown += "" if by["gap"] is None else f", gap {by['gap']:{digits}}"
             shown += f", mean {by['mean']:{digits}}"

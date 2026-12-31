@@ -461,9 +461,9 @@ min_group: 100
 
 `values` names the groups, and two values with one name are one group. `edges` splits a layer of
 numbers: `[18, 40, 65]` gives `<18`, `18 to <40`, `40 to <65` and `>=65`. A list of layers gives a
-group for each combination of their values, for example `north, F`. A value that has a comma itself is in
-quotes: `"Paris, North", F`. A sample without a value is in
-the group `unknown`, so every sample is counted.
+group for each combination of their values, for example `north, F`. A value that has a comma or a
+quote itself is in quotes: `"Paris, North", F`. A sample without a value is in the group `unknown`,
+so every sample is counted; a value `unknown` in the data means the same and joins them.
 
 `metrics.json` holds, for each dataset and each entry of `groups_by`:
 
@@ -487,5 +487,8 @@ groups, so read the intervals before you call a group worse.
 Every dataset must have the layers. They are checked before the model runs. The predictions of the
 run keep the values of each sample (`layers`), which can be personal data (sex, age, race): they
 stay in the run store. A board publishes the scores per group, not the values of the samples.
+Use a layer with sensitive personal data (the ethnicity, or the sex or age of patients) in
+`groups_by` only when the dataset card marks it with `sensitive: true`. The code cannot know that an
+unmarked layer is sensitive, so it does not check this.
 
 `by_layers` (Section 4) and `binary.by` (Section 11) are unchanged.
