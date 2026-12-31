@@ -49,7 +49,7 @@ from tysirai.catalog.protocols import (
     parts_of,
     version_codes,
 )
-from tysirai.catalog.scanner import LISTED, Copy, Registry, verify_files, verify_split
+from tysirai.catalog.scanner import LISTED, Copy, Registry, damaged, verify_files, verify_split
 from tysirai.catalog.selection import Selection, split_name, whole_id
 from tysirai.catalog.tiers import Found, find_card
 
@@ -237,6 +237,21 @@ class SplitSource:
         return len(self.files) if known is None else known.size
 
 
+def _changed_files(registry: Registry, card: DatasetCard, split: str) -> str:
+    """For an error: each copy of `card` with a changed file that `split` can use, one of the
+    split or of no split. A folder that is a good copy of another version is left out."""
+    text = ""
+    for copy in damaged([c for c in registry.copies.values() if c.name == card.name]):
+        if copy.version == card.version and copy.variant in card.variants:
+            splits = card.variants[copy.variant].splits
+            others = {rel for names in splits.values() for rel in names} - set(
+                splits.get(split, ())
+            )
+            if used := [rel for rel in copy.changed if rel not in others]:
+                text += f"; {copy.root} has a changed {used[0]}"
+    return text
+
+
 def resolve_split(
     name: str,
     split: str,
@@ -318,8 +333,9 @@ def resolve_split(
     if not copies:
         source = card.acquire.source
         raise DataNotFoundError(
-            f"no local copy of {card.name}@{card.version} split {split!r}. Obtain the data "
-            f"({source}), then run: tysirai data scan FOLDER"
+            f"no local copy of {card.name}@{card.version} split {split!r}"
+            + _changed_files(registry, card, split)
+            + f". Obtain the data ({source}), then run: tysirai data scan FOLDER"
             + (
                 f"; or, to write it from the official files: tysirai data make "
                 f"{card.name}@{card.version} --from FOLDER --out NEW_FOLDER"

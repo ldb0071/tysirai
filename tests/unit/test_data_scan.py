@@ -191,6 +191,41 @@ def test_a_copy_with_a_changed_file_of_no_split_is_not_complete(env: dict[str, P
     assert load_dataset("lab/Toy-STR@v1", split="test")["text"] == ["CAT", "dog", "Owl"]
 
 
+def test_the_error_without_a_good_copy_names_the_changed_file(env: dict[str, Path]) -> None:
+    card, table = toy_card(env), env["copy"] / "labels.csv"
+    table.write_text("a,1\n", encoding="utf-8")
+    data = card.model_dump(mode="json", exclude_none=True)
+    data["variants"]["parquet"]["files"] |= {table.name: sha256_file(table)}
+    card = DatasetCard.parse(data)
+    card.save(env["catalog"] / "Toy-STR")
+    data["variants"]["parquet"]["files"] |= {TRAIN: "0" * 64}  # v2 has another file of `train`
+    newer = DatasetCard.parse({**data, "version": "v2"})
+    newer.save(env["home"].parent / "newer" / "Toy-STR")
+    folders = [env["catalog"].as_posix(), (env["home"].parent / "newer").as_posix()]
+    (env["home"] / "config.yaml").write_text(f"catalogs: {folders}\n", encoding="utf-8")
+
+    def error(ref: str, split: str) -> str:
+        registry = Registry()
+        registry.update(scan([env["root"]], [card, newer], registry), [env["root"]])
+        registry.save()
+        with pytest.raises(DataNotFoundError) as err:
+            load_dataset(ref, split=split)
+        return str(err.value)
+
+    plain = "no local copy of lab/Toy-STR@{} split {!r}. Obtain the data (https://example.org/toy)"
+    assert error("lab/Toy-STR@v2", "train").startswith(plain.format("v2", "train"))  # a good v1
+    for name in (TRAIN, TEST):
+        (env["copy"] / name).write_bytes(b"cut")
+    for split, name in (("test", TEST), ("train", TRAIN)):  # the file that the split needs
+        found = error("lab/Toy-STR@v1", split)
+        assert f"split {split!r}; {env['copy']} has a changed {name}. Obtain the data" in found
+    write_parquet(env["copy"] / TEST, ["CAT", "dog", "Owl"])
+    table.write_text("a,2\n", encoding="utf-8")  # a file of no split, which any split can use
+    assert f"; {env['copy']} has a changed labels.csv. " in error("lab/Toy-STR@v1", "test")
+    shutil.rmtree(env["copy"])
+    assert error("lab/Toy-STR@v1", "test").startswith(plain.format("v1", "test"))
+
+
 def test_registry_index_resolves_the_copy_root(env: dict[str, Path], monkeypatch) -> None:
     registry = Registry()
     registry.update(scan([env["root"]], [toy_card(env)], registry), [env["root"]])
