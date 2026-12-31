@@ -43,7 +43,8 @@ A generative model, whose `objective` replaces `loss` and `data.target`
 (`tysirai.train.objectives`):
 
     objective: {type: flow_matching, input: images, time: t, output: "net:velocity",
-                prepare: "prepare:x", restore: "restore:images"}
+                prepare: "prepare:x", restore: "restore:images",
+                condition: {y: {field: label, classes: 10, empty: 10}}, drop_condition: 0.1}
 
 (*) A relative `ids` file, or graph file, is read from the current folder as before; when it
 is not there, from the folder of the recipe file (a recipe shipped in a pack with its graphs
@@ -254,6 +255,18 @@ class Loss(_Strict):
     the right one included, as torch does. The validation scores the true labels."""
 
 
+class Condition(_Strict):
+    """What a graph input of a generative model takes beside the data and the time: the class of
+    each row, a whole number."""
+
+    field: str
+    """The column of the dataset that holds it."""
+    classes: Annotated[int, Field(ge=1)]
+    """The classes are 0 to `classes - 1`."""
+    empty: int | None = None
+    """The number that stands for "none", with `drop_condition`; not one of the classes."""
+
+
 class Objective(_Strict):
     """What a generative model is trained with instead of a `loss`: noise is added to the data,
     and the network is compared with what the objective wants (`tysirai.train.objectives`). The
@@ -273,6 +286,11 @@ class Objective(_Strict):
     example): the noise is added to it. Without it, to the input. Its nodes are not trained."""
     restore: str | None = None
     """The `node:port` that gives the unit of the data back, from the value of `prepare`."""
+    condition: dict[str, Condition] = Field(default_factory=dict)
+    """What the network may also read: a graph input to its column."""
+    drop_condition: Annotated[float, Field(gt=0, lt=1)] | None = None
+    """The share of the training rows whose conditions are all replaced by their `empty`, for
+    classifier-free guidance."""
 
     @property
     def settings(self) -> dict[str, Any]:
@@ -293,6 +311,18 @@ class Objective(_Strict):
                 raise ValueError(f"objective.{name}: expected 'node:port', got {ref!r}")
         if self.restore is not None and self.prepare is None:
             raise ValueError("objective.restore is the inverse of prepare, which is not given")
+        if self.drop_condition is not None and not self.condition:
+            raise ValueError("objective.drop_condition: there is no condition")
+        for name, c in self.condition.items():
+            for given, what in ((self.input, "data"), (self.time, "time")):
+                if name == given:
+                    raise ValueError(f"objective.condition: {name!r} takes the {what}")
+            if self.drop_condition is not None and c.empty is None:
+                raise ValueError(f"condition {name}: drop_condition needs `empty`, for none")
+            if self.drop_condition is None and c.empty is not None:
+                raise ValueError(f"condition {name}: `empty` is for drop_condition, not given")
+            if c.empty in range(c.classes):
+                raise ValueError(f"condition {name}: `empty` {c.empty} is a class")
         if self.type in OBJECTIVES:  # one of a package is made when the training starts
             make_objective(self.type, self.settings)
         return self
@@ -521,6 +551,13 @@ class Recipe(_Strict):
         return self.objective.output
 
     @property
+    def data_fields(self) -> list[str]:
+        """The columns that the training reads of every split."""
+        conditions = {} if self.objective is None else self.objective.condition
+        fields = [self.data.media, self.data.target, *(c.field for c in conditions.values())]
+        return list(dict.fromkeys(f for f in fields if f is not None))
+
+    @property
     def read_outputs(self) -> list[str]:
         """Every graph output that the training reads."""
         o = self.objective
@@ -538,6 +575,9 @@ class Recipe(_Strict):
         if "target" in self.data.model_fields_set and self.data.target is not None:
             raise ValueError("data.target: an objective has no target")
         self.data.target = None
+        for name, c in self.objective.condition.items():
+            if c.field == self.data.media:  # the network would learn to copy it
+                raise ValueError(f"condition {name}: {c.field!r} is the data itself")
         if self.data.filter_targets:
             raise ValueError("data.filter_targets: an objective has no target")
         if self.select is not None and self.select.metric != "loss":

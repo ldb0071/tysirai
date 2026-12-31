@@ -243,14 +243,29 @@ outputs: {velocity: "net:velocity", sample: "restore:images"}
 1. **Where the noise is added.** To the output of `prepare`, which must be a float tensor, or to the input without it. An image is uint8, so it needs a `prepare` node. The weights of `prepare` and `restore` are not trained.
 2. **`flow_matching`.** `x_t = (1 - t) x + t noise` with `t` uniform in [0, 1]; the network gives the velocity `noise - x`. The noise is at `t = 1`, as in diffusers; some papers put it at 0.
 3. **`ddpm`.** The network gives the noise that was added at the step `t`, an integer from 0 to `steps - 1`. The schedules are those of diffusers (extra `generate`): `linear`, from 0.0001 to 0.02 for 1,000 steps, and `cosine`. For another number of `steps` the two numbers of `linear` are multiplied by `1000 / steps`, so the last step is noise for any number of them; it needs more than 20. `steps` is rarely worth changing: to sample faster, give fewer `--steps` to `tysirai sample` (Section 1.9).
-4. **Refused.** The network must read the time and the noisy value and nothing else: one that also reads the data without the noise would learn to copy it. So only unconditional models are trained. `output` and `restore` must also be outputs of the graph, since the saved model has only the nodes that an output needs.
+4. **Refused.** The network must read the time, the noisy value and its conditions (item 10) and nothing else: one that also reads the data without the noise would learn to copy it. `output` and `restore` must also be outputs of the graph, since the saved model has only the nodes that an output needs.
 5. **Draws.** The time and the noise of a row depend on the seed, the epoch and the row number only. They do not depend on `device_batch_size`, the number of processes or a resume.
 6. **Validation.** The score of the validation rows is their mean `loss`, with the same draws after every epoch, so `select: {metric: loss}` compares the epochs on one task. A lower loss does not always mean better samples.
 7. **Check.** `--check` runs `prepare`, then `restore`, on one row, and fails when the result is more than 10 % of the deviation of the data away from it.
 8. **`generation.json`**, in the saved model and, from the start of the training, in the run folder, has the objective, the times of the data and of the noise, and the shape of a sample in the space of the model. For `ddpm` with the `linear` schedule it also has `beta_start` and `beta_end`; for a model without them the sampler takes 0.0001 and 0.02, which every number of steps had before they were written.
-9. **Own objectives.** A package adds one with an entry point of the group `tysirai.objectives`: a function or class that takes the settings and returns `(run, batch, draws) -> loss`, where `run(x, t)` runs the network and `draws` holds one random generator per row. `train.json` records the package in `plugins`.
+9. **Own objectives.** A package adds one with an entry point of the group `tysirai.objectives`: a function or class that takes the settings and returns `(run, batch, draws) -> loss`, where `run(x, t)` runs the network and `draws` holds one random generator per row. `train.json` records the package in `plugins`. `run` gives the network its conditions too, so an objective needs no change for them.
+10. **Conditions.** A model of the digits can learn to draw a 7 when it also gets the class of each row. The graph has one more input, of the type `class` (one whole number per row), and the recipe says which column it takes:
 
-Not yet: FSDP2 and a condition (a class, a text). The moving average of the weights is in Section 1.11. The outputs of frozen nodes are not cached with an objective.
+    ```yaml
+    objective:
+      type: flow_matching
+      input: images
+      time: t
+      output: "net:velocity"
+      condition: {y: {field: label, classes: 10, empty: 10}}   # graph input: its column
+      drop_condition: 0.1                                      # optional, with empty
+    ```
+
+    The classes are 0 to `classes - 1`; another value stops the run before the first step, with its row. A condition cannot be the column of `data.media`. A model can have several conditions.
+
+    `drop_condition` is for classifier-free guidance ([Ho and Salimans](https://arxiv.org/abs/2207.12598)): that share of the training rows gets `empty` in place of all its conditions, so the network also learns to draw without a class. `empty` is a number that is not a class, so an embedding of 10 classes has 11 rows. The draw depends on the seed, the epoch and the row number, and leaves the times and the noise as they are without it. The validation never drops a condition.
+
+Not yet: FSDP2, and a condition that is not a class (a text, another image). The moving average of the weights is in Section 1.11. The outputs of frozen nodes are not cached with an objective.
 
 ### 1.9 Samples of a generative model
 
@@ -264,7 +279,10 @@ tysirai sample file://runs/flow/model --n 1000 --first-seed 0 --steps 50 --out r
 4. **`sample.json`** (`sample/1`) has the model, the hashes of its graph and weights, the arguments changed at load (`overrides`), the content of `generation.json`, the solver, the steps, the seeds and the precision; for a training checkpoint also its step (`checkpoint`). `made_by` has the parts of each call, with the device, the batch size, the code and the environment.
 5. **Long runs.** `--resume` keeps the finished parts. `--shard I/N`, one per GPU, writes its parts into the same folder; the folder is complete when all shards are done. Another model or other settings in the same folder are refused.
 6. **Half precision.** `--precision fp16` or `bf16` runs the network under `torch.autocast`, which is faster on most GPUs. The noise, the solver and `restore` stay in float32. The samples are close to those of full precision, not equal. `sample.json` records it (`precision.autocast`), and a folder has samples of one precision only. `fp16` needs a GPU. The default, `no`, runs the network in the dtype of its weights.
-7. **Python.** `tysirai.sample("file://runs/flow/model", "runs/flow-samples", n=1000)`, with the options of the command as arguments.
+7. **Classes.** A model with conditions (Section 1.8, item 10) needs the class of the samples, by its graph input: `--condition y=7` for all of them, or `--condition y=0,1,2` to take them in turn: sample `i` gets the value `i` of the list, which starts again at its end. The files have the class in the column `condition_y`.
+
+   `--guidance 3` makes the samples follow the class more strongly, for a model trained with `drop_condition`. Each step takes `none + guidance * (class - none)` of the outputs of the network with the class and without one, so it runs the network twice. 1, the default, is without guidance. A high value moves the samples away from the real data: on the 8 x 8 digits of scikit-learn, a classifier saw the wanted digit in 97% of the samples with 1, 99.9% with 2 and 100% with 4, but with 4 the values of a class varied 37% more than those of the real digits. `sample.json` records both options.
+8. **Python.** `tysirai.sample("file://runs/flow/model", "runs/flow-samples", n=1000)`, with the options of the command as arguments. `condition={"y": rows["label"]}` draws the classes of a dataset.
 
 A training checkpoint is sampled in the same way, also while the training runs:
 
@@ -274,7 +292,7 @@ tysirai sample file://runs/flow/checkpoints/step-000010000 --n 64 --out runs/flo
 
 It reads `generation.json` of the run folder and writes nothing there. With `ema`, it samples the averaged weights, so without `select` the last checkpoint gives the samples of the final model. A run started by an older version has the file after its training is resumed or done.
 
-A protocol with a `generation` section scores the samples ([Protocols](../reference/protocols.md), Section 16).
+A protocol with a `generation` section scores the samples ([Protocols](../reference/protocols.md), Section 16), but not yet those of a model with a condition.
 
 ### 1.10 Worker processes for the images
 
