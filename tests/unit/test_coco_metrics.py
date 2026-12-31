@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from tysirai.eval.metrics.coco import METRICS, match, resampled
-from tysirai.eval.metrics.detection import score_detections
+from tysirai.eval.metrics.detection import DetectionScores, score_detections
 from tysirai.eval.protocol import Protocol, ProtocolError
 from tysirai.runs.leaderboard import build
 
@@ -149,6 +149,19 @@ def test_a_resample_is_the_score_of_its_images(metric: str) -> None:
     assert np.isnan(resampled(match(predictions, faces), metric, np.zeros((1, 25))))[0]
 
 
+def test_equal_scores_in_an_image_hardly_change_a_resample() -> None:
+    """The copies of a prediction are ranked next to each other, and not image after image."""
+    predictions, faces = scenes(5, n=60)
+    for image in predictions:
+        for p in image:
+            p[4] = round(p[4], 2)
+    weights = np.random.default_rng(0).multinomial(60, [1 / 60] * 60, size=40)
+    found = resampled(match(predictions, faces), "coco_ap", weights)
+    drawn = [np.repeat(np.arange(60), w) for w in weights]
+    whole = [values([predictions[i] for i in d], [faces[i] for i in d])["coco_ap"] for d in drawn]
+    assert found == pytest.approx(np.array(whole, dtype=float), abs=1e-3)
+
+
 def test_a_board_scores_a_run_again_whatever_its_order() -> None:
     """Equal scores are ranked in the order of the run; a board sorts the samples by their id."""
     predictions, faces = scenes(4, ties=True)
@@ -174,6 +187,11 @@ def test_a_board_scores_a_run_again_whatever_its_order() -> None:
         assert build._resampled_ap(part, weights) == pytest.approx(
             resampled(match(predictions, faces), name, own)
         )
+
+
+def test_scores_are_still_made_from_their_first_fields() -> None:
+    scores = DetectionScores(3, 3, 1, {"ap": 1.0})  # as before the counts of false alarms
+    assert scores.get("ap") == 1.0 and scores.images_without_face == 0
 
 
 def test_the_run_says_what_ap_leaves_out() -> None:

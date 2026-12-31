@@ -113,7 +113,11 @@ def match(
 def resampled(matches: Matches, metric: str, weights: np.ndarray) -> np.ndarray:
     """The metric on each resample of the images: `weights` `(resamples, images)` counts how
     often each image is drawn, and the copies of a prediction are ranked next to each other.
-    NaN for a resample without a box."""
+    NaN for a resample without a box.
+
+    shortcut: copies of an image with equal scores in it would be ranked image after image as
+    images of their own. The order of equal scores is arbitrary, and with scores of two decimals
+    the values differ by less than 0.001."""
     # precision is highest just after a box is found, so the other predictions only count in it
     found = [np.flatnonzero(row) for row in matches.hits[METRICS[metric]]]
     recall_only = metric == "coco_ar100"

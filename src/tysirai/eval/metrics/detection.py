@@ -217,10 +217,10 @@ class DetectionScores:
     total: int
     faces: int
     """Faces of the ground truth (all, before any subset)."""
-    images_without_face: int
-    predictions_without_face: int
-    """Predictions on the images without a face: false alarms that `ap` does not count."""
     values: dict[str, float | None] = field(default_factory=dict)
+    images_without_face: int = 0
+    predictions_without_face: int = 0
+    """Predictions on the images without a face: false alarms that `ap` does not count."""
 
     def get(self, metric: str) -> float | None:
         return self.values[metric]
