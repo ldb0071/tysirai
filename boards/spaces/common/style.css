@@ -61,16 +61,30 @@ th:has(a.card-link) button.sort { width: auto; padding-right: 2px; }
 th a.card-link { padding-right: 10px; font-weight: normal; text-decoration: none; }
 #dataset-card { align-self: center; }
 
-/* The error curves (#965). The order of the colors keeps neighbours apart for color-blind readers,
-   on the light and the dark background; 0 is a model without a color of its own. */
+/* The error curves of the board. Each color is the accent of the shared style, turned to another hue.
+   The order of the colors keeps neighbours apart for color-blind readers, on the light and the dark
+   background; 0 is a model without a color of its own. */
 :root {
-  --curve-0: color-mix(in srgb, var(--muted) 45%, var(--bg)); --curve-1: #257de0; --curve-2: #f47230; --curve-3: #00b894; --curve-4: #f2a600;
-  --curve-5: #ee7fac; --curve-6: #008a17; --curve-7: #6a4ce2; --curve-8: #ec4647;
+  --curve-0: color-mix(in srgb, var(--muted) 45%, var(--bg));
+  --curve-1: oklch(from var(--accent) calc(l + 0.096) calc(c * 0.98) calc(h + 351));
+  --curve-2: oklch(from var(--accent) calc(l + 0.202) calc(c * 1.02) calc(h + 141));
+  --curve-3: oklch(from var(--accent) calc(l + 0.201) calc(c * 0.78) calc(h + 268));
+  --curve-4: oklch(from var(--accent) calc(l + 0.284) calc(c * 0.94) calc(h + 172));
+  --curve-5: oklch(from var(--accent) calc(l + 0.237) calc(c * 0.83) calc(h + 92));
+  --curve-6: oklch(from var(--accent) calc(l + 0.054) calc(c * 1.03) calc(h + 240));
+  --curve-7: oklch(from var(--accent) calc(l + 0.042) calc(c * 1.24) calc(h + 22));
+  --curve-8: oklch(from var(--accent) calc(l + 0.138) calc(c * 1.17) calc(h + 121));
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --curve-1: #338ced; --curve-2: #e76624; --curve-3: #00a888; --curve-4: #d28e05;
-    --curve-5: #e24d8b; --curve-6: #0aac23; --curve-7: #9887ef; --curve-8: #eb6263;
+    --curve-1: oklch(from var(--accent) calc(l - 0.087) calc(c * 1.17) calc(h + 348));
+    --curve-2: oklch(from var(--accent) calc(l - 0.062) calc(c * 1.24) calc(h + 138));
+    --curve-3: oklch(from var(--accent) calc(l - 0.071) calc(c * 0.88) calc(h + 267));
+    --curve-4: oklch(from var(--accent) calc(l - 0.025) calc(c * 1.02) calc(h + 169));
+    --curve-5: oklch(from var(--accent) calc(l - 0.082) calc(c * 1.34) calc(h + 93));
+    --curve-6: oklch(from var(--accent) calc(l - 0.076) calc(c * 1.46) calc(h + 238));
+    --curve-7: oklch(from var(--accent) calc(l - 0.04) calc(c * 1.05) calc(h + 24));
+    --curve-8: oklch(from var(--accent) calc(l - 0.054) calc(c * 1.19) calc(h + 117));
   }
 }
 .curve-0, .key-0 { --own: var(--curve-0); }
