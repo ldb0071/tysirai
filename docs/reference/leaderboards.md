@@ -219,7 +219,9 @@ predictions (`tysirai.eval.stats`, built on `scipy.stats.bootstrap`):
    counts over the images (`tysirai.eval.metrics.detection`). For these metrics the images of
    each averaged dataset are resampled with replacement and AP is computed again from the
    counts of the drawn images, `resamples` times, with the scores normalized once over the full
-   set. `ci` is the percentile interval of these values, and the rank groups use the rule of
+   set. The COCO metrics (`coco_ap`, ...) are resampled in the same way: the predictions are matched
+   and sorted once, and each counts as many times as its image is drawn.
+   `ci` is the percentile interval of these values, and the rank groups use the rule of
    item 2 on the differences over the same resamples. `board.json` names this method in
    `statistics.method`.
 9. **Multi-label metrics.** AUROC (`auroc_mean`, `auroc_<class>`) is not a mean of per-sample
