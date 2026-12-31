@@ -237,6 +237,7 @@ def run_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
             store=RunStore(tmp_path / store), **options,
         )  # fmt: skip
 
+    run.catalogs = [catalog]  # type: ignore[attr-defined]
     return run
 
 
@@ -396,6 +397,54 @@ def test_an_unknown_set_is_refused_before_any_prediction(run_on: Any, tmp_path: 
     with pytest.raises(EvaluationError, match="corruptions/none@v1"):
         run_on(PROTOCOL, corruptions="corruptions/none@v1")
     assert not (tmp_path / "runs").exists() or not list((tmp_path / "runs").rglob("*.jsonl*"))
+
+
+def test_an_unknown_set_is_a_problem_of_the_protocol(run_on: Any) -> None:
+    (catalog,) = run_on.catalogs
+    spec = Protocol.parse(PROTOCOL).corrupted("corruptions/none@v1")
+    (problem,) = spec.check_datasets([catalog])
+    assert problem.startswith("corruptions: no corruptions 'corruptions/none@v1'")
+    assert Protocol.parse(CHANGED).check_datasets([catalog]) == []
+
+
+def test_media_that_are_not_images_are_a_problem_of_the_protocol(run_on: Any) -> None:
+    (catalog,) = run_on.catalogs
+    path = catalog / "Light" / "card.yaml"
+    path.write_text(
+        path.read_text(encoding="utf-8").replace("image: image", "image: video"), encoding="utf-8"
+    )
+    assert Protocol.parse(PROTOCOL).check_datasets([catalog]) == []
+    assert Protocol.parse(CHANGED).check_datasets([catalog]) == [
+        "test: corruptions: image of lab/Light is 'video', and only images are changed"
+    ]
+
+
+def test_a_set_has_a_change_and_cannot_be_changed_later() -> None:
+    with pytest.raises(ValueError, match="no change"):
+        register_corruptions("corruptionstest/empty@v1", {})
+    with pytest.raises(TypeError):
+        corruption_set(BASIC)["noise"] = corruption_set(BASIC)["blur"]  # type: ignore[index]
+
+
+def test_other_metrics_of_a_stored_run_have_the_changed_images_too(
+    run_on: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tysirai import service
+
+    config = f"catalogs: [{run_on.catalogs[0].as_posix()}]\n"
+    (tmp_path / "home" / "config.yaml").write_text(config, encoding="utf-8")
+    monkeypatch.setattr("tysirai.runs.store.RunStore", lambda: RunStore(tmp_path / "runs"))
+    monkeypatch.setattr("tysirai.eval.protocol.load_protocol", lambda *_: Protocol.parse(PROTOCOL))
+    whole = run_on(PROTOCOL, corruptions=BASIC)
+    again = service.runs_score(whole.id, ["brier"])
+    kept = whole.metrics["corruptions"]
+    found = again["corruptions"]
+    assert (found["set"], found["levels"]) == (BASIC, [1, 3, 5])
+    for change, levels in kept["datasets"]["test"]["scores"].items():
+        for level, scores in levels.items():
+            assert found["datasets"]["test"]["scores"][change][level] == {"brier": scores["brier"]}
+    assert found["datasets"]["test"]["loss"]["brier"] == kept["datasets"]["test"]["loss"]["brier"]
+    assert "corruptions" not in service.runs_score(run_on(PROTOCOL).id, ["brier"])
 
 
 def test_the_table_shows_every_change(run_on: Any) -> None:

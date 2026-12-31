@@ -31,6 +31,7 @@ import io
 import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -76,20 +77,23 @@ def register_corruptions(name: str, functions: Mapping[str, Function]) -> None:
     """Register the set `name` (for example `corruptions/basic@v1`), a function per change."""
     if not re.fullmatch(SET, name) or not all(_CHANGE.fullmatch(f) for f in functions):
         raise ValueError(f"{name!r}: a set has the name <pack>/<name>@v<N>, a change a plain name")
+    if not functions:
+        raise ValueError(f"the corruptions {name!r} have no change")
     if name in _sets and _sets[name] != dict(functions):
         raise ValueError(f"the corruptions {name!r} are already registered")
     _sets[name] = dict(functions)
 
 
 def corruption_set(name: str) -> Mapping[str, Function]:
-    """The functions of the set `name`, in the order in which they run."""
+    """The functions of the set `name`, in the order in which they run; read-only, since a
+    released set never changes."""
     if name not in _sets:
         from tysirai.core.registry import load_plugins
 
         load_plugins()  # packs register their sets on import
     if name not in _sets:
         raise LookupError(f"no corruptions {name!r}; the installed sets are {sorted(_sets)}")
-    return _sets[name]
+    return MappingProxyType(_sets[name])
 
 
 def corrupt(image: Any, change: Corruption, sample: str) -> Any:

@@ -68,7 +68,7 @@ from tysirai.catalog.protocols import (
 from tysirai.catalog.source import core_root, current, revision
 from tysirai.catalog.tiers import CatalogError, Found, find_card
 from tysirai.core.schema import load_yaml
-from tysirai.eval.corruptions import LEVELS
+from tysirai.eval.corruptions import LEVELS, corruption_set
 from tysirai.eval.corruptions import SET as CORRUPTION_SET
 from tysirai.eval.metrics.card import MetricCard, card_for, in_family
 from tysirai.eval.metrics.classification import BinaryScores
@@ -800,8 +800,14 @@ class Protocol(_Strict):
         return data
 
     def check_datasets(self, catalogs: list[Path] | None = None) -> list[str]:
-        """Problems of the datasets against their cards: card, split, target and inputs."""
+        """Problems of the datasets against their cards: card, split, target and inputs. A set of
+        changes that is not installed is one too."""
         problems = []
+        if self.corruptions is not None:
+            try:
+                corruption_set(self.corruptions.set)
+            except LookupError as exc:
+                problems.append(f"corruptions: {exc.args[0]}")
         for entry in self.datasets:
             try:
                 card = find_card(entry.dataset, catalogs).card
@@ -830,6 +836,14 @@ class Protocol(_Strict):
             missing = sorted(self.media - set(card.samples.media) - others)
             if missing:
                 problems.append(f"{entry.name}: {card.name} has no media {missing}")
+            if self.corruptions is not None:
+                kinds = {m: card.samples.media.get(m, "image") for m in sorted(self.media - others)}
+                problems.extend(
+                    f"{entry.name}: corruptions: {m} of {card.name} is {kind!r}, and only images "
+                    "are changed"
+                    for m, kind in kinds.items()
+                    if kind != "image"
+                )
         return problems
 
     def score(self, entry: DatasetEntry, predictions: list[str], labels: list[str]) -> TextScores:

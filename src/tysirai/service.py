@@ -1795,11 +1795,36 @@ def runs_score(run_id: str, metrics: list[str]) -> dict[str, Any]:
         raise UsageError(str(exc)) from exc
     again._folder = protocol._folder
     out: dict[str, Any] = {"id": run.id, "protocol": protocol.ref, "datasets": {}}
+    clean: dict[str, Any] = {}
     with _raised(failed=(OSError, ValueError)):
         for entry in again.datasets:
             scores, _ = score_records(again, entry, run.predictions(entry.name))
-            out["datasets"][entry.name] = scores.as_dict()
+            clean[entry.name], out["datasets"][entry.name] = scores, scores.as_dict()
+        if (given := run.metrics.get("corruptions")) is not None:
+            out["corruptions"] = _changed_scores(run, again, clean, given)
     return out
+
+
+def _changed_scores(
+    run: Any, protocol: Any, clean: dict[str, Any], given: dict[str, Any]
+) -> dict[str, Any]:
+    """The scores on the changed images of a run, from its predictions, with the metrics of
+    `protocol`; `clean` are those of the images as they are, and `given` is the `corruptions` of
+    the metrics of the run."""
+    from tysirai.eval.corruptions import Corruption, summary
+    from tysirai.eval.protocol import Corruptions
+    from tysirai.eval.scorers import score_records
+
+    spec = Corruptions(set=given["set"], levels=given["levels"])
+    changed = []
+    for entry in protocol.datasets:
+        for name, levels in given["datasets"][entry.name]["scores"].items():
+            for level in levels:
+                change = Corruption(spec.set, name, int(level))
+                records = run.predictions(f"{entry.name}@{change}")
+                scores, _ = score_records(protocol, entry, records, interval=False)
+                changed.append((entry.name, change, scores))
+    return summary(protocol.model_copy(update={"corruptions": spec}), clean, changed)
 
 
 def runs_combine(

@@ -48,7 +48,8 @@ tysirai evaluate tysirai/CRNN-STR@v1 --protocol str/benchmark@v1 --corruptions c
 
 It takes one pass over the data for every change and level, 15 more than usual. The passes are
 stored one by one as `predictions/<dataset>@<change>-<level>.jsonl`, so an interrupted run goes on
-after the last saved batch, and `--limit` and `--shard` work as usual. This is a run of its own too:
+after the last saved batch, and `--limit` and `--shard` work as usual. `tysirai runs score` gives
+other metrics for the changed images too. This is a run of its own too:
 `run.json` names the set (`corruptions`), and a board of the protocol never takes it. The changes
 are described in [Protocols](../reference/protocols.md), Section 17; a protocol that names them has
 its own board.

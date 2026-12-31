@@ -1350,10 +1350,6 @@ def _evaluate(
         protocol = protocol.subset(datasets)
     if corruptions is not None:
         protocol = protocol.corrupted(corruptions)
-    try:
-        _changes(protocol)
-    except LookupError as exc:  # the set of a pack that is not installed
-        raise EvaluationError(str(exc.args[0])) from None
     problems = protocol.check_datasets(catalogs)  # before a model or a sample is read (#471)
     if problems:
         raise EvaluationError(
@@ -1861,7 +1857,7 @@ def _evaluate_into(
             made_with["features"] = {
                 **spec.features.model_dump(), **model_identity(extra["encoder"])
             }  # fmt: skip
-    if protocol.corruptions is not None:  # refused before the first pass
+    if protocol.corruptions is not None:  # what a function of the protocol gives may be no image
         for _, srcs in sources:
             array = srcs[0].card.samples.arrays.get(media_name)
             one_change = _changes(protocol)[0]
