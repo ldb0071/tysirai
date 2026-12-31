@@ -128,12 +128,16 @@ class MulticlassScores:
     curve: list[float] = field(default_factory=list)
     """The error on the 5%, 10%, ... 100% of the samples with the highest confidence, for a
     protocol with a metric of `tysirai.eval.metrics.selective`."""
+    no_face: int | None = None
+    """Samples that the protocol leaves out, since its prefix found nothing in them."""
 
     def get(self, metric: str) -> float | None:
         return self.values[metric]
 
     def as_dict(self) -> dict[str, object]:
         out: dict[str, object] = {"n": self.n, "total": self.total, "failures": self.failures}
+        if self.no_face is not None:
+            out["no_face"] = self.no_face
         out |= self.values
         if self.interval is not None:
             out[f"{self.primary}_interval"] = list(self.interval)
