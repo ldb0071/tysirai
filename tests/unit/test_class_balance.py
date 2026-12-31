@@ -143,10 +143,30 @@ def test_weights_change_nothing_when_the_classes_are_equal(tmp_path: Path) -> No
     same(tmp_path / "with", tmp_path / "without")
 
 
-def test_mixed_rows_take_the_weights(tmp_path: Path) -> None:
+def test_mixed_rows_take_the_weights(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first loss is that of torch on the mixed targets, with the weights."""
+    seen: list[tuple[torch.Tensor, torch.Tensor]] = []
+    real = trainer.make_loss
+
+    def watched(*args: Any) -> Any:
+        fn = real(*args)
+
+        def loss(scores: torch.Tensor, targets: Any) -> torch.Tensor:
+            seen.append((scores.detach().clone(), torch.as_tensor(targets).detach().clone()))
+            found: torch.Tensor = fn(scores, targets)
+            return found
+
+        return loss
+
+    monkeypatch.setattr(trainer, "make_loss", watched)
     data = {"augment": {"mixup": 0.4}}
     train(recipe(tmp_path, BALANCED, data), tmp_path / "out", data=rows(), device="cpu")
-    assert all(np.isfinite(losses(tmp_path / "out")))
+    scores, targets = seen[0]
+    assert targets.shape == (8, 3) and ((targets > 0) & (targets < 1)).any()  # they are mixed
+    weight = torch.tensor([24 / 54, 2.0, 4.0])
+    want = F.cross_entropy(scores, targets, weight=weight).item()
+    assert losses(tmp_path / "out")[0] == pytest.approx(want, abs=1e-5)
+    assert want != pytest.approx(F.cross_entropy(scores, targets).item(), abs=1e-2)
 
 
 def test_the_run_records_the_classes(tmp_path: Path) -> None:
@@ -238,7 +258,24 @@ def test_a_row_drawn_again_gets_a_new_augmentation(redraw: str, different: bool)
     assert bool((images[0] != images[1]).any()) is different
 
 
-def test_the_epoch_is_chosen_by_the_balanced_accuracy(tmp_path: Path) -> None:
+def test_the_epoch_is_chosen_by_the_balanced_accuracy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    given = iter([(0.6, 0.5), (0.7, 0.8), (0.9, 0.6)])  # the accuracy would choose the last one
+
+    def scored(*_: Any, **__: Any) -> dict[str, Any]:
+        accuracy, balanced = next(given)
+        return {"n": 24, "accuracy": accuracy, "balanced_accuracy": balanced}
+
+    monkeypatch.setattr(trainer, "_validate", scored)
+    made = recipe(tmp_path, BALANCED, {"val": [{"dataset": "toy/Tones@v1", "split": "val"}]},
+                  select={"metric": "balanced_accuracy"})  # fmt: skip
+    train(made, tmp_path / "out", data=rows(), val_data=rows(), device="cpu")
+    record = json.loads((tmp_path / "out" / "train.json").read_text(encoding="utf-8"))
+    assert record["selected"] == {"epoch": 2, "step": 6}
+
+
+def test_the_balanced_accuracy_is_that_of_scikit_learn(tmp_path: Path) -> None:
     metrics = pytest.importorskip("sklearn.metrics")
     made = recipe(tmp_path, BALANCED, {"val": [{"dataset": "toy/Tones@v1", "split": "val"}]},
                   select={"metric": "balanced_accuracy"}, epochs=1)  # fmt: skip

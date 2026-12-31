@@ -31,8 +31,8 @@ output folder holds:
    (`tysirai.train.progress`). With an `objective`, also `generation.json`, as in `model/`, so
    they can be sampled (`tysirai.sampling`).
 11. `classes.json`, with `loss.class_weight` or `data.sample`: the training rows of each class
-   and the weights (`tysirai.train.balance`), written at the first step, so a resume after the
-   rows changed is refused; `train.json` gives them as `classes`.
+   and the weights of `class_weight` (`tysirai.train.balance`), written at the first step, so a
+   resume after these numbers changed is refused; `train.json` gives them as `classes`.
 
 With `seeds`, each seed runs into its own folder `seed-<seed>/`, as a recipe with that `seed`.
 
@@ -959,7 +959,7 @@ def _balance(
     recipe: Recipe, rows: Any, classes: int, out: Path, restoring: bool, main: bool
 ) -> list[float] | None:
     """The weights of the classes for the loss, None with `data.sample`. The count of each class
-    and the weights go to `classes.json`; a resume counts again, and refuses other rows."""
+    and the weights go to `classes.json`; a resume counts again, and refuses other numbers."""
     found = class_balance(recipe, rows, classes)
     saved = out / "classes.json"
     if restoring and saved.is_file():

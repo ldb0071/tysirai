@@ -496,19 +496,28 @@ def test_the_classes_of_a_probe_are_weighted(tmp_path: Path, multilabel: bool) -
         many = np.eye(3, dtype=int)[y]
         found = _balance(spec, many)
         assert found["positive"] == [40, 15, 5] and found["weights"] == [0.5, 3.0, 11.0]
-        w, b = _fit_multilabel(x, many, spec, 1.0, class_weight=found["weights"])
+        w, b = _fit_multilabel(x, many, spec, 1.0)
         want = LogisticRegression(class_weight={0: 1, 1: 11}, max_iter=1000).fit(z, many[:, 2])
+        assert np.allclose(x @ w[2] + b[2], want.decision_function(z), atol=1e-3)
+        # a fit on some of the rows, as in a fold, takes the weights of these rows
+        x, many = x[20:], many[20:]
+        z = (x - x.mean(0)) / x.std(0)
+        w, b = _fit_multilabel(x, many, spec, 1.0)
+        want = LogisticRegression(class_weight={0: 1, 1: 7}, max_iter=1000).fit(z, many[:, 2])
         assert np.allclose(x @ w[2] + b[2], want.decision_function(z), atol=1e-3)
     else:
         spec = recipe(tmp_path, class_weight="balanced")
         found = _balance(spec, y)
         assert found["rows"] == [40, 15, 5]
-        w, b = _fit(x, y, spec, 1.0, class_weight=found["weights"])
+        w, b = _fit(x, y, spec, 1.0)
         want = LogisticRegression(class_weight="balanced", max_iter=1000).fit(z, y)
         assert np.allclose(x @ w.T + b, want.decision_function(z), atol=1e-3)
-        _fit(
-            x[:55], y[:55], spec, 1.0, class_weight=found["weights"]
-        )  # the holdout has all of class 2
+        # a fit on some of the rows, as in a fold, takes the weights of these rows
+        z = (x[20:] - x[20:].mean(0)) / x[20:].std(0)
+        w, b = _fit(x[20:], y[20:], spec, 1.0)
+        want = LogisticRegression(class_weight="balanced", max_iter=1000).fit(z, y[20:])
+        assert np.allclose(x[20:] @ w.T + b, want.decision_function(z), atol=1e-3)
+        _fit(x[:55], y[:55], spec, 1.0)  # the holdout has all of class 2
         with pytest.raises(ValueError, match="class 2 has no training row"):
             _balance(spec, y[:55])
     assert _balance(recipe(tmp_path), y) == {}

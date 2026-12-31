@@ -76,7 +76,6 @@ import re
 import shutil
 import tempfile
 import warnings
-from functools import partial
 from inspect import signature
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -319,9 +318,9 @@ def fit_probe(
         drawn |= {"unit": unit, "groups": count}
         vx, vy, val_keys = x, y, []
     balance = _balance(recipe, y)
-    chosen, scored = _choose(recipe, x, y, vx, vy, parts, balance.get("weights"))
+    chosen, scored = _choose(recipe, x, y, vx, vy, parts)
     iterations: list[int] = []
-    weights, bias = _fitter(recipe, balance.get("weights"))(x, y, recipe, chosen, iterations)
+    weights, bias = _fitter(recipe)(x, y, recipe, chosen, iterations)
     target.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f".{target.name}.", dir=target.parent))
     record = {
@@ -484,9 +483,8 @@ def _fewer_than_folds(
     return found
 
 
-def _fitter(recipe: ProbeRecipe, class_weight: list[float] | None) -> Any:
-    fit: Any = {"multilabel": _fit_multilabel, "number": _fit_number}.get(recipe.labels, _fit)
-    return fit if class_weight is None else partial(fit, class_weight=class_weight)
+def _fitter(recipe: ProbeRecipe) -> Any:
+    return {"multilabel": _fit_multilabel, "number": _fit_number}.get(recipe.labels, _fit)
 
 
 def _choose(
@@ -496,7 +494,6 @@ def _choose(
     vx: np.ndarray,
     vy: np.ndarray,
     parts: list[tuple[Any, Any]],
-    class_weight: list[float] | None = None,
 ) -> tuple[float, dict[str, Any]]:
     """The `C` with the best `select`, and the record of the choice. For each of `parts`, every
     `C` is fitted on its first rows (of `x`, `y`) and scored on its second ones (of `vx`, `vy`);
@@ -510,7 +507,7 @@ def _choose(
             f"row{'s' if rows != 1 else ''}): the classes {classes} have one value only in it. "
             + ("`folds`, or a larger `holdout`, helps" if where == "holdout" else "Add rows to it")
         )
-    fit, number = _fitter(recipe, class_weight), recipe.labels == "number"
+    fit, number = _fitter(recipe), recipe.labels == "number"
     scores = np.full((len(recipe.C), len(parts)), np.nan)
     losses = np.full_like(scores, np.nan)
     iterations: list[list[int]] = [[] for _ in recipe.C]
@@ -649,7 +646,8 @@ def _standardized(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _balance(recipe: ProbeRecipe, y: np.ndarray) -> dict[str, Any]:
-    """The rows of each class and its weight in the fit; empty without `class_weight`."""
+    """The rows of each class and its weight in the last fit, on all the training rows; empty
+    without `class_weight`."""
     from tysirai.train.balance import class_weights, count_classes, empty_classes
 
     if recipe.class_weight is None:
@@ -659,6 +657,30 @@ def _balance(recipe: ProbeRecipe, y: np.ndarray) -> dict[str, Any]:
     if isinstance(recipe.class_weight, str) and (empty := empty_classes(counts)):
         raise ValueError(f"class_weight: {', '.join(empty)}, so it cannot be balanced")
     return {**counts, "weights": class_weights(recipe.class_weight, counts)}
+
+
+def _weights(recipe: ProbeRecipe, y: np.ndarray, label: int | None = None) -> Any:
+    """The weights of one fit, by class; for `label` of several labels, those of its negatives
+    and positives. They come from the rows of the fit, so the rows that choose `C` have no part
+    in them. A class without a row in the fit has none: a holdout can take them all."""
+    from tysirai.train.balance import class_weights
+
+    rule = recipe.class_weight
+    if rule is None:
+        return None
+    present, rows = (v.tolist() for v in np.unique(y, return_counts=True))
+    if label is not None:
+        counts = {"negative": rows[:1], "positive": rows[1:]}
+        return {
+            0: 1.0,
+            1: rule[label] if isinstance(rule, list) else class_weights(rule, counts)[0],
+        }
+    given = (
+        [rule[k] for k in present]
+        if isinstance(rule, list)
+        else class_weights(rule, {"rows": rows})
+    )
+    return dict(zip(present, given, strict=True))
 
 
 def _classifier(recipe: ProbeRecipe, c: float, weight: dict[int, float] | None = None) -> Any:
@@ -712,12 +734,7 @@ def _fit_number(
 
 
 def _fit_multilabel(
-    x: np.ndarray,
-    y: np.ndarray,
-    recipe: ProbeRecipe,
-    c: float,
-    done: list[int] | None = None,
-    class_weight: list[float] | None = None,
+    x: np.ndarray, y: np.ndarray, recipe: ProbeRecipe, c: float, done: list[int] | None = None
 ) -> tuple[np.ndarray, np.ndarray]:
     """One binary logistic regression per class: weights `(K, D)` and bias `(K,)` on the raw
     features, the standardization folded in. A class with one value in the training rows gets
@@ -731,8 +748,7 @@ def _fit_multilabel(
         if len(np.unique(y[:, k])) < 2:
             b[k] = 1e4 if y[0, k] else -1e4
             continue
-        weight = None if class_weight is None else {0: 1.0, 1: class_weight[k]}
-        clf = _classifier(recipe, c, weight).fit(z, y[:, k])
+        clf = _classifier(recipe, c, _weights(recipe, y[:, k], k)).fit(z, y[:, k])
         w[k], b[k] = clf.coef_[0], clf.intercept_[0]
         most = max(most, int(np.max(clf.n_iter_)))
     if done is not None:
@@ -742,21 +758,14 @@ def _fit_multilabel(
 
 
 def _fit(
-    x: np.ndarray,
-    y: np.ndarray,
-    recipe: ProbeRecipe,
-    c: float,
-    done: list[int] | None = None,
-    class_weight: list[float] | None = None,
+    x: np.ndarray, y: np.ndarray, recipe: ProbeRecipe, c: float, done: list[int] | None = None
 ) -> tuple[np.ndarray, np.ndarray]:
     """Weights `(K, D)` and bias `(K,)` on the raw features, the standardization folded in.
     `done` gets the iterations of the fit."""
     if len(np.unique(y)) < 2:
         raise ValueError("the training rows hold one class only")
     mean, std = _standardized(x)
-    # the classes of these rows only: a holdout can take every row of a rare one
-    weight = None if class_weight is None else {int(k): class_weight[k] for k in np.unique(y)}
-    clf = _classifier(recipe, c, weight)
+    clf = _classifier(recipe, c, _weights(recipe, y))
     clf.fit((x - mean) / std, y)
     if done is not None:
         done.append(int(np.max(clf.n_iter_)))
