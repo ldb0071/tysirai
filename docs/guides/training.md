@@ -354,7 +354,7 @@ A recipe without `ema` trains as before. Tests: `tests/unit/test_trainer_ema.py`
 
 On Windows a checkpoint cannot be moved into place while another program, a virus scanner for example, has one of its files open. The run tries again for up to 10 s. When it still fails, the run says it and goes on without this checkpoint. It stops when the checkpoint is needed: the last one, that of a stop, and with `select` that of an epoch.
 
-The order of the samples depends only on the seed and the epoch, and a checkpoint keeps the random states, so a run stopped and resumed gives the same steps as a run that was never stopped. This holds where the computation itself is repeatable: on CPU it is tested, while on a GPU two runs with the same seed can already differ after the first steps (CUDA kernels that are not deterministic), so there a resumed run is as close to the uninterrupted one as a second uninterrupted run is. `--stop-after N` stops after N more steps with a checkpoint, counted from the step where the run starts or resumes, for jobs with a time limit (a resume with `--stop-after 50` runs 50 more steps); `--resume` continues from the last checkpoint and drops the log and validation lines written after it. A last checkpoint that is damaged (cut by a full disk, or a bad copy) is named, the run resumes from the one before, and the damaged one is renamed to `damaged-step-<N>`, so that no later resume takes it; nothing is deleted. An error of the disk or of the memory while a checkpoint is read is not damage: a failed read is tried once more, then the resume stops with that error and the checkpoints stay as they are, so the same command can be run again. On CPU, a run repeats exactly only with the same thread settings; `train.json` records them in `threads` (`torch.get_num_threads()`, `torch.get_num_interop_threads()`, `OMP_NUM_THREADS`, `MKL_NUM_THREADS`).
+The order of the samples depends only on the seed and the epoch, and a checkpoint keeps the random states, so a run stopped and resumed gives the same steps as a run that was never stopped. These are the states of torch, on the CPU and on the accelerators, and not those of `random` and `numpy.random`: a random transform of a dataset given in code (`with_transform`) must draw on the CPU from torch, else its images differ after a resume. This holds where the computation itself is repeatable: on CPU it is tested, while on a GPU two runs with the same seed can already differ after the first steps (CUDA kernels that are not deterministic), so there a resumed run is as close to the uninterrupted one as a second uninterrupted run is. `--stop-after N` stops after N more steps with a checkpoint, counted from the step where the run starts or resumes, for jobs with a time limit (a resume with `--stop-after 50` runs 50 more steps); `--resume` continues from the last checkpoint and drops the log and validation lines written after it. A last checkpoint that is damaged (cut by a full disk, or a bad copy) is named, the run resumes from the one before, and the damaged one is renamed to `damaged-step-<N>`, so that no later resume takes it; nothing is deleted. An error of the disk or of the memory while a checkpoint is read is not damage: a failed read is tried once more, then the resume stops with that error and the checkpoints stay as they are, so the same command can be run again. On CPU, a run repeats exactly only with the same thread settings; `train.json` records them in `threads` (`torch.get_num_threads()`, `torch.get_num_interop_threads()`, `OMP_NUM_THREADS`, `MKL_NUM_THREADS`).
 
 A loss that is not finite stops the run before the optimizer step, so the weights stay as they were. The message names the first node of the graph that gave a value that is not finite on the last batch of the step (or says that every node gave finite values, so the loss itself is not finite), and the rows of that batch: their `data.id` values, else their row numbers in the training rows.
 
@@ -459,7 +459,32 @@ tysirai sweep sweep.yaml --out runs/sweep --device cuda:0 --device cuda:1   # on
 
    `OUT/sweep.json` lists every configuration with its values, its status (`done`, `skipped`, `failed`), its attempts, its log, for a failure its category and error and, for a run with `select`, `selected`: the metric, its value, the epoch and the step of the model kept (one entry per seed with `seeds`); the command exits with 1 when one failed. A new call of the same sweep tries the failed configurations again.
 4. With several `--device`, as many runs go at once, each on its device. Recipes of other kinds (`pairs/1`, `probe/1`) have no resume and are not swept in this version. For a scheduler such as SLURM, write one job per configuration with `tysirai train --set`.
-5. Checked on CPU: four configurations of a small CNN (two learning rates, two batch sizes, 20 steps each) gave four complete runs in 39 s, and a second call skipped all four. Tests: `tests/unit/test_sweep.py`.
+5. **The ranking.** With `select` in the recipe, the sweep ends with its configurations from the best to the worst. `ranking` in `sweep.json` holds the same, and `tysirai sweep --out runs/sweep --show` prints the last result again without training (the sweep file is not needed):
+
+   ```text
+   rank  name            optimizer.lr  batch_size  accuracy, mean (lowest to highest) of the seeds
+   1     cfg-82d8ffe881  0.002034      64          1.000 (1.000 to 1.000), 3 seeds
+   2     cfg-eb9ac17438  0.0002716     32          0.9333 (0.8850 to 0.9700), 3 seeds
+   3     cfg-4392e6643c  0.000516      32          0.9000 (0.8150 to 0.9950), 3 seeds
+   Close to the first: cfg-4392e6643c.
+   The score of the first is the best of 3, so it is probably too good: evaluate it on data that the sweep did not use.
+   ```
+
+   With `seeds`, the mean over the seeds is ranked. A configuration is close to the first when their mean difference, seed by seed, is at most twice its standard error: these runs cannot tell the two apart. So a configuration whose seeds differ a lot can be close although another one with a better mean is not. One run per configuration cannot tell this at all, and the output says so. A configuration that failed, or that has no score for one of its seeds, is listed below as not ranked. There is no ranking when the configurations have different validation rows, targets, objectives, `seeds` or `select`, since their scores are not comparable.
+6. **Random search.** With more than two or three fields, a grid grows fast. `sample` and `space` in place of `grid` draw `n` configurations:
+
+   ```yaml
+   sweep: sweep/1
+   recipe: recipe.yaml
+   sample: {n: 20, seed: 0}
+   space:
+     optimizer.lr: {log_uniform: [1.0e-5, 1.0e-2]}
+     optimizer.weight_decay: {uniform: [0, 0.1]}
+     batch_size: [32, 64]
+   ```
+
+   `uniform` draws a number between the two, `log_uniform` does it on a log scale (for a learning rate), both with 4 digits; a list gives one of its values, also for whole numbers. The values depend only on the seed, so every computer draws the same ones, and a larger `n` keeps the first configurations and adds to them.
+7. Checked on CPU: four configurations of a small CNN (two learning rates, two batch sizes, 20 steps each) gave four complete runs in 39 s, and a second call skipped all four. Tests: `tests/unit/test_sweep.py`.
 
 ### 3.4 Evaluating the checkpoints
 
@@ -625,3 +650,78 @@ task: medical/classification/multiclass  # of the saved graph; default: the enco
 6. Prefix of a protocol (`data.prefix: age/utkface@v2`, for any kind of labels). The prefix graph of that protocol, for example the face detector and the alignment, runs on the images first, and the encoder reads its output, as in an evaluation. The prefix is part of the cache key. A row where the prefix finds nothing is left out of the fit, and `OUT/probe.json` records their number (`rows_without_prefix_output`).
 7. Handcrafted encoders. The encoder can be a graph without weights to learn: `texture.Histograms@1` gives histograms of LBP, LPQ and BSIF codes in the blocks of an image pyramid. The recipes `lbp-bsif-svr.yaml` and `pml-svr.yaml` of the age pack use it. `model` can be a graph file given relative to the recipe.
 8. There is no augmentation and no resume: the features are those of the images as stored. Tests: `tests/unit/test_probe.py` and `tests/unit/test_texture.py`.
+
+## 8. Arrays with missing cells
+
+A depth map, a range image or a signal often has cells without a measurement. The card says which stored value marks them (`missing`, [dataset cards](../reference/dataset-cards.md), section 12), and the node `array.Prepare@1` fills them and scales the others. This example trains a small network on depth maps in metres, where 0 means missing.
+
+The entry in the card:
+
+```yaml
+samples:
+  id: "{path}"
+  media: {depth: array}
+  arrays:
+    depth: {shape: [1, 64, 64], stored: uint16, scale: 0.001, unit: m, missing: 0}
+layers:
+  label: {type: cls.label, scheme: the class of the object}
+```
+
+The graph, `depth.json`:
+
+```json
+{
+  "schema": "graph/1",
+  "task": "image-classification",
+  "inputs": {"depth": "tensor"},
+  "nodes": {
+    "prepare": {"type": "array.Prepare@1",
+                "args": {"missing": 0, "fill": "mean", "mean": [4.0], "std": [1.2], "clip": [0.2, 10.0]},
+                "inputs": {"values": "depth"}},
+    "conv": {"type": "torch.nn.Conv2d", "args": {"in_channels": 1, "out_channels": 24, "kernel_size": 3, "stride": 4},
+             "inputs": {"x": "prepare:values"}},
+    "act": {"type": "torch.nn.ReLU", "inputs": {"x": "conv:out"}},
+    "flat": {"type": "torch.nn.Flatten", "inputs": {"x": "act:out"}},
+    "head": {"type": "cls.LinearHead@1", "args": {"in_features": 6144, "num_classes": 2},
+             "inputs": {"features": "flat:out"}}
+  },
+  "outputs": {"cls:logits": "head:logits", "cls:probs": "head:probs", "cls:label": "head:label"}
+}
+```
+
+The recipe names the medium, and nothing else changes:
+
+```yaml
+recipe: recipe/1
+model: depth.json
+data:
+  train: [{dataset: lab/Depth@v1, split: train}]
+  media: depth
+  target: label
+loss: {type: cross_entropy, logits: "head:logits"}
+optimizer: {name: adam, lr: 0.002}
+epochs: 20
+batch_size: 64
+```
+
+```bash
+tysirai train depth.yaml --out runs/depth --check
+tysirai train depth.yaml --out runs/depth
+tysirai evaluate file://runs/depth/model --protocol lab/depth@v1
+```
+
+The steps of the node, always in this order:
+
+| Step | Argument | Meaning |
+|---|---|---|
+| 1 | `missing` | The value that means missing, as in the card, or `"nan"`. Without it every value counts. |
+| 2 | `clip` | The lowest and the highest value, for the outliers of a sensor. A missing cell is not concerned. |
+| 3 | `mean`, `std` | One value per channel, in the unit of the card. |
+| 4 | `fill` | What a missing cell gets: `mean` (default), which is 0 after the scaling, or a number in the unit of the card. |
+| 5 | `mask` | `true` adds one channel per input channel, 1 where the cell is missing. The next layer then has twice as many input channels. |
+
+1. Compute `mean` and `std` without the missing cells. With them, the scale is wrong.
+2. The output `mask` is True where a cell is missing, for a node of your own that needs it.
+3. The arrays are `(B, C, H, W)`, `(B, C, T)` or of any other rank with the channels second, or a list of arrays. A list of equal sizes is stacked to one batch; with different sizes the output is a list too, and the next node must accept one.
+4. The node does not resize: a depth must not be interpolated across a missing cell.
+5. The settings are part of the graph, so the model prepares its input in the same way in an evaluation, a pipeline and an export.

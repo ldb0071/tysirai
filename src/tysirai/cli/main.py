@@ -542,8 +542,8 @@ def data_audit(
         return
     sizes = ", ".join(f"{split} ({n:,})" for split, n in report["splits"].items())
     console.print(escape(f"{report['dataset']}: {sizes}"), soft_wrap=True)
-    for split in report["absent"]:
-        console.print(escape(f"  not checked, not on this computer: {split}"), soft_wrap=True)
+    for split, why in report["absent"].items():
+        console.print(escape(f"  not checked: {split}: {why}"), soft_wrap=True)
     if not report["images"]:
         console.print("  the samples have no image file, so identical ones are not searched")
     for item in report["findings"]:
@@ -593,6 +593,8 @@ def data_make(
 
 def _show_archives(result: dict[str, Any], verb: str, as_json: bool) -> None:
     """The plan or the result of a download or an extraction."""
+    from tysirai.data.archives import NO_RULE
+
     if as_json:
         typer.echo(json.dumps(result, indent=2))
         return
@@ -618,6 +620,8 @@ def _show_archives(result: dict[str, Any], verb: str, as_json: bool) -> None:
     folder = escape(result["folder"])
     if not result["done"]:
         console.print(f"Nothing is written yet. Add --yes to {verb} into {folder}")
+    elif NO_RULE in result["skipped"].values():
+        console.print(f"[bold red]not complete:[/] {folder}")
     elif not result["missing"]:
         console.print(f"complete: {folder}")
     for name, item in result.get("alternatives", {}).items():
@@ -1219,10 +1223,13 @@ def _fields(given: list[str]) -> dict[str, Any]:
 
 @app.command("sweep")
 def sweep_command(
-    file: Annotated[
-        Path, typer.Argument(exists=True, dir_okay=False, help="Sweep file (sweep/1).")
-    ],
     out: Annotated[Path, typer.Option("--out", help="Folder of the sweep.")],
+    file: Annotated[
+        Path | None,
+        typer.Argument(
+            exists=True, dir_okay=False, help="Sweep file (sweep/1); not needed with --show."
+        ),
+    ] = None,
     device: Annotated[
         list[str] | None,
         typer.Option(help="A device for one run at a time (cuda:0); repeat it to run several."),
@@ -1230,14 +1237,20 @@ def sweep_command(
     trust_code: Annotated[
         bool, typer.Option("--trust-code", help="Allow code named by the graph.")
     ] = False,
+    show: Annotated[
+        bool, typer.Option("--show", help="Print the last result in --out again; train nothing.")
+    ] = False,
     json_out: Annotated[bool, typer.Option("--json", help="Machine-readable output.")] = False,
 ) -> None:
-    """Train every configuration of a sweep file (a recipe and values of its fields); a
-    complete configuration is skipped, so the same command continues a stopped sweep."""
+    """Train every configuration of a sweep file (a recipe and values of its fields) and rank
+    them by the score of `select`; a complete configuration is skipped, so the same command
+    continues a stopped sweep."""
+    from tysirai.train.sweep import ranking_lines
+
     try:
         summary = service.sweep(
             file, out, devices=device, trust_code=trust_code,
-            progress=lambda m: errors.print(escape(m)),
+            progress=lambda m: errors.print(escape(m)), show=show,
         )  # fmt: skip
     except ServiceError as exc:
         _fail(exc)
@@ -1250,6 +1263,8 @@ def sweep_command(
         typer.echo(f"{row['name']}  {row['status']:<8} {values}")
     failed = sum(r["status"] == "failed" for r in rows)
     typer.echo(f"{len(rows) - failed} of {len(rows)} configurations complete; {out / 'sweep.json'}")
+    for line in ranking_lines(summary):
+        typer.echo(line)
     if failed:
         raise typer.Exit(1)
 
