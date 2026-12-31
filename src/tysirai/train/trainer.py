@@ -516,12 +516,16 @@ def _train(
     rule = None if recipe.loss is None else recipe.loss.class_weight
     uneven = kind == "bce" or (rule is not None and not recipe.mixes)
     sampled = recipe.data.sample is not None
-    labels: Any = rows[recipe.data.target] if sampled or (uneven and not custom) else None
+    labels: Any = None
+    if sampled:  # read once, for the draws of every epoch
+        # a transform of the dataset may draw from the generator of the steps
+        with torch.random.fork_rng(devices=[]):
+            labels = list(rows[recipe.data.target])
+    elif uneven and not custom:
+        labels = rows[recipe.data.target]
     weight = 0.0
     class_weight: list[float] | None = None
     balance = rule is not None or sampled  # the classes are counted at the first batch
-    if sampled:
-        labels = list(labels)  # read once, for the draws of every epoch
     opened = log.open("a", encoding="utf-8", newline="\n") if main else contextlib.nullcontext()
     if track is None and resume and (out / "mlflow.json").is_file():
         track = "mlflow"  # the curves of a tracked run go on in its MLflow run

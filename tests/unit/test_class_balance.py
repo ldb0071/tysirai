@@ -222,7 +222,8 @@ def test_the_labels_of_a_transform_are_counted_from_whole_rows(tmp_path: Path) -
     assert record["positive"][:2] == [6, 18] and record["negative"][:2] == [18, 6]
 
 
-def test_the_count_leaves_the_draws_of_a_transform(tmp_path: Path) -> None:
+@pytest.mark.parametrize("sampled", [False, True])
+def test_the_count_leaves_the_draws_of_a_transform(tmp_path: Path, sampled: bool) -> None:
     def noisy(batch: dict[str, Any]) -> dict[str, Any]:  # random images, fixed labels
         images = [
             PIL.fromarray((np.array(i) * float(0.5 + torch.rand(()) / 2)).astype(np.uint8))
@@ -230,8 +231,9 @@ def test_the_count_leaves_the_draws_of_a_transform(tmp_path: Path) -> None:
         ]
         return {"image": images, "label": batch["label"]}
 
-    made = recipe(tmp_path, {**BALANCED, "type": "bce"})
-    data = rows(multilabel=True).with_transform(noisy)
+    change = {"data": {"sample": "balanced"}} if sampled else {"loss": {**BALANCED, "type": "bce"}}
+    made = recipe(tmp_path, **change)
+    data = rows(multilabel=not sampled).with_transform(noisy)
     train(made, tmp_path / "whole", data=data, device="cpu")
     train(made, tmp_path / "cut", data=data, device="cpu", stop_after=4)
     train(made, tmp_path / "cut", data=data, device="cpu", resume=True)
