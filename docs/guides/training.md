@@ -364,7 +364,8 @@ select: {metric: balanced_accuracy}   # with either one
 4. **The count** is made once, at the first step, on the training rows after the `ids` files.
    `train.json` gives it as `classes`, with the weights of `class_weight`. A resume counts again and
    stops when the numbers changed. A class without a training row stops the run with its number, since nothing can
-   balance it; a list of weights needs no such row.
+   balance it; a list of weights needs no such row. The labels are read more than once, so a
+   transform of the dataset (`with_transform`) must give a row the same label every time.
 5. **The cost.** Both change what the scores mean: the model sees a rare class more often than it
    occurs, so its probability is too high and the model is less calibrated. When the
    probabilities matter, train without either and move the decision afterwards: choose the

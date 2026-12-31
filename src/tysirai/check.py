@@ -276,7 +276,8 @@ def _classes(checks: _Checks, recipe: Any, rows: Any, model: Any) -> None:
         said += f" (the 3 most common and the 3 rarest of {classes})"
     metric = None if recipe.select is None else recipe.select.metric
     if metric == "accuracy" and max(counts) > 10 * min(counts):
-        fix = "select balanced_accuracy or f1_macro; see also loss.class_weight and data.sample"
+        other = "balanced_accuracy or f1_macro" if classes > 2 else "balanced_accuracy"
+        fix = f"select {other}; see also loss.class_weight and data.sample"
         said += "; `accuracy` hardly counts the rare ones"
         checks.append(Check("classes", "warn", said, fix))
     else:

@@ -143,6 +143,8 @@ def test_the_check_shows_the_shares_of_the_classes(
     shares = "0: 91.7%, 1: 8.3%, 2: 0.0%" if missing else "0: 75.0%, 2: 16.7%, 1: 8.3%"
     assert shares in found["detail"]
     assert found["status"] == ("warn" if missing else "ok")  # 11 times, and 9 times
+    if missing:
+        assert found["fix"].startswith("select balanced_accuracy or f1_macro;")
     assert _train(place, _recipe(place))[1]["classes"][0]["status"] == "ok"  # by f1_macro
     loss = {"type": "cross_entropy", "logits": "head:logits", "class_weight": "balanced"}
     code, by = _train(place, _recipe(place, loss=loss))
@@ -150,6 +152,19 @@ def test_the_check_shows_the_shares_of_the_classes(
         assert code == 1 and "class 2 has no training row" in by["classes"][0]["detail"]
     else:
         assert code == 0 and by["class weights"][0]["detail"] == "0: 0.444, 1: 4, 2: 2"
+
+
+@pytest.mark.parametrize("place", [[0] * 11 + [1]], indirect=True)
+def test_the_check_names_a_metric_that_two_classes_have(place: Path) -> None:
+    text = (place / "graph.json").read_text(encoding="utf-8")
+    assert text.count('"num_classes": 3') == 1
+    text = text.replace('"num_classes": 3', '"num_classes": 2')
+    (place / "graph.json").write_text(text, encoding="utf-8")
+    rows = [{"dataset": "lab/Toy@v1", "split": "train"}]  # the val split has a third class
+    data = {"train": rows, "val": rows, "media": "image", "target": "label"}
+    by = _train(place, _recipe(place, data=data, select={"metric": "accuracy"}))[1]
+    (found,) = by["classes"]
+    assert found["status"] == "warn" and found["fix"].startswith("select balanced_accuracy; see")
 
 
 def test_the_check_names_the_trained_weights_without_decay(

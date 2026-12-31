@@ -222,6 +222,22 @@ def test_the_labels_of_a_transform_are_counted_from_whole_rows(tmp_path: Path) -
     assert record["positive"][:2] == [6, 18] and record["negative"][:2] == [18, 6]
 
 
+def test_the_count_leaves_the_draws_of_a_transform(tmp_path: Path) -> None:
+    def noisy(batch: dict[str, Any]) -> dict[str, Any]:  # random images, fixed labels
+        images = [
+            PIL.fromarray((np.array(i) * float(0.5 + torch.rand(()) / 2)).astype(np.uint8))
+            for i in batch["image"]
+        ]
+        return {"image": images, "label": batch["label"]}
+
+    made = recipe(tmp_path, {**BALANCED, "type": "bce"})
+    data = rows(multilabel=True).with_transform(noisy)
+    train(made, tmp_path / "whole", data=data, device="cpu")
+    train(made, tmp_path / "cut", data=data, device="cpu", stop_after=4)
+    train(made, tmp_path / "cut", data=data, device="cpu", resume=True)
+    same(tmp_path / "whole", tmp_path / "cut")
+
+
 def test_a_list_has_one_weight_for_each_class(tmp_path: Path) -> None:
     with pytest.raises(TrainingError, match=r"2 weights for the 3 classes"):
         train(recipe(tmp_path, {"class_weight": [1, 2]}), tmp_path / "o", data=rows(), device="cpu")

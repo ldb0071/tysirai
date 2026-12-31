@@ -960,7 +960,9 @@ def _balance(
 ) -> list[float] | None:
     """The weights of the classes for the loss, None with `data.sample`. The count of each class
     and the weights go to `classes.json`; a resume counts again, and refuses other numbers."""
-    found = class_balance(recipe, rows, classes)
+    # a transform of the dataset may draw from the generator of the steps
+    with torch.random.fork_rng(devices=[]):
+        found = class_balance(recipe, rows, classes)
     saved = out / "classes.json"
     if restoring and saved.is_file():
         was = json.loads(saved.read_text(encoding="utf-8"))
