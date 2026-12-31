@@ -160,6 +160,21 @@ def test_scores_of_different_validations_are_not_ranked(
     assert found["ranked"] == [] and field.split(".0")[0] in found["problem"]
 
 
+def test_other_seeds_or_other_rows_of_an_ids_file_are_not_ranked(tmp_path: Path) -> None:
+    seeds = write(tmp_path, {"grid": {"seeds": [[0, 1], [0, 2]], LR: [0.1]}})
+    found = run_sweep(seeds, tmp_path / "a", runner=lambda *a: 1)["ranking"]
+    assert found["ranked"] == [] and "differ in seeds" in found["problem"]
+    # `data.id` names the column that an ids file selects by: it matters only with one
+    ids = {"grid": {"data.id": ["name", "number"], LR: [0.1]}}
+    (tmp_path / "val.txt").write_text("1\n", encoding="utf-8")
+    val = [{"dataset": "toy/Text@v1", "split": "val", "ids": "val.txt"}]
+    listed = write(tmp_path, ids, data={**RECIPE["data"], "val": val})
+    found = run_sweep(listed, tmp_path / "b", runner=trainer({0.1: 0.5}))["ranking"]
+    assert found["ranked"] == [] and "differ in data.id" in found["problem"]
+    plain = run_sweep(write(tmp_path, ids), tmp_path / "c", runner=trainer({0.1: 0.5}))
+    assert len(plain["ranking"]["ranked"]) == 2
+
+
 def test_the_command_prints_the_ranking(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     scores = {
         0.1: [0.80, 0.90, 0.85],
@@ -186,8 +201,13 @@ def test_the_command_prints_the_ranking(tmp_path: Path, monkeypatch: pytest.Monk
     assert "best of 3" in text and "did not use" in text
 
     monkeypatch.setattr("tysirai.train.sweep._Processes.run", lambda *a: pytest.fail("it trains"))
-    again = CliRunner().invoke(app, ["sweep", str(file), "--out", str(out), "--show"])
-    assert again.stdout == result.stdout and again.exit_code == 1
+    for given in ([str(file)], []):  # the sweep file is not read
+        again = CliRunner().invoke(app, ["sweep", *given, "--out", str(out), "--show"])
+        assert again.stdout == result.stdout and again.exit_code == 1
+    without = CliRunner().invoke(app, ["sweep", "--out", str(out)])
+    assert without.exit_code == 2 and "sweep file" in without.output
+    # a device of another computer does not matter either: nothing trains
+    assert service.sweep(None, out, show=True, devices=["cuda:99"])["ranking"]["ranked"]
 
 
 def test_one_run_per_configuration_cannot_tell_which_are_close(
@@ -208,9 +228,26 @@ def test_show_needs_a_sweep_that_ran(tmp_path: Path) -> None:
     old = {"sweep": "sweep.yaml", "recipe": "recipe.yaml", "configurations": []}  # before #944
     (out / "sweep.json").write_text(json.dumps(old), encoding="utf-8")
     assert "again" in service.sweep(file, out, show=True)["ranking"]["problem"]
-    (out / "sweep.json").write_text("[1]", encoding="utf-8")
-    with pytest.raises(service.ServiceError, match=r"sweep.json"):
-        service.sweep(file, out, show=True)
+    for wrong in ("[1]", '{"configurations": [], "ranking": {}}', '{"configurations": [{}]}'):
+        (out / "sweep.json").write_text(wrong, encoding="utf-8")
+        with pytest.raises(service.ServiceError, match=r"not the summary of a sweep"):
+            service.sweep(file, out, show=True)
+
+
+def test_the_last_summary_stays_until_the_next_one_is_complete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ranked(tmp_path, {0.1: 0.5})
+    before = (tmp_path / "out" / "sweep.json").read_text(encoding="utf-8")
+
+    def stopped(source: Path, target: Path) -> None:
+        assert json.loads(source.read_text(encoding="utf-8"))["ranking"]["ranked"]
+        assert target.read_text(encoding="utf-8") == before
+        raise OSError("stopped")
+
+    monkeypatch.setattr("tysirai.train.sweep.replace", stopped)
+    with pytest.raises(OSError, match="stopped"):
+        ranked(tmp_path, {0.1: 0.5, 0.2: 0.6})
 
 
 SPACE: dict[str, Any] = {
@@ -252,6 +289,9 @@ def test_a_drawn_value_is_used_once() -> None:
         drawn(5, space=small)
     with pytest.raises(SweepError, match="batch_size: each value once"):
         drawn(1, space={"batch_size": [8, 8]})
+    with pytest.raises(SweepError, match="lr: each value once"):  # one number, written twice
+        drawn(1, space={LR: [1, 1.0]})
+    assert drawn(1, space={"data.val_on_test": [True, 1]})  # not a number and its text
 
 
 @pytest.mark.parametrize(

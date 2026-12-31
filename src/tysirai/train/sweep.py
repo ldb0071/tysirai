@@ -59,6 +59,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from tysirai.core.schema import load_yaml
+from tysirai.files import replace
 from tysirai.train import attempts
 
 if TYPE_CHECKING:
@@ -151,7 +152,9 @@ def _check_values(what: str, fields: Mapping[str, Any]) -> None:
     if empty := [k for k, v in lists.items() if not v]:
         raise SweepError(f"{what}: no values for {empty}")
     for key, values in lists.items():  # twice, a value would train twice into one folder (#810)
-        seen = Counter(json.dumps(v, sort_keys=True, default=str) for v in values)
+        # 1 and 1.0 are one number, whichever the field makes of them
+        same = [int(v) if isinstance(v, float) and v.is_integer() else v for v in values]
+        seen = Counter(json.dumps(v, sort_keys=True, default=str) for v in same)
         if twice := sorted(v for v, n in seen.items() if n > 1):
             raise SweepError(f"{what}: {key}: each value once, got {', '.join(twice)} twice")
 
@@ -183,7 +186,8 @@ def random_values(spec: SweepFile) -> list[dict[str, Any]]:
         found.setdefault(config_name(values), values)
         if len(found) == n:
             return list(found.values())
-    raise SweepError(f"sample: the space gives fewer than {n} different configurations")
+    raise SweepError(f"sample: {100 * n} draws gave fewer than {n} different configurations: "
+                     "the space is too small")  # fmt: skip
 
 
 def config_name(values: dict[str, Any]) -> str:
@@ -227,6 +231,9 @@ def _comparable(recipes: Sequence[Recipe]) -> str | None:
         "select.mode": lambda r: r.select and r.select.mode,
         "data.val": lambda r: r.data.val,
         "data.target": lambda r: r.data.target,
+        # the column by which the `ids` files of `data.val` select their rows
+        "data.id": lambda r: r.data.id if any(s.ids for s in r.data.val) else None,
+        "seeds": lambda r: r.seeds and sorted(r.seeds),  # paired by seed in `_close`
         "objective": lambda r: r.objective,  # the loss of an objective is its score
     }
     for name, read in fields.items():
@@ -330,12 +337,15 @@ def read_summary(out: Path) -> dict[str, Any]:
         raise SweepError(f"no {SUMMARY} in {out}: a sweep writes it when it ends")
     try:
         summary: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
-        summary["configurations"][:0]
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+        none: dict[str, Any] = {"metric": None, "mode": None, "ranked": [], "not_ranked": []}
+        why = "made by an older version; run the sweep again, complete runs are skipped"
+        summary = {"ranking": {**none, "problem": why}, **summary}
+        for row in summary["configurations"]:  # all that the command prints
+            _ = row["name"], row["status"], row["values"].items()
+        ranking_lines(summary)
+    except (OSError, ValueError, LookupError, TypeError, AttributeError) as exc:
         raise SweepError(f"{path}: not the summary of a sweep") from exc
-    none: dict[str, Any] = {"metric": None, "mode": None, "ranked": [], "not_ranked": []}
-    why = "made by an older version; run the sweep again, complete runs are skipped"
-    return {"ranking": {**none, "problem": why}, **summary}
+    return summary
 
 
 def _complete(folder: Path, seeds: list[int] | None) -> bool:
@@ -544,5 +554,7 @@ def run_sweep(
         "ranking": rank(rows, recipes, out),
     }  # fmt: skip
     out.mkdir(parents=True, exist_ok=True)
-    (out / SUMMARY).write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    part = out / f"{SUMMARY}.part"  # `--show` reads the last summary until this one is complete
+    part.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    replace(part, out / SUMMARY)
     return summary

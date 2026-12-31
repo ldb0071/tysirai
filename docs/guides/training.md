@@ -447,7 +447,7 @@ tysirai sweep sweep.yaml --out runs/sweep --device cuda:0 --device cuda:1   # on
 
    `OUT/sweep.json` lists every configuration with its values, its status (`done`, `skipped`, `failed`), its attempts, its log, for a failure its category and error and, for a run with `select`, `selected`: the metric, its value, the epoch and the step of the model kept (one entry per seed with `seeds`); the command exits with 1 when one failed. A new call of the same sweep tries the failed configurations again.
 4. With several `--device`, as many runs go at once, each on its device. Recipes of other kinds (`pairs/1`, `probe/1`) have no resume and are not swept in this version. For a scheduler such as SLURM, write one job per configuration with `tysirai train --set`.
-5. **The ranking.** With `select` in the recipe, the sweep ends with its configurations from the best to the worst. `ranking` in `sweep.json` holds the same, and `tysirai sweep sweep.yaml --out runs/sweep --show` prints the last result again without training:
+5. **The ranking.** With `select` in the recipe, the sweep ends with its configurations from the best to the worst. `ranking` in `sweep.json` holds the same, and `tysirai sweep --out runs/sweep --show` prints the last result again without training (the sweep file is not needed):
 
    ```text
    rank  name            optimizer.lr  batch_size  accuracy, mean (lowest to highest) of the seeds
@@ -458,7 +458,7 @@ tysirai sweep sweep.yaml --out runs/sweep --device cuda:0 --device cuda:1   # on
    The score of the first is the best of 3, so it is probably too good: evaluate it on data that the sweep did not use.
    ```
 
-   With `seeds`, the mean over the seeds is ranked. A configuration is close to the first when their mean difference, seed by seed, is at most twice its standard error: these runs cannot tell the two apart. So a configuration whose seeds differ a lot can be close although another one with a better mean is not. One run per configuration cannot tell this at all, and the output says so. A configuration that failed, or that has no score for one of its seeds, is listed below as not ranked. There is no ranking when the configurations have different validation splits, targets, objectives or `select`, since their scores are not comparable.
+   With `seeds`, the mean over the seeds is ranked. A configuration is close to the first when their mean difference, seed by seed, is at most twice its standard error: these runs cannot tell the two apart. So a configuration whose seeds differ a lot can be close although another one with a better mean is not. One run per configuration cannot tell this at all, and the output says so. A configuration that failed, or that has no score for one of its seeds, is listed below as not ranked. There is no ranking when the configurations have different validation rows, targets, objectives, `seeds` or `select`, since their scores are not comparable.
 6. **Random search.** With more than two or three fields, a grid grows fast. `sample` and `space` in place of `grid` draw `n` configurations:
 
    ```yaml

@@ -956,10 +956,13 @@ def _fields(given: list[str]) -> dict[str, Any]:
 
 @app.command("sweep")
 def sweep_command(
-    file: Annotated[
-        Path, typer.Argument(exists=True, dir_okay=False, help="Sweep file (sweep/1).")
-    ],
     out: Annotated[Path, typer.Option("--out", help="Folder of the sweep.")],
+    file: Annotated[
+        Path | None,
+        typer.Argument(
+            exists=True, dir_okay=False, help="Sweep file (sweep/1); not needed with --show."
+        ),
+    ] = None,
     device: Annotated[
         list[str] | None,
         typer.Option(help="A device for one run at a time (cuda:0); repeat it to run several."),
