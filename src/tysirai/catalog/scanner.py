@@ -257,7 +257,9 @@ def check_copy(
             if record.sha256 != sha:
                 copy.changed.append(rel)
     bad = set(copy.missing) | set(copy.changed)
-    copy.splits_ok = [s for s, names in variant.splits.items() if not set(names) & bad]
+    of_splits = {rel for rels in variant.splits.values() for rel in rels}
+    if set(copy.changed) <= of_splits:  # any split can use another file, such as a table of labels
+        copy.splits_ok = [s for s, names in variant.splits.items() if not set(names) & bad]
     listed = set(variant.files)
     folders = {PurePosixPath(rel).parent for rel in variant.files}
     suffixes = {PurePosixPath(rel).suffix for rel in variant.files}
@@ -424,8 +426,17 @@ def verify_split(
     changes of a copy. `rehash=True` hashes every file. Neither binds the later read to the
     checked bytes: the checks protect against accidental changes of the user's own data, not
     against another party that can write the files while they are read.
+
+    A file of no split, such as a table of labels, is checked too when it is there: its reader
+    says when one that it needs is missing. Of a card with a list, the caller checks the tables.
     """
-    return verify_files(copy, card, card.variants[copy.variant].splits[split], registry, rehash)
+    variant = card.variants[copy.variant]
+    paths = verify_files(copy, card, variant.splits[split], registry, rehash)
+    if card.listed is None:
+        of_splits = {rel for rels in variant.splits.values() for rel in rels}
+        shared = [r for r in variant.files if r not in of_splits and Path(copy.root, r).is_file()]
+        verify_files(copy, card, shared, registry, rehash)
+    return paths
 
 
 def verify_files(

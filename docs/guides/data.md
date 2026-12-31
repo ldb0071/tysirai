@@ -22,7 +22,7 @@ which at least one has the right SHA-256, is a copy. The scan reports, for each 
 
 | Column | Meaning |
 |---|---|
-| Complete splits | Splits whose files are all present and correct; only these can be loaded. |
+| Complete splits | Splits whose files are all present and correct; only these can be loaded. When a file of no split, such as a table of labels, is changed, no split is complete, since any split can use it. A missing one, such as a README, changes nothing. |
 | Missing | Files of the card not found in the folder. |
 | Changed | Files found whose SHA-256 differs from the card; the scan exits with 1, unless the folder is a complete copy of another version of the same dataset that holds exactly those files (versions can share file paths). |
 | Extra | Files next to the files of the copy, with the same suffix, that the card does not list. |
@@ -135,7 +135,8 @@ tysirai.load_dataset(
    files that are equal byte by byte are found (Section 7 has a search for the others).
 4. A part without a sample is an error.
 5. A label with the same name and another type, such as a real and an apparent age, is an error.
-   `mix=["age"]` joins them all the same.
+   `mix=["age"]` joins them all the same. So is a label whose values have other names in the
+   cards, such as `White` in one and `caucasian` in the other.
    With the same type, read the `scheme` of each card: an estimated age is not a known age.
 6. In a training recipe, list the datasets under `train` with the split as text,
    `all?parts=train:0.8,test:0.2&seed=1&part=train`. These are the same samples.
