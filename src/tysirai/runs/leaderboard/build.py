@@ -578,10 +578,13 @@ def _with_curve(
     run: Run, protocol: Protocol, dataset: str, scores: dict[str, Any]
 ) -> dict[str, Any]:
     """The `scores` of a single-label dataset with `error_at_coverage`, computed from the
-    predictions for a run whose protocol has no metric that saves it (#965)."""
+    predictions for a run whose protocol has no metric that saves it (#965). It counts the
+    samples that the scores count: not those that the prefix dropped."""
     if protocol.multiclass is None or "error_at_coverage" in scores:
         return scores
-    records = run.predictions(dataset)
+    records = [
+        r for r in run.predictions(dataset) if not protocol.prefix_found or r.get("found", True)
+    ]
     found = score_multiclass(
         [r["prediction"] for r in records],
         [int(r["label"]) for r in records],
@@ -590,7 +593,7 @@ def _with_curve(
         primary="aurc",
         resamples=0,
     )
-    return {**scores, "error_at_coverage": found.curve}
+    return {**scores, "error_at_coverage": found.curve} if found.curve else scores
 
 
 def _made_with(runs: Sequence[Run]) -> dict[str, list[str | None]]:

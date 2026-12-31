@@ -24,12 +24,13 @@ RECORDS = [
 ]
 
 
-def _run() -> Any:
-    return SimpleNamespace(id="r", predictions=lambda name: RECORDS)
+def _run(records: list[dict[str, Any]] = RECORDS) -> Any:
+    return SimpleNamespace(id="r", predictions=lambda name: records)
 
 
 def _protocol(**more: Any) -> Any:
-    return SimpleNamespace(**{"multiclass": SimpleNamespace(classes=["a", "b"]), **more})
+    given = {"multiclass": SimpleNamespace(classes=["a", "b"]), "prefix_found": False}
+    return SimpleNamespace(**given | more)
 
 
 def test_the_build_adds_the_curve_of_a_run_without_one() -> None:
@@ -39,6 +40,18 @@ def test_the_build_adds_the_curve_of_a_run_without_one() -> None:
     assert len(curve) == 20 and "error_at_coverage" not in scores
     # 25%, 50%, 75% and 100% of the samples: 1, 2, 3 and 4 of them
     assert [curve[i] for i in (4, 9, 14, 19)] == [0, 0.5, pytest.approx(1 / 3), 0.5]
+
+
+def test_the_curve_leaves_out_the_samples_that_the_prefix_dropped() -> None:
+    """As the scores of the run do (`not_found: drop`)."""
+    seen = [{"label": 0, "prediction": [0.9, 0.1], "found": True}] * 60
+    lost = [{"label": 0, "prediction": None, "found": False}] * 40
+    scores = {"n": 60, "no_face": 40, "accuracy": 1.0}
+    drop = _protocol(prefix_found=True)
+    assert _with_curve(_run(seen + lost), drop, "X", scores)["error_at_coverage"] == [0] * 20
+    kept = _with_curve(_run(seen + lost), _protocol(), "X", scores)  # another `not_found`
+    assert kept["error_at_coverage"][-1] == pytest.approx(0.4)
+    assert _with_curve(_run(lost), drop, "X", {"n": 0}) == {"n": 0}  # nothing to draw
 
 
 def test_the_build_keeps_the_curve_of_the_run_and_other_families() -> None:
