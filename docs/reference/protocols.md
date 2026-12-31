@@ -38,6 +38,7 @@ A `protocol/1` file is read as `protocol/2`; it cannot use the fields added by `
 | `multiclass` | Single-label classification only: `classes`, the class names in the order of the model probabilities; the target is the class number. See Section 15. |
 | `vqa` | Visual question answering only: `kind`, a layer with the kind of each question, and `values`, its values mapped to `closed` or `open`; both left out (`vqa: {}`), a question is closed when its answer is yes or no. See Section 14. |
 | `generation` | Generated sets only: how the samples are drawn (`samples`, `sets`, `first_seed`, `solver`, `steps`) and, optionally, the encoder whose output is compared (`features`). See Section 16. |
+| `corruptions` | Optional: also score the model on changed copies of the test images: `set`, the changes with their version (`corruptions/basic@v1`), and `levels`, 1 to 5 (`[1, 3, 5]` by default). See Section 17. |
 | `age_groups` | Edges of the age groups of the MAE by group: `[0, 13, 20]` gives 0-12, 13-19 and 20+. |
 | `by_layers` | Layers of the dataset cards whose values split the MAE (`mae_by_layer`), for example `[gender, race]`. Numeric metrics with `mae` only; every dataset must have the layers. The run records the values of each sample (`layers`). |
 | `classes` | Lower edges of the classes of `class_accuracy` and `one_off`: `[0, 3, 10]` gives the classes 0-2, 3-9 and 10+, numbered 0, 1, 2. Only with these two metrics, and without `clip` or `age_groups`. |
@@ -443,3 +444,37 @@ datasets:
 7. **Precision.** `precision` is that of the network while it draws (`no` by default). A protocol without the field keeps the hash that it had.
 
 The metrics are computed by torchmetrics (extra `generate`), on the given features. They are the FID and the KID only with the features of the Inception network of those papers.
+
+## 17. Changed test images
+
+Photos of real use are often noisier, less sharp or darker than those of a test set. A protocol with a `corruptions` section measures how much of its score a model keeps on such images:
+
+```yaml
+corruptions: {set: corruptions/basic@v1, levels: [1, 3, 5]}
+```
+
+1. **Passes.** The model runs on the images as they are, then once for every change and level: 16 passes over the data for the section above. The primary metric, the averages and the ranking are those of the images as they are.
+2. **Images.** A change is applied to the decoded image at its own size, before the prefix and the model read it. Its random numbers come from the sample id, the change and the level. So every model sees the same changed images, whatever the batch size and the shards.
+3. **Scores.** `metrics.json` has a part `corruptions`. For each dataset it gives the metrics of the protocol for every change and level (`scores`), their mean (`mean`), and how much worse this mean is than the usual score (`loss`, above 0 is worse for every metric). A metric that is undefined in one pass has no mean, and the changed images get no confidence interval.
+4. **Protocols.** Text, numeric, binary, single-label, multi-label, detection and segmentation protocols that read images. Other protocols refuse the section.
+
+`corruptions/basic@v1` has five changes. None of them moves the content, so labels, boxes and masks stay right. The levels of the first four are those of ImageNet-C (Hendrycks and Dietterich, 2019):
+
+| Change | What it does | Levels 1 to 5 |
+|---|---|---|
+| `noise` | Gaussian noise on every pixel; a gray image stays gray | standard deviation 0.08, 0.12, 0.18, 0.26, 0.38 of the full range |
+| `blur` | Gaussian blur | standard deviation 1, 2, 3, 4, 6 pixels for a short side of 224, in proportion for other sizes |
+| `jpeg` | JPEG compression, with halved color resolution | quality 25, 18, 15, 10, 7 |
+| `contrast` | The values move towards the mean of their channel | 0.4, 0.3, 0.2, 0.1, 0.05 of the distance is kept |
+| `brightness` | A darker image | values times 0.7, 0.5, 0.35, 0.25, 0.15 |
+
+The values are not those of the ImageNet-C benchmark: the images keep their size, and the blur follows it. A released set never changes; another function or level is a new version. The JPEG library and the processor can change the last bit of a pixel, so compare models on runs of the same machine type when a difference is tiny.
+
+A pack adds its own set when it is imported:
+
+```python
+from tysirai.eval.corruptions import register_corruptions
+
+# pixels (H, W, 3) uint8, level 1 to 5, a numpy RandomState; gives pixels of the same size
+register_corruptions("mypack/fog@v1", {"fog": lambda pixels, level, rng: ...})
+```

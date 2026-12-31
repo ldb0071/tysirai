@@ -37,6 +37,22 @@ graph, so their runs are never taken for runs of the published model on the whol
 board refuses them). The run record keeps the published name and lists the overrides
 (`model.overrides`).
 
+With `--corruptions corruptions/basic@v1` (`corruptions=` in Python) the model is also scored on
+changed copies of the test images: noise, blur, JPEG compression, less contrast and less light, at
+the levels 1, 3 and 5. The command prints the primary metric for every change and level, and the
+mean loss against the images as they are:
+
+```bash
+tysirai evaluate tysirai/CRNN-STR@v1 --protocol str/benchmark@v1 --corruptions corruptions/basic@v1
+```
+
+It takes one pass over the data for every change and level, 15 more than usual. The passes are
+stored one by one as `predictions/<dataset>@<change>-<level>.jsonl`, so an interrupted run goes on
+after the last saved batch, and `--limit` and `--shard` work as usual. This is a run of its own too:
+`run.json` names the set (`corruptions`), and a board of the protocol never takes it. The changes
+are described in [Protocols](../reference/protocols.md), Section 17; a protocol that names them has
+its own board.
+
 With `--check`, `evaluate` finds before a long run what would stop it, and writes no run: the
 device, the protocol against its dataset cards, the local copies, the model, whether the store
 already has the run, the training data of the model against the test samples, and one batch of each
@@ -141,7 +157,8 @@ never a score.
                                        times, SHA-256 of every file
 <store>/<id>/metrics.json              scores per dataset and averages per group; `cut`, the cut answers
                                        per dataset, for a VLM that marks them
-<store>/<id>/predictions/<name>.jsonl  sample_id, prediction, label; `cut` when the answer was cut
+<store>/<id>/predictions/<name>.jsonl  sample_id, prediction, label; `cut` when the answer was cut;
+                                       `<name>@<change>-<level>.jsonl` for the changed images
 <store>/<id>/models/<hash>.json        another model that reused the run: name, provenance
 ```
 

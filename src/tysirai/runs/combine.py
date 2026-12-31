@@ -75,6 +75,8 @@ def combine_runs(
     first = runs[0]  # the problems name the runs in the given order
     if problems := _check(runs):
         raise CombineError(problems)
+    if first.record.get("corruptions"):
+        raise CombineError(["runs on changed images (corruptions) are not combined"])
     protocol = load_protocol(first.record["protocol"])
     if problem := _no_mean(protocol):
         raise CombineError([problem])

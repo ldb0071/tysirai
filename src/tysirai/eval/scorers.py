@@ -269,12 +269,15 @@ def score_records(
     records: Records,
     *,
     cluster: Cluster | ClusterList | Literal["card"] | None = "card",
+    interval: bool = True,
 ) -> tuple[Any, str]:
     """The scores of one dataset from its prediction records, and the line of the log. `cluster` is
     the cluster of the dataset card, for the interval; by default the card is read from the
-    catalogs."""
+    catalogs. Without `interval` none is computed."""
     scorer = SCORERS[protocol.family]
-    if scorer.interval:
+    if scorer.interval and not interval:  # one cluster of all samples: no family draws from it
+        scores = scorer.score(protocol, entry, records, np.zeros(len(records), dtype=int))
+    elif scorer.interval:
         unit, clusters = _clusters(entry, records, cluster)
         scores = scorer.score(protocol, entry, records, clusters)
         if scores.interval is not None and scores.interval[0] == scores.interval[1]:

@@ -1237,12 +1237,14 @@ def evaluate(
     shard: tuple[int, int] | None = None,
     allow_withdrawn: bool = False,
     samples: Path | None = None,
+    corruptions: str | None = None,
     progress: Say = None,
 ) -> dict[str, Any]:
     """Evaluate a model on a protocol; the run is written to the run store (or reused). Gives
     `id`, `reused`, `path` and `metrics`, or `complete: false` for a shard of a run not complete
     yet. A withdrawn dataset is refused unless `allow_withdrawn`. `samples` is the folder of the
-    samples of a generation protocol (`tysirai sample`), kept after the run."""
+    samples of a generation protocol (`tysirai sample`), kept after the run. `corruptions` names
+    a set of changes of the images, whose scores are added to the usual ones."""
     _check_device(device)
     _check_positive(batch_size=batch_size, limit=limit)
     from tysirai.catalog.cards import CardError
@@ -1269,7 +1271,7 @@ def evaluate(
             name, protocol, device=device, batch_size=batch_size, limit=limit,
             trust_code=trust_code, progress=progress,
             datasets=list(datasets) if datasets else None, overrides=overrides or None,
-            shard=shard, samples=samples,
+            shard=shard, samples=samples, corruptions=corruptions,
         )  # fmt: skip
     if run is None:  # a shard, the run not complete yet
         return {"complete": False}
@@ -1290,6 +1292,7 @@ def check_evaluation(
     datasets: Sequence[str] | None = None,
     overrides: dict[str, Any] | None = None,
     allow_withdrawn: bool = False,
+    corruptions: str | None = None,
 ) -> list[dict[str, Any]]:
     """Check an evaluation before it runs: one entry per check, as `doctor`, with the status
     `not checked` too. Nothing is downloaded and no run is written."""
@@ -1301,6 +1304,7 @@ def check_evaluation(
         checks = check(
             name, protocol, device=device, batch_size=batch_size, limit=limit,
             trust_code=trust_code, datasets=datasets, overrides=overrides,
+            corruptions=corruptions,
         )  # fmt: skip
     return [asdict(c) for c in checks]
 

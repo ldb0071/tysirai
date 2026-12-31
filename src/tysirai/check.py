@@ -269,6 +269,7 @@ def check_evaluation(
     trust_code: bool = False,
     datasets: Sequence[str] | None = None,
     overrides: Mapping[str, Any] | None = None,
+    corruptions: str | None = None,
 ) -> list[Check]:
     """The checks of `tysirai evaluate NAME --protocol PROTOCOL`."""
     from tysirai.catalog.derived import trusting_code
@@ -282,7 +283,8 @@ def check_evaluation(
 
     def read() -> Any:
         found = load_protocol(protocol)
-        return found.subset(list(datasets)) if datasets else found
+        found = found.subset(list(datasets)) if datasets else found
+        return found if corruptions is None else found.corrupted(corruptions)
 
     with no_downloads(), trusting_code(trust_code):
         plan = checks.make("protocol", read)
