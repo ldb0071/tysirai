@@ -20,10 +20,10 @@
    samples as independent, also on a dataset with clusters.
 
 Missing answers are treated as on the boards: a per-sample metric leaves the sample out (a
-text metric scores it), and a single-label or multi-label metric fills it as its card says, so
-both runs keep every sample. The runs must have the same protocol, read the same data and
-have the same sample ids; the values are scored again from the predictions and must equal the
-metrics of each run.
+text metric scores it), and a single-label or multi-label metric fills it or leaves it out, as its
+card says. A sample that the prefix of the protocol dropped is not scored. The runs must have the
+same protocol, read the same data and have the same sample ids; the values are scored again from
+the predictions and must equal the metrics of each run.
 
 `differences` lists the versions and settings that are not the same in all the runs (#735). It
 refuses nothing and changes no number.
@@ -341,10 +341,9 @@ def _right_or_wrong(kind: str, metric: str, samples: list[list[Any]]) -> list[li
     if kind == "per_sample" and metric in RIGHT_OR_WRONG:
         return [[float(x) for d in row for x in d] for row in samples]
     if kind == "multiclass" and metric == "accuracy":  # probs filled as the card says
-        return [
-            [float(x) for probs, labels, *_ in row for x in probs.argmax(axis=1) == labels]
-            for row in samples
-        ]
+        from tysirai.runs.leaderboard.build import right_answers
+
+        return [[float(x) for part in row for x in right_answers(part)] for row in samples]
     return None
 
 
