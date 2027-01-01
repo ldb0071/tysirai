@@ -269,14 +269,15 @@ def removal(sources: Iterable[SplitSource]) -> dict[str, Any]:
 
 def _changed_files(registry: Registry, card: DatasetCard, split: str) -> str:
     """For an error: each copy of `card` with a changed file that `split` can use, one of the
-    split or of no split. A folder that is a good copy of another version is left out."""
+    split or of no split. A folder that is a good copy of another version, that is not there now,
+    or whose variant does not have the split is left out."""
     text = ""
     for copy in damaged([c for c in registry.copies.values() if c.name == card.name]):
-        if copy.version == card.version and copy.variant in card.variants:
-            splits = card.variants[copy.variant].splits
-            others = {rel for names in splits.values() for rel in names} - set(
-                splits.get(split, ())
-            )
+        if copy.version != card.version or copy.variant not in card.variants:
+            continue
+        splits = card.variants[copy.variant].splits
+        if split in splits and Path(copy.root).is_dir():
+            others = {rel for names in splits.values() for rel in names} - set(splits[split])
             if used := [rel for rel in copy.changed if rel not in others]:
                 text += f"; {copy.root} has a changed {used[0]}"
     return text
