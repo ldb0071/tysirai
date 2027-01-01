@@ -1646,3 +1646,27 @@ def test_a_named_build_is_not_loaded_for_a_protocol_that_does_not_fit(
     )
     with pytest.raises(service.ServiceError, match=r"does not match its datasets: B$"):
         service.evaluate("lab/Model", "toy/bench", backend="onnx", datasets=["B"])
+
+
+@pytest.mark.parametrize(
+    ("made", "way"),
+    [
+        ({"from": ["label"], "join": True}, "join"),
+        ({"from": "label", "map": {"a": "b"}}, "map"),
+        ({"from": "label", "bins": {"low": [0, 1]}}, "bins"),
+        ({"from": "image", "apply": "image.gray@1"}, None),  # it may give an image
+    ],
+)
+def test_an_input_made_of_labels_is_refused_before_the_model(
+    env: dict[str, Any], made: dict[str, Any], way: str | None
+) -> None:
+    data = env["protocol"].model_dump(mode="json", by_alias=True, exclude_none=True)
+    data["inputs"] = {"images": "made"}
+    for one in data["datasets"]:
+        one["fields"] = {"made": made}
+    problems = Protocol.model_validate(data).check_datasets(env["catalogs"])
+    if way is None:
+        assert problems == []
+        return
+    assert len(problems) == 2
+    assert f"reads 'made' of lab/Toy-STR, which is made by {way};" in problems[0]
