@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import threading
 import time
+import weakref
 from typing import Any, ClassVar
 
 import pytest
@@ -507,3 +508,93 @@ def test_the_inputs_go_to_the_device_of_the_model(device: str | None) -> None:
     with Server(m, device=device) as server:
         assert server.infer({"x": torch.ones(1, 2)}, timeout=30)["y"].device.type == "meta"
     assert m.executor.node("f").seen == ["meta"]
+
+
+@register_node("servetest.Chosen@1")
+class Chosen(Node):
+    """The rows of `x` that `keep` marks, as a split node."""
+
+    kind: ClassVar[str] = "split"
+    unit: ClassVar[str | None] = "face"
+    inputs: ClassVar[dict[str, Port]] = {"x": Tensor("B", "D"), "keep": Tensor("B", "K")}
+    outputs: ClassVar[dict[str, Port]] = {"y": Tensor("B", "D", semantic="features")}
+
+    def forward(self, **inputs: Any) -> dict[str, Any]:
+        return {"y": inputs["x"][inputs["keep"][:, 0] > 0]}
+
+
+def test_different_batch_sizes_of_a_split_are_refused_by_submit() -> None:
+    reads = {"x": "x", "keep": "keep"}
+    doc = {
+        "schema": "graph/1",
+        "inputs": {"x": "features", "keep": "features"},
+        "nodes": {"s": {"type": "servetest.Chosen@1", "inputs": reads}},
+        "outputs": {"y": "s:y"},
+    }
+    with Server(GraphModel(doc)) as server:
+        with pytest.raises(ValueError, match=r"node 's' .*'keep': 1, 'x': 2"):
+            server.submit({"x": torch.ones(2, 3), "keep": torch.ones(1, 1)})
+        found = server.infer({"x": torch.ones(2, 3), "keep": torch.ones(2, 1)}, timeout=30)
+    assert found["y"].shape == (2, 3)
+
+
+def test_a_request_that_expires_while_its_inputs_move_is_not_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tysirai.runtime.serve.server as module
+
+    def slow(inputs: dict[str, Any], device: Any) -> dict[str, Any]:
+        time.sleep(0.3)
+        return inputs
+
+    monkeypatch.setattr(module, "_moved", slow)
+    m = model()
+    with Server(m, device="cpu") as server:
+        future = server.submit({"x": torch.ones(1, 2)}, timeout=0.1)
+        assert isinstance(future.exception(30), TimeoutError)
+    assert m.executor.node("f").calls == []
+
+
+def test_a_request_that_fails_after_its_timeout_gets_the_timeout() -> None:
+    m = chain()
+    m.executor.node("f").delay, m.executor.node("g").low = 0.3, 10.0
+    with Server(m) as server:
+        future = server.submit({"x": torch.ones(1, 2)}, timeout=0.1)
+        assert isinstance(future.exception(30), TimeoutError)
+
+
+@register_node("servetest.Full@1")
+class Full(Node):
+    """Has room for one row only."""
+
+    inputs: ClassVar[dict[str, Port]] = {"x": Tensor("B", "D")}
+    outputs: ClassVar[dict[str, Port]] = {"y": Tensor("B", "D", semantic="features")}
+    rowwise: ClassVar[bool] = True
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.held: list[weakref.ref[torch.Tensor]] = []
+        self.free: list[bool] = []
+
+    def forward(self, **inputs: Any) -> dict[str, Any]:
+        y = 2 * inputs["x"]
+        if len(y) > 1:
+            self.held = [weakref.ref(y), weakref.ref(inputs["x"])]
+            raise torch.OutOfMemoryError("no room")
+        self.free.append(all(ref() is None for ref in self.held))
+        return {"y": y}
+
+
+def test_the_memory_of_a_failed_batch_is_free_when_its_requests_run_alone() -> None:
+    doc = {
+        "schema": "graph/1",
+        "inputs": {"x": "features"},
+        "nodes": {"f": {"type": "servetest.Full@1", "inputs": {"x": "x"}}},
+        "outputs": {"y": "f:y"},
+        "runtime": {"edges": {"x": BATCHED}},
+    }
+    m = GraphModel(doc)
+    with Server(m) as server:
+        futures = [server.submit({"x": torch.full((1, 2), float(i))}) for i in range(3)]
+        assert [f.result(30)["y"][0, 0].item() for f in futures] == [0.0, 2.0, 4.0]
+    assert m.executor.node("f").free == [True, True, True]

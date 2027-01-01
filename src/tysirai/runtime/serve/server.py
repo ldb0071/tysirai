@@ -13,7 +13,7 @@ back per request, so a GPU node runs batches across clients.
    but still queued); `submit` waits for a free place up to `wait` seconds, then raises
    `Busy`. A `timeout` bounds the whole request, the wait for a place included: a request
    that has not started when it expires fails with `TimeoutError` and is not run; a result
-   that comes later is dropped and the request fails the same way.
+   or an error that comes later is dropped and the request fails the same way.
 3. Every request gets its own answer: `LIFO` links, which drop items, and `CONSTANT` links,
    which give the value of one request to the next ones, are refused. Result tensors are
    copied per request, so a result shares no memory with another request's.
@@ -222,7 +222,7 @@ class Server:
                 if ref in self.names and port not in bound.cls.item_inputs
                 and getattr(bound.cls.inputs[port], "dims", ())[:1] == ("B",)
             }  # fmt: skip
-            if len(rows) > 1 and bound.cls.kind not in ("split", "merge"):
+            if len(rows) > 1 and bound.cls.kind != "merge":  # a merge reads parents and children
                 self.alike[node] = sorted(rows)
         self._queue: queue.Queue[Any] = queue.Queue()
         self._places = threading.BoundedSemaphore(max_pending)  # requests not answered yet
@@ -292,8 +292,11 @@ class Server:
     def _settle(
         self, request: _Request, result: Any = None, error: BaseException | None = None
     ) -> None:
-        """Free the place of a request, then answer it (unless its client cancelled it). The
-        place is freed first, so the callbacks of the future can submit again."""
+        """Free the place of a request, then answer it (unless its client cancelled it); after
+        its timeout the answer is always a `TimeoutError`. The place is freed first, so the
+        callbacks of the future can submit again."""
+        if request.late() and not isinstance(error, TimeoutError):
+            error = TimeoutError("the request timed out")
         if request.held:
             request.held = False
             self._places.release()
@@ -368,19 +371,16 @@ class Server:
             try:
                 for seq, outputs in items:
                     request = started[seq]
-                    late = TimeoutError("the request timed out")
-                    if request.late():
-                        self._settle(request, error=late)
+                    if request.late():  # its result is not copied
+                        self._settle(request)
                     else:
                         try:
                             result = _owned(outputs)
                         except Exception as exc:  # out of memory: this request fails, not the rest
                             error = RuntimeError(f"the result could not be copied ({exc})")
                             self._settle(request, error=error)
-                        else:  # the copy may have taken the rest of its time
-                            self._settle(
-                                request, error=late if request.late() else None, result=result
-                            )
+                        else:
+                            self._settle(request, result)
                     del started[seq]
             except ExecutionError as exc:  # fail this stream's requests; serve the next ones
                 done.set()
@@ -431,6 +431,9 @@ class Server:
             except Exception as exc:
                 error = RuntimeError(f"the inputs could not be moved to {self.device} ({exc})")
                 self._settle(request, error=error)
+                continue
+            if request.late():  # the move took the rest of its time
+                self._settle(request)
                 continue
             started[next(numbers)] = request
             yield inputs

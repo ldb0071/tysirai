@@ -444,15 +444,15 @@ class StreamExecutor:
         """Run the nodes `names` on the items of a batch, one call per size; the outputs of each
         item, by its number. When a call fails and the run goes on, its items run one by one."""
         done: dict[int, dict[str, Any]] = {}
+        again: list[_Row] = []
 
         def alone(part: list[_Row], exc: Exception) -> None:
             if not run.going_on:
                 raise exc
             if len(part) == 1:
                 done[part[0][0]] = dict.fromkeys(outputs, _Failed(exc))
-                return
-            for row in part:
-                done.update(self._run_batch(run, names, [row], batch, links, constants, outputs))
+            else:
+                again.extend(part)
 
         for seq, row in rows:
             if (error := _failure(row)) is not None:  # failed in an earlier node
@@ -462,9 +462,13 @@ class StreamExecutor:
             groups = _grouped(rows, batch, links[batch])
         except Exception as exc:  # values of two dtypes, for example
             alone(rows, exc)
-            return done
-        for seqs, sizes, merged in groups:
+            groups = []
+        values: dict[str, Any] = {}
+        parts: dict[str, list[Any]] = {}
+        while groups:
+            seqs, sizes, merged = groups.pop(0)
             values = {**merged, **constants}
+            del merged
             try:
                 for name in names:
                     self.eager.step(name, values)
@@ -474,6 +478,12 @@ class StreamExecutor:
                 continue
             for i, seq in enumerate(seqs):
                 done[seq] = {key: part[i] for key, part in parts.items()}
+        # only now, without the values and the error of the batch: after an out-of-memory error
+        # the items need its room
+        values.clear()
+        parts.clear()
+        for item in again:
+            done.update(self._run_batch(run, names, [item], batch, links, constants, outputs))
         return done
 
     def _constant_executor(self, run: _Run, group: str, outputs: set[str]) -> None:
