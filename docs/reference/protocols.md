@@ -38,9 +38,11 @@ A `protocol/1` file is read as `protocol/2`; it cannot use the fields added by `
 | `multiclass` | Single-label classification only: `classes`, the class names in the order of the model probabilities; the target is the class number. See Section 15. |
 | `vqa` | Visual question answering only: `kind`, a layer with the kind of each question, and `values`, its values mapped to `closed` or `open`; both left out (`vqa: {}`), a question is closed when its answer is yes or no. See Section 14. |
 | `generation` | Generated sets only: how the samples are drawn (`samples`, `sets`, `first_seed`, `solver`, `steps`) and, optionally, the encoder whose output is compared (`features`). See Section 16. |
-| `corruptions` | Optional: also score the model on changed copies of the test images: `set`, the changes with their version (`corruptions/basic@v1`), and `levels`, 1 to 5 (`[1, 3, 5]` by default). See Section 17. |
+| `corruptions` | Optional: also score the model on changed copies of the test images: `set`, the changes with their version (`corruptions/basic@v1`), and `levels`, 1 to 5 (`[1, 3, 5]` by default). See Section 18. |
 | `age_groups` | Edges of the age groups of the MAE by group: `[0, 13, 20]` gives 0-12, 13-19 and 20+. |
 | `by_layers` | Layers of the dataset cards whose values split the MAE (`mae_by_layer`), for example `[gender, race]`. Numeric metrics with `mae` only; every dataset must have the layers. The run records the values of each sample (`layers`). |
+| `groups_by` | Layers of the dataset cards whose values split the samples into groups, each with every metric of the protocol, for example `[{layer: hospital}]`. Text, numeric, binary, multi-label and single-label metrics. See Section 17. |
+| `min_group` | With `groups_by`: a group with fewer samples is reported but not compared with the others. Default 100. |
 | `classes` | Lower edges of the classes of `class_accuracy` and `one_off`: `[0, 3, 10]` gives the classes 0-2, 3-9 and 10+, numbered 0, 1, 2. Only with these two metrics, and without `clip` or `age_groups`. |
 | `groups` | Groups of datasets, in table order; `average: false` reports a group without an average. |
 | `datasets` | In table order: `name` (column), `dataset` (card with a pinned version), `split` (one split, or a list read as one set), `group`, `benchmark` (the [benchmark](benchmarks.md) whose `test` part is this split; optional), `fold` (the fold of `benchmark` whose `test` part this split is; 0 when left out), `label_map` (text labels replaced before scoring; refused with numeric metrics), and `trials` (verification only: the trials file, relative to the protocols folder of the pack, and its SHA-256). |
@@ -436,6 +438,8 @@ first on ties (`tysirai.eval.metrics.multiclass`):
 | `f1_macro` | The mean F1 over the classes that are a label or a prediction (scikit-learn `f1_score(average="macro")`). |
 | `auroc` | The mean one-vs-rest AUROC of the probabilities of each class, over the classes with both label values (scikit-learn `roc_auc_score(multi_class="ovr")`); with two classes, the AUROC of the probability of class 1. |
 | `quadratic_kappa` | Cohen's kappa of the predicted classes with quadratic weights over the classes in their order, for ordered classes such as a disease grade (scikit-learn `cohen_kappa_score`); undefined when the labels and the predictions hold one class only. |
+| `ece`, `brier` | How far the probabilities are from the share of right answers ([metrics](metrics.md)). |
+| `accuracy@cov<c>`, `coverage@err<e>`, `aurc`, `augrc` | How good the model is when it may leave out the samples it is unsure about: the accuracy on the `c`% it is most sure of, the share it can answer with at most `e`% errors, and the area under the curve ([metrics](metrics.md)). |
 
 Only the metrics of the protocol are computed; `auroc` and `quadratic_kappa` need scikit-learn (the `report` extra).
 The primary metric is reported with `<primary>_interval`, the 95% percentile bootstrap
@@ -492,7 +496,55 @@ datasets:
 
 The metrics are computed by torchmetrics (extra `generate`), on the given features. They are the FID and the KID only with the features of the Inception network of those papers.
 
-## 17. Changed test images
+## 17. Results per group of samples
+
+One score for a whole dataset can hide a group on which the model fails, or a model that reads the
+hospital in the image and not the disease. `groups_by` gives the scores of each group:
+
+```yaml
+groups_by:
+  - {layer: hospital}
+  - {layer: sex, values: {F: women, M: men}}
+  - {layer: age, edges: [18, 40, 65]}
+  - {layer: [hospital, sex]}
+min_group: 100
+```
+
+`values` names the groups, and two values with one name are one group. `edges` splits a layer of
+numbers: `[18, 40, 65]` gives `<18`, `18 to <40`, `40 to <65` and `>=65`. A list of layers gives a
+group for each combination of their values, for example `north, F`. A value that has a comma or a
+quote itself is in quotes: `"Paris, North", F`. A sample without a value is in the group `unknown`,
+so every sample is counted; a value `unknown` in the data means the same and joins them.
+
+`metrics.json` holds, for each dataset and each entry of `groups_by`:
+
+| Field | Content |
+|---|---|
+| `groups` | Per group, the scores of a run on its samples alone, with the interval when the metrics have one. Also `samples` (all of them, answered or not), `small`, and `labels`: the samples of each class, or for multi-label metrics the positive samples of each class. `small` and `labels` do not count the samples that the prefix dropped (`not_found: drop`), since these are not scored. |
+| `metric` | The primary metric, which the next three fields compare. |
+| `worst` | The worst group and its value. |
+| `gap` | The distance between the best and the worst group. |
+| `mean` | The unweighted mean over the groups. |
+| `left_out` | The groups that are not compared: those with fewer than `min_group` samples that count (see `small`), and those without a value of the primary metric. |
+
+A metric that a group cannot have is `null`, never 0: a group with one class has no AUROC. When the
+labels of a group cannot be scored at all, `problem` says why.
+
+Read `mean` next to the score of the dataset. When the disease is common in one hospital and rare in
+another, a model that only recognises the hospital gets a high AUROC on all the images, and a low
+one inside each hospital. The gap also grows by chance with the number of groups and with small
+groups, so read the intervals before you call a group worse.
+
+Every dataset must have the layers. They are checked before the model runs. The predictions of the
+run keep the values of each sample (`layers`), which can be personal data (sex, age, race): they
+stay in the run store. A board publishes the scores per group, not the values of the samples.
+Use a layer with sensitive personal data (the ethnicity, or the sex or age of patients) in
+`groups_by` only when the dataset card marks it with `sensitive: true`. The code cannot know that an
+unmarked layer is sensitive, so it does not check this.
+
+`by_layers` (Section 4) and `binary.by` (Section 11) are unchanged.
+
+## 18. Changed test images
 
 Photos of real use are often noisier, less sharp or darker than those of a test set. A protocol with a `corruptions` section measures how much of its score a model keeps on such images:
 
@@ -502,7 +554,7 @@ corruptions: {set: corruptions/basic@v1, levels: [1, 3, 5]}
 
 1. **Passes.** The model runs on the images as they are, then once for every change and level: 16 passes over the data for the section above. The primary metric, the averages and the ranking are those of the images as they are.
 2. **Images.** A change is applied to the decoded image at its own size, before the prefix and the model read it. Its random numbers come from the sample id, the change and the level. So every model sees the same changed images, whatever the batch size and the shards.
-3. **Scores.** `metrics.json` has a part `corruptions`. For each dataset it gives the metrics of the protocol for every change and level (`scores`), their mean (`mean`), and how much worse this mean is than the usual score (`loss`, above 0 is worse for every metric). A metric that is undefined in one pass has no mean. `n` is the number of samples that every metric scores, on the images as they are and for each change and level. A prefix that drops samples (`not_found: drop`) can find less in the changed images, so that a score is of other samples than the usual one. When one `n` differs from the usual one, the mean and the loss are empty, and the table shows that `n` beside the score. The changed images get no confidence interval.
+3. **Scores.** `metrics.json` has a part `corruptions`. For each dataset it gives the metrics of the protocol for every change and level (`scores`), their mean (`mean`), and how much worse this mean is than the usual score (`loss`, above 0 is worse for every metric). A metric that is undefined in one pass has no mean. `n` is the number of samples that every metric scores, on the images as they are and for each change and level. A prefix that drops samples (`not_found: drop`) can find less in the changed images, so that a score is of other samples than the usual one. When one `n` differs from the usual one, the mean and the loss are empty, and the table shows that `n` beside the score. The changed images get no confidence interval, and no scores per group (`groups_by`).
 4. **Protocols.** Text, numeric, binary, single-label, multi-label, detection and segmentation protocols that read images. Other protocols refuse the section. When a dataset has another kind of media (a video, an array), or the set is not installed, the evaluation stops before the model runs, and `--check` says so.
 
 `corruptions/basic@v1` has five changes. None of them moves the content, so labels, boxes and masks stay right. The levels of the first four are those of ImageNet-C (Hendrycks and Dietterich, 2019):

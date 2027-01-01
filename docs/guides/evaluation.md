@@ -51,14 +51,15 @@ stored one by one as `predictions/<dataset>@<change>-<level>.jsonl`, so an inter
 after the last saved batch, and `--limit` and `--shard` work as usual. `tysirai runs score` gives
 other metrics for the changed images too. This is a run of its own too:
 `run.json` names the set (`corruptions`), and a board of the protocol never takes it. The changes
-are described in [Protocols](../reference/protocols.md), Section 17; a protocol that names them has
+are described in [Protocols](../reference/protocols.md), Section 18; a protocol that names them has
 its own board.
 
 With `--check`, `evaluate` finds before a long run what would stop it, and writes no run: the
 device, the protocol against its dataset cards, the local copies, the model, whether the store
 already has the run, the training data of the model against the test samples, and one batch of each
 dataset, predicted and scored in a temporary folder. Nothing is downloaded, so a model that is not
-in the cache is `not checked` (fetch it with `tysirai models get`). Exit code 1 when a check
+in the cache is `not checked` (fetch it with `tysirai models get`). A model that was chosen on a
+split which is scored is a warning. Exit code 1 when a check
 failed; the [training guide](training.md) describes the statuses.
 
 ## 1. The run and its id

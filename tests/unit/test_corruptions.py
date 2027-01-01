@@ -278,6 +278,19 @@ def test_a_run_scores_the_images_as_they_are_and_each_change(run_on: Any) -> Non
     assert run.record["corruptions"] == BASIC
 
 
+def test_the_groups_are_those_of_the_images_as_they_are(run_on: Any) -> None:
+    by = {"groups_by": [{"layer": "light", "values": {"0": "dark", "1": "light"}}], "min_group": 1}
+    lines: list[str] = []
+    run = run_on(CHANGED | by, progress=lines.append)
+    said = [x for x in lines if "by light" in x]
+    assert len(said) == 1 and said[0].startswith("test: accuracy 1.0000")
+    usual, grouped = run_on(CHANGED).metrics, run.metrics
+    groups = grouped["datasets"]["test"].pop("groups_by")["light"]
+    assert {k: v["samples"] for k, v in groups["groups"].items()} == {"dark": 3, "light": 2}
+    assert grouped["datasets"] == usual["datasets"]
+    assert grouped["corruptions"] == usual["corruptions"]  # the metrics alone
+
+
 def test_the_changed_images_are_the_same_in_every_run(run_on: Any) -> None:
     """The prediction is the mean of the pixels, so equal predictions are equal images."""
     whole = files(run_on(CHANGED, "one"))
