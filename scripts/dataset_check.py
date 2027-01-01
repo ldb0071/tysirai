@@ -336,13 +336,13 @@ def _pcam(folder: Path) -> Original:
     return Original({name: split(name) for name in ("train", "valid", "test")})
 
 
-def _nct_crc(folder: Path) -> Original:
-    """A folder per class in two archives."""
+def _nct_crc(folder: Path, label: Callable[[str], Any] = TISSUES.index) -> Original:
+    """A folder per class in two archives. The card v1 numbers the classes, v2 names them."""
 
     def split(name: str) -> Split:
         archive = ZipFile(folder / f"{name}.zip")
         ids = [n for n in archive.namelist() if n.endswith(".tif")]
-        labels = [TISSUES.index(n.split("/")[1]) for n in ids]
+        labels = [label(n.split("/")[1]) for n in ids]
         return Split({"tissue": labels}, lambda i: {"image": _image(archive.read(ids[i]))}, ids)
 
     return Original({"train": split("NCT-CRC-HE-100K"), "test": split("CRC-VAL-HE-7K")})
@@ -479,6 +479,22 @@ def _appa_real(folder: Path) -> Original:
     return Original({name: split(name) for name in APPA})
 
 
+NIH_FILES = tuple(
+    File(name)
+    for name in (*NIH, "Data_Entry_2017_v2020.csv", "train_val_list.txt", "test_list.txt")
+)
+NCT = (
+    File(
+        "NCT-CRC-HE-100K.zip",
+        "https://zenodo.org/records/1214456/files/NCT-CRC-HE-100K.zip",
+        "md5:6fd702d11df6292bc054397ae038a464",
+    ),
+    File(
+        "CRC-VAL-HE-7K.zip",
+        "https://zenodo.org/records/1214456/files/CRC-VAL-HE-7K.zip",
+        "md5:2fd1651b4f94ebd818ebf90ad2b6ce06",
+    ),
+)
 # by the version, since another one can have other splits; with `#name` that of an alternative
 READERS = {
     "tysirai/CIFAR-10@v1": Reader(
@@ -549,30 +565,10 @@ READERS = {
         ),
         _pcam,
     ),
-    "tysirai/NCT-CRC-HE@v1": Reader(
-        (
-            File(
-                "NCT-CRC-HE-100K.zip",
-                "https://zenodo.org/records/1214456/files/NCT-CRC-HE-100K.zip",
-                "md5:6fd702d11df6292bc054397ae038a464",
-            ),
-            File(
-                "CRC-VAL-HE-7K.zip",
-                "https://zenodo.org/records/1214456/files/CRC-VAL-HE-7K.zip",
-                "md5:2fd1651b4f94ebd818ebf90ad2b6ce06",
-            ),
-        ),
-        _nct_crc,
-    ),
-    "tysirai/NIH-ChestXray14@v1": Reader(
-        (
-            *(File(name) for name in NIH),
-            File("Data_Entry_2017_v2020.csv"),
-            File("train_val_list.txt"),
-            File("test_list.txt"),
-        ),
-        _nih,
-    ),
+    "tysirai/NCT-CRC-HE@v1": Reader(NCT, _nct_crc),
+    "tysirai/NCT-CRC-HE@v2": Reader(NCT, lambda folder: _nct_crc(folder, str)),
+    "tysirai/NIH-ChestXray14@v1": Reader(NIH_FILES, _nih),
+    "tysirai/NIH-ChestXray14@v2": Reader(NIH_FILES, _nih),
     "tysirai/WIDER-FACE@v2": Reader(
         (
             *(File(n, f"{WIDER_AT}{n}", f"sha256:{sha256}") for n, sha256 in WIDER.items()),

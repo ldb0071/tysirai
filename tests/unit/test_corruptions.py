@@ -26,8 +26,9 @@ from tysirai.eval.corruptions import (
     summary,
     table,
 )
-from tysirai.eval.evaluator import EvaluationError, _read_rows, evaluate
+from tysirai.eval.evaluator import EvaluationError, evaluate
 from tysirai.eval.from_file import FileScoringError, score_file
+from tysirai.eval.prefix import read_batch
 from tysirai.eval.protocol import Protocol, ProtocolError
 from tysirai.hosts.integrity import sha256_file
 from tysirai.runs.combine import CombineError, combine_runs
@@ -306,7 +307,7 @@ def test_an_interrupted_run_keeps_the_finished_changes(
         made.append(str(change))
         return real(image, change, sample)
 
-    monkeypatch.setattr("tysirai.eval.evaluator.corrupt", stops)
+    monkeypatch.setattr("tysirai.eval.prefix.corrupt", stops)
     with pytest.raises(RuntimeError, match="stopped"):
         run_on(CHANGED)
     assert {"noise-1", "noise-5", "blur-1", "blur-5"} == set(made)
@@ -513,7 +514,7 @@ def test_only_images_are_changed() -> None:
 
     rows = datasets.Dataset.from_dict({"sample_id": ["a"], "clip": ["not an image"]})
     with pytest.raises(EvaluationError, match="clip is not an image"):
-        _read_rows(rows, 0, 1, 1, "clip", None, Corruption(BASIC, "noise", 1))
+        read_batch(rows, 0, 1, 1, "clip", change=Corruption(BASIC, "noise", 1))
 
 
 def test_the_command_passes_the_set_and_prints_the_table(

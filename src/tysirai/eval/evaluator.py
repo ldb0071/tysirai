@@ -53,20 +53,21 @@ import json
 import math
 import shutil
 import threading
-import time
-from collections.abc import Callable, Mapping, Sequence
+from collections import Counter
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from statistics import median
 from typing import Any, overload
 
 import numpy as np
 import torch
 
 from tysirai.catalog.cards import ArraySpec
-from tysirai.catalog.derived import closure, trusting_code
+from tysirai.catalog.derived import trusting_code
 from tysirai.catalog.names import Names, known_names
 from tysirai.catalog.scanner import Registry, ScanError, verify_files
 from tysirai.catalog.selection import split_name, whole_id
@@ -74,21 +75,33 @@ from tysirai.catalog.source import CatalogUnavailableError
 from tysirai.catalog.source import in_use as catalog_in_use
 from tysirai.catalog.source import revision as catalog_revision
 from tysirai.core.graph import Graph
-from tysirai.core.model import GraphModel, UntrustedCodeError, untrusted_types
-from tysirai.core.schema.graph import load_document
+from tysirai.core.model import GraphModel
 from tysirai.core.taxonomy import taxonomy_record
-from tysirai.data.arrays import ArrayError, array_meaning, compare_meanings, read_array, read_rows
-from tysirai.data.images import rgb
-from tysirai.data.loaders import SplitSource, read_split, resolve_split, split_ids
+from tysirai.data.arrays import array_meaning, compare_meanings
+from tysirai.data.broken import SOMEWHERE, Place, broken
+from tysirai.data.loaders import SplitSource, read_split, removal, resolve_split, split_ids
 from tysirai.devices import as_device, default_device
 from tysirai.eval.complexity import METHOD, complexity
-from tysirai.eval.corruptions import Corruption, corrupt, corruption_set, summary
+from tysirai.eval.corruptions import Corruption, corruption_set, summary
 from tysirai.eval.generated import draw_sets, encoder_of, score_generated
 from tysirai.eval.metrics.card import card_for
 from tysirai.eval.overlap_reports import Compared, Without, read_reports
-from tysirai.eval.prefix_cache import PrefixCache, prefix_key
-from tysirai.eval.protocol import Prefix, Protocol, load_protocol
-from tysirai.eval.scorers import RecordFile, count_records, score_records
+from tysirai.eval.prefix import (
+    EvaluationError,
+    PrefixGraph,
+    Progress,
+    full_image,
+    load_model,
+    load_prefix,
+    model_identity,
+    prefix_cache,
+    read_batch,
+    run_prefix,
+    to_tensor,
+)
+from tysirai.eval.prefix_cache import PrefixCache
+from tysirai.eval.protocol import Protocol, load_protocol
+from tysirai.eval.scorers import RecordFile, count_records, pooled_scores, score_records
 from tysirai.files import replace
 from tysirai.nodes import oracle
 from tysirai.runs.plugins import changed, plugins
@@ -104,66 +117,6 @@ _Pass = tuple[str, Any, list[SplitSource], Corruption | None]
 """The name of the predictions file, the dataset, its copies, and the change of the images."""
 
 
-class EvaluationError(RuntimeError):
-    """The model and the protocol do not fit, or a model output is not what the protocol scores."""
-
-
-def weights_hash(model: torch.nn.Module) -> str:
-    """SHA-256 of the state dict: names, dtypes, shapes and bytes, in name order.
-
-    Computed at each call: a write through `p.data` or a numpy view leaves no trace on the tensor,
-    so a kept hash could be the one of other weights.
-    """
-    state = sorted(model.state_dict().items())
-    h = hashlib.sha256()
-    for name, tensor in state:
-        t = tensor.detach().to("cpu").contiguous()
-        h.update(f"{name}|{t.dtype}|{tuple(t.shape)}\n".encode())
-        h.update(t.reshape(-1).view(torch.uint8).numpy())  # the buffer itself, no copy
-    return h.hexdigest()
-
-
-def model_identity(model: GraphModel) -> dict[str, str]:
-    """What identifies a model in a run: its graph and the bytes of its weights, and the
-    exported file that runs in place of its network, if any."""
-    document = json.loads(model.document.to_json())
-    return {
-        "graph": canonical_hash(document),
-        "weights": weights_hash(model),
-        **({"export": model.export["sha256"]} if model.export else {}),
-    }
-
-
-def _read_rows(
-    data: Any,
-    start: int,
-    n: int,
-    batch_size: int,
-    media_name: str,
-    array: ArraySpec | None = None,
-    change: Corruption | None = None,
-) -> tuple[dict[str, Any], list[Any]]:
-    """The rows of one batch and their media, with the images decoded, and changed by `change`,
-    and the arrays read."""
-    at = slice(start, min(start + batch_size, n))
-    rows = data[at] if array is None else read_rows(data, at, media_name)
-    media = rows[media_name]
-    for i, value in enumerate(media):
-        if array is not None:
-            try:
-                media[i] = read_array(value, array, str(rows["sample_id"][i]))
-            except ArrayError as exc:
-                raise EvaluationError(str(exc)) from exc
-        elif hasattr(value, "load"):  # a PIL image opens lazily: decode it here, in the thread
-            media[i] = rgb(value, str(rows["sample_id"][i]))
-            if change is not None:
-                media[i] = corrupt(media[i], change, str(rows["sample_id"][i]))
-                continue
-        if change is not None:
-            raise EvaluationError(f"corruptions: {media_name} is not an image")
-    return rows, media
-
-
 def _public_name(model: GraphModel) -> str | None:
     """The name the model was loaded from, unless it is a local path. An exported file is named
     apart, so that no board takes its run for one of the model."""
@@ -173,27 +126,10 @@ def _public_name(model: GraphModel) -> str | None:
     return f"{name} ({model.export['format']} export)" if model.export else name
 
 
-def _to_tensor(value: Any, frames: int | None = None) -> torch.Tensor:
-    """An image as `(3, H, W)`, or a clip read without decoding as `(T, 3, H, W)`, uint8 (the
-    `frames` that a graph keeps, `Graph.frames_kept`, or all); an array that `_read_rows` read
-    stays as it is."""
-    if isinstance(value, torch.Tensor):
-        return value
-    from torchvision.transforms.functional import pil_to_tensor
-
-    if isinstance(value, np.ndarray):  # what a function of a protocol file gave
-        return torch.from_numpy(value)
-    if isinstance(value, dict | bytes | bytearray):  # a video column (`tysirai.data.loaders`)
-        from tysirai.data.video import decode_video
-
-        return decode_video(value, frames)
-    return pil_to_tensor(rgb(value))
-
-
 def _media(graph: Graph, name: str, values: list[Any]) -> list[torch.Tensor]:
     """The media of a batch for the input `name` of `graph`: of a clip, the frames it keeps."""
     frames = graph.frames_kept(name)
-    return [_to_tensor(value, frames) for value in values]
+    return [to_tensor(value, frames) for value in values]
 
 
 CUT = "text:cut"
@@ -208,6 +144,54 @@ def _note_cut(result: Mapping[str, Any], indices: list[int], cut: set[int] | Non
     if len(flags) != len(indices):
         raise EvaluationError(f"{CUT!r} is not one value per sample")
     cut.update(i for i, flag in zip(indices, flags, strict=True) if flag)
+
+
+MASS, FIRST = "answer:mass", "answer:first"
+"""The outputs of a graph that scores answers without generation (`vlm.YesNoScore@2`,
+`vlm.ChoiceScore@2`): how much probability the counted answers hold together, and the most
+likely first token."""
+
+
+def _note_mass(
+    result: Mapping[str, Any], indices: list[int], asked: dict[int, dict[str, Any]] | None
+) -> None:
+    """Add to `asked` the mass and the first token of each sample of `indices`: one value, or
+    one per question. A mass that is not finite is not noted (one of several: None)."""
+    if asked is None or MASS not in result:
+        return
+    mass = result[MASS].detach().cpu().double().tolist()
+    first = result.get(FIRST)
+    if len(mass) != len(indices) or (first is not None and len(first) != len(indices)):
+        raise EvaluationError(f"{MASS!r} or {FIRST!r} is not given for each sample")
+    for j, i in enumerate(indices):
+        seen = {"mass": mass[j], **({} if first is None else {"first": first[j]})}
+        if isinstance(mass[j], list):
+            finite = [math.isfinite(m) for m in mass[j]]
+            seen = {
+                k: [x if ok else None for x, ok in zip(v, finite, strict=True)]
+                for k, v in seen.items()
+            }
+        elif not math.isfinite(mass[j]):
+            continue
+        asked[i] = seen
+
+
+def _answer_mass(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    """Over all questions of a dataset: the median mass, the share of questions with a mass
+    below 0.5, and the five most frequent first tokens with their share."""
+    masses: list[float] = []
+    first: Counter[str] = Counter()
+    for r in records:
+        for key, add in (("mass", masses.extend), ("first", first.update)):
+            if key in r:
+                values = r[key] if isinstance(r[key], list) else [r[key]]
+                add([v for v in values if v is not None])
+    n = len(masses)
+    return {
+        "median": median(masses) if n else None,
+        "below_half": sum(m < 0.5 for m in masses) / n if n else None,
+        "first": {token: count / first.total() for token, count in first.most_common(5)},
+    }
 
 
 def _predict(
@@ -259,7 +243,7 @@ def _predict_answers(
         if kinds.get(media) == "text":
             inputs[name] = [str(x) for x in rows[media]]
         elif kinds.get(media) == "image":
-            inputs[name] = [_to_tensor(img).to(device) for img in rows[media]]
+            inputs[name] = [to_tensor(img).to(device) for img in rows[media]]
         else:
             raise EvaluationError(
                 f"VQA feeds image and text media; {media!r} is {kinds.get(media)!r}"
@@ -359,6 +343,7 @@ def _predict_scores(
     prefix: GraphModel | None = None,
     sample_ids: list[str] | None = None,
     cache: PrefixCache | None = None,
+    asked: dict[int, dict[str, Any]] | None = None,
 ) -> tuple[list[list[float] | None], list[bool] | None, torch.Tensor | None]:
     """Multi-label or single-label predictions for a list of images, after the prefix: one score
     per class of the protocol (or `None` when one is not finite), the samples where the prefix
@@ -383,6 +368,7 @@ def _predict_scores(
             )
         for i, row in zip(indices, scores.detach().cpu().double().tolist(), strict=True):
             out[i] = row if all(math.isfinite(v) for v in row) else None  # a failure, not scored
+        _note_mass(result, indices, asked)
         if sample is None and isinstance(batch, torch.Tensor):
             sample = batch
     return out, found, sample
@@ -426,75 +412,8 @@ def _changed(crops: Any, functions: list[Callable[..., Any]]) -> Any:
             value = function(value)
         if value is None:
             raise EvaluationError("a function of a protocol gave no image")
-        out.append(_to_tensor(value))
+        out.append(to_tensor(value))
     return torch.stack(out) if len({t.shape for t in out}) == 1 else out
-
-
-def full_image(image: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
-    """`image` scaled into the height and width of the crop `like`, in the middle of black
-    borders."""
-    from torchvision.transforms.v2.functional import resize
-
-    if like.dtype != torch.uint8 or like.ndim != 3 or like.shape[0] != image.shape[0]:
-        raise EvaluationError("the full image can only take the place of an RGB crop")
-    high, wide = like.shape[-2:]
-    scale = min(high / image.shape[-2], wide / image.shape[-1])
-    size = [max(1, round(side * scale)) for side in image.shape[-2:]]
-    top, left = (high - size[0]) // 2, (wide - size[1]) // 2
-    out = torch.zeros_like(like, device="cpu")  # on the CPU: the same pixels on every device
-    out[:, top : top + size[0], left : left + size[1]] = resize(image.cpu(), size, antialias=True)
-    return out
-
-
-def run_prefix(
-    prefix: GraphModel,
-    spec: Prefix,
-    input_name: str,
-    tensors: list[torch.Tensor],
-    sample_ids: list[str] | None,
-    cache: PrefixCache | None,
-) -> tuple[Any, list[bool] | None]:
-    """`_run_prefix` without a protocol: `spec` names the outputs, `input_name` the input."""
-    output, flag = spec.output, spec.found
-    valid = getattr(spec, "valid", None)
-
-    def compute(batch: list[torch.Tensor]) -> tuple[Any, list[bool] | None]:
-        out = prefix(**{input_name: batch})  # nodes such as Align5 make their crops on the CPU
-        crops, flags = out[output], None if flag is None else [bool(f) for f in out[flag]]
-        if valid is not None:  # per sample, its valid crops only: the padding of this batch goes
-            crops = [c[m.bool().to(c.device)] for c, m in zip(crops, out[valid], strict=True)]
-        return crops, flags
-
-    def packed(outs: list[torch.Tensor]) -> torch.Tensor:
-        """The valid crops of each sample, padded with black to the most faces of the batch
-        (one slot at least), the same with and without the cache."""
-        most = max(1, *(len(o) for o in outs))
-        return torch.stack([torch.cat([o, o.new_zeros(most - len(o), *o.shape[1:])]) for o in outs])
-
-    if cache is None or sample_ids is None:
-        crops, flags = compute(tensors)
-        return (packed(crops) if valid is not None else crops), flags
-    held = cache.get(sample_ids)
-    missing = [i for i, sid in enumerate(sample_ids) if sid not in held]
-    if missing:
-        crops, flags = compute([tensors[i] for i in missing])
-        if valid is None and not isinstance(crops, torch.Tensor):  # the cache keeps tensors
-            return (crops, flags) if len(missing) == len(tensors) else compute(tensors)
-        new = {
-            sample_ids[i]: (crops[j], True if flags is None else flags[j])
-            for j, i in enumerate(missing)
-        }
-        cache.put(new)
-        held.update(new)
-    outs = [held[sid][0].cpu() for sid in sample_ids]  # the cache gives CPU tensors
-    found = None if flag is None else [held[sid][1] for sid in sample_ids]
-    if valid is not None:
-        return packed(outs), found
-    if any(o.shape != outs[0].shape for o in outs):
-        # padded to an earlier batch, and which slots are faces is not known (no `valid`):
-        # run the prefix on this batch
-        return compute(tensors)
-    return torch.stack(outs), found
 
 
 def _predict_detections(
@@ -608,6 +527,8 @@ class _Batch:
     cache: PrefixCache | None
     cut: set[int] = field(default_factory=set)
     """The samples whose answer was cut by its token limit, filled by the predictions."""
+    asked: dict[int, dict[str, Any]] = field(default_factory=dict)
+    """Per sample, the mass and the first token of its answers, filled by the predictions."""
 
 
 _Made = tuple[list[dict[str, Any]], torch.Tensor | None]
@@ -634,7 +555,7 @@ def _records_detection(b: _Batch) -> _Made:
 def _records_scores(b: _Batch) -> _Made:
     ids, protocol = list(b.rows["sample_id"]), b.protocol
     scores, found, batch = _predict_scores(
-        b.model, protocol, b.media, b.device, b.prefix, ids, b.cache
+        b.model, protocol, b.media, b.device, b.prefix, ids, b.cache, b.asked
     )
     labels = b.rows[protocol.target]
     if protocol.is_multiclass:  # a class number as given: the scorer refuses fractions
@@ -647,6 +568,7 @@ def _records_scores(b: _Batch) -> _Made:
             record["found"] = found[i]
             if protocol.prefix_found and not found[i]:
                 record["prediction"] = None  # not a prediction for this sample
+                b.asked.pop(i, None)
         records.append(record)
     return records, batch
 
@@ -710,6 +632,9 @@ batch by batch."""
 
 _ANSWERS = frozenset({"vqa", "text", "number", "binary"})
 """The families whose records mark a cut answer (`"cut": true`)."""
+
+_SCORED = frozenset({"multilabel", "multiclass"})
+"""The families whose records hold the mass and the first token of a scored answer."""
 
 
 def _check_masks(entry: Any, srcs: list[SplitSource], masks: list[Any], registry: Registry) -> None:
@@ -1106,6 +1031,7 @@ def _embed_clips(
     device: torch.device,
     batch_size: int,
     outputs: tuple[str, ...] | None = None,
+    place: Place = SOMEWHERE,
 ) -> tuple[dict[tuple[int, str], Any], torch.Tensor | None]:
     """The embedding of each clip `(row, media)`, `None` when it is not finite, and the first
     clip as a model input (for the complexity). With `outputs`, the tuple of those outputs
@@ -1118,10 +1044,18 @@ def _embed_clips(
     ragged = model.graph.accepts_ragged(input_name)
     out: dict[tuple[int, str], Any] = {}
     first = None
+
+    def wave(row: int, media: str) -> torch.Tensor:
+        value = _embedded(data[row][media], media)
+        try:
+            return decode_audio(value)
+        except Exception as exc:
+            broken(exc, data.select_columns(["sample_id"])[row]["sample_id"], row, place)
+
     step = batch_size if ragged else 1
     for start in range(0, len(clips), step):
         part = clips[start : start + step]
-        waves = [decode_audio(_embedded(data[row][media], media)).to(device) for row, media in part]
+        waves = [wave(row, media).to(device) for row, media in part]
         if first is None:
             first = waves[0][None]
         batch: Any = waves if ragged else waves[0][None]
@@ -1149,6 +1083,7 @@ def _score_trials(
     batch_size: int,
     check: Callable[[list[str]], None],
     kept: list[dict[str, Any]],
+    srcs: Sequence[Any] = (),
     **_: Any,
 ) -> tuple[list[dict[str, Any]], torch.Tensor | None]:
     """The records of the trials of one dataset (see the module docstring); `check` takes the
@@ -1179,6 +1114,7 @@ def _score_trials(
         embedded, first = _embed_clips(
             model, protocol, sorted(set(wanted.values())), data, device, batch_size,
             ("left", "right") if head is not None else None,
+            Place.any_of(Place.of(s.card, s.split) for s in srcs),
         )  # fmt: skip
         values: dict[int, float | None] = {}
         scored = [
@@ -1347,6 +1283,8 @@ def _evaluate(
     say = progress or (lambda message: None)
     if isinstance(protocol, str):
         protocol = load_protocol(protocol, catalogs)
+    elif not isinstance(protocol, Protocol):  # `Dataset.protocol`
+        protocol = protocol.protocol
     if datasets is not None:
         protocol = protocol.subset(datasets)
     if corruptions is not None:
@@ -1476,22 +1414,6 @@ def _evaluate(
             _ORACLE_RUN.release()
 
 
-def load_model(
-    name: str, *, trust_code: bool = False, overrides: Mapping[str, Any] | None = None
-) -> GraphModel:
-    """`tysirai.load`, and the folder of `tysirai export` too (its `file://` address)."""
-    from tysirai.api import load
-    from tysirai.hosts.names import parse_ref
-    from tysirai.models.export import MANIFEST, load_export
-
-    ref = parse_ref(name)
-    if ref.path is None or not (folder := Path(ref.path).expanduser() / MANIFEST).is_file():
-        return load(name, trust_code=trust_code, overrides=overrides)
-    if overrides:
-        raise ValueError("an exported file has no overrides; export the changed model")
-    return load_export(folder.parent, trust_code=trust_code)
-
-
 def resolve_sources(
     protocol: Protocol, registry: Registry, catalogs: list[Path] | None
 ) -> list[tuple[Any, list[SplitSource]]]:
@@ -1569,6 +1491,7 @@ def run_identity(
                 "files": [  # in reading order
                     [rel, sha] for src in srcs for rel, sha in src.files.items()
                 ],
+                **removal(srcs),
             }
             for entry, srcs in sources
         ],
@@ -1582,64 +1505,6 @@ def run_identity(
             raise EvaluationError(not_generative(model))
         identity["generation"] = canonical_hash(model.generation)  # not in the graph or weights
     return identity, before
-
-
-@dataclass(frozen=True)
-class PrefixGraph:
-    """What runs before every model: a graph file of the catalog, or a published model."""
-
-    document: dict[str, Any]
-    model: GraphModel
-    sha256: str
-    """In the identity of a run: of the document, and of the weights of a published model."""
-
-
-def load_prefix(spec: Prefix, path: Path | None, trust_code: bool = False) -> PrefixGraph:
-    """The prefix `spec`, with `path` the file of its graph if it has one."""
-    if spec.model is not None:
-        model = load_model(spec.model, trust_code=trust_code)
-        document = json.loads(model.document.to_json())
-        return PrefixGraph(document, model, canonical_hash(model_identity(model)))
-    if path is None or not path.is_file():
-        raise EvaluationError(f"the prefix graph {path} is missing")
-    document = json.loads(path.read_text(encoding="utf-8"))
-    risky = [] if trust_code else untrusted_types(load_document(document))
-    if risky:  # the catalog is published content: the same rule as a published model
-        raise UntrustedCodeError(
-            f"the prefix graph {path.name} names code that building it would run: "
-            f"{risky}. Review the protocol, then evaluate with trust_code=True"
-        )
-    return PrefixGraph(document, GraphModel(document), canonical_hash(document))
-
-
-def prefix_cache(
-    before: PrefixGraph, spec: Prefix, media: str, srcs: Sequence[SplitSource], device: str
-) -> PrefixCache:
-    """The cache of the outputs of a prefix on the field `media` of a dataset."""
-    reads: dict[str, Any] = {
-        "output": spec.output,
-        "found": spec.found,
-        "media": media,
-        **({"valid": spec.valid} if spec.valid else {}),
-    }
-    if chain := closure([media], srcs[0].fields):  # a field made by functions
-        reads["made"] = {name: each.content() for name, each in chain.items()}
-    card = srcs[0].card
-    data: dict[str, Any] = {"card": canonical_hash(card.model_dump(mode="json"))}
-    keys = {src.copy.variant for src in srcs}
-    if card.files is not None and card.samples.id == "{path}" and len(keys) == 1:
-        # the list of the card fixes the content of every path, so every split shares one cache
-        (key,) = keys
-        other = card.alternatives.get(key)
-        data |= {"variant": key, "list": other.files.sha256 if other and other.files else None}
-    else:
-        data |= {
-            "variant": [src.copy.variant for src in srcs],  # chosen per split
-            "files": [[rel, sha] for src in srcs for rel, sha in src.files.items()],
-        }
-    types = {name: b.node_type.name for name, b in before.model.graph.nodes.items()}
-    weights = weights_hash(before.model)
-    return PrefixCache(prefix_key(before.document, types, reads, data, device, weights=weights))
 
 
 _ORACLE_RUN = threading.Lock()
@@ -1822,6 +1687,8 @@ def _evaluate_into(
     scores: dict[str, Any] = {}
     marks_cut = CUT in model.graph.document.outputs and protocol.family in _ANSWERS
     cut: dict[str, int] = {}  # per dataset, the answers cut by their token limit
+    marks_mass = MASS in model.graph.document.outputs and protocol.family in _SCORED
+    answer_mass: dict[str, Any] = {}  # per dataset, what the counted answers hold
     sample_input: dict[str, Any] | None = None
     caches: dict[str, str] = {}
     if oracle.oracles(model):  # refused before any entry is scored
@@ -1861,8 +1728,9 @@ def _evaluate_into(
     if protocol.corruptions is not None:  # what a function of the protocol gives may be no image
         for _, srcs in sources:
             array = srcs[0].card.samples.arrays.get(media_name)
-            one_change = _changes(protocol)[0]
-            _read_rows(_read_all(srcs, registry), 0, 1, 1, media_name, array, one_change)
+            where = Place.any_of(Place.of(s.card, s.split) for s in srcs)
+            data, one_change = _read_all(srcs, registry), _changes(protocol)[0]
+            read_batch(data, 0, 1, 1, media_name, array, where, one_change)
     changed: list[tuple[str, Corruption, Any]] = []  # the scores of the changed images
     for name, entry, srcs, change in _passes(protocol, sources):
         if change is None:
@@ -1879,6 +1747,7 @@ def _evaluate_into(
         target = work / "predictions" / f"{name}.jsonl"
         data = _read_all(srcs, registry)
         array = srcs[0].card.samples.arrays.get(media_name)
+        where = Place.any_of(Place.of(s.card, s.split) for s in srcs)
         if protocol.family in _DATASET_RECORDS:
             kept = _read_jsonl(target) if target.is_file() else []
             records, first = _DATASET_RECORDS[protocol.family](
@@ -1941,20 +1810,20 @@ def _evaluate_into(
             # only the batch being made is in memory: the records are scored from the file
             part = target.with_name(f"{target.name}.part")
             done = _resume_part(part, data["sample_id"][:n], name, say)
-            progress = _Progress(name, n, done, say)
+            progress = Progress(name, n, done, say)
             starts = range(done, n, batch_size)
             read = functools.partial(
-                _read_rows, data, n=n, batch_size=batch_size, media_name=media_name, array=array,
-                change=change,
+                read_batch, data, n=n, batch_size=batch_size, media_name=media_name,
+                array=array, place=where, change=change,
             )  # fmt: skip
             # the next batch is read and decoded in a thread while the model runs on this one
             with ThreadPoolExecutor(max_workers=1) as reader:
-                ahead = reader.submit(read, start=starts[0]) if starts else None
+                ahead = reader.submit(read, starts[0]) if starts else None
                 for start in starts:
                     assert ahead is not None
                     rows, media = ahead.result()
                     nxt = start + batch_size
-                    ahead = reader.submit(read, start=nxt) if nxt < n else None
+                    ahead = reader.submit(read, nxt) if nxt < n else None
                     oracle.feed(model, rows)  # the fields the oracles give, if any
                     with torch.inference_mode():
                         b = _Batch(
@@ -1963,6 +1832,8 @@ def _evaluate_into(
                         made, batch = _RECORDS[protocol.family](b)
                     for i in b.cut:
                         made[i]["cut"] = True
+                    for i, seen in b.asked.items():
+                        made[i] |= seen
                     _append_part(part, made)  # saved at once, also when the next batch fails
                     done += len(made)
                     progress.update(done)
@@ -1983,8 +1854,8 @@ def _evaluate_into(
             say(f"{name}: {line}")
             continue
         if sample_input is None and n and not protocol.is_vqa:  # kept from an earlier attempt
-            _, (value,) = _read_rows(data, 0, 1, 1, media_name, array)
-            first = _to_tensor(value).to(torch_device)
+            _, (value,) = read_batch(data, 0, 1, 1, media_name, array, where)
+            first = to_tensor(value).to(torch_device)
             if prefix is None or protocol.prefix is None:
                 sample_input = {input_name: first.unsqueeze(0)}
             else:  # the model input of a prefixed protocol is the prefix output, never the media
@@ -2007,6 +1878,14 @@ def _evaluate_into(
             cut[entry.name] = sum(r.get("cut", False) for r in RecordFile(target))
             if cut[entry.name]:
                 say(f"{entry.name}: {cut[entry.name]} of {n} answers were cut by their token limit")
+        if marks_mass:  # from the records, as the cut answers
+            held = answer_mass[entry.name] = _answer_mass(RecordFile(target))
+            if held["median"] is not None and held["median"] < 0.5:
+                say(
+                    f"{entry.name}: warning: the counted answers hold a median of "
+                    f"{held['median']:.2g} of the probability of the first token; the most "
+                    f"likely first tokens are {held['first']}"
+                )
     if shard is not None:
         return None
     if made_with and samples is None:
@@ -2015,8 +1894,9 @@ def _evaluate_into(
     metrics = {
         "protocol": protocol.ref,
         "datasets": {name: s.as_dict() for name, s in scores.items()},
-        "averages": protocol.averages(scores),
+        "averages": protocol.averages(scores, pooled_scores(protocol, work / "predictions")),
         **({"cut": cut} if marks_cut else {}),  # only counted: the scores do not change
+        **({"answer_mass": answer_mass} if marks_mass else {}),  # the same
         **({"corruptions": summary(protocol, scores, changed)} if protocol.corruptions else {}),
     }
     write_json(work / "metrics.json", metrics)
@@ -2132,42 +2012,6 @@ def _claim_count(root: Path, count: int) -> None:
         return
     root.mkdir(parents=True, exist_ok=True)
     file.write_text(str(count), encoding="utf-8")
-
-
-PROGRESS_SECONDS = 60.0  # at most one progress line a minute per test set (#460)
-
-
-class _Progress:
-    """Progress lines of one test set: at the first batch, then at most every
-    `PROGRESS_SECONDS`, and at the end. `saved` counts the records already in the part file."""
-
-    def __init__(self, name: str, total: int, done: int, say: Callable[[str], None]) -> None:
-        self.name, self.total, self.start_done, self.saved = name, total, done, done
-        self.say = say
-        self.started = self.last = time.perf_counter()
-        self.shown = False
-
-    def update(self, done: int, *, final: bool = False) -> None:
-        self.saved = done
-        now = time.perf_counter()
-        if self.shown and not final and now - self.last < PROGRESS_SECONDS:
-            return
-        self.shown, self.last = True, now
-        made, elapsed = done - self.start_done, now - self.started
-        line = f"{self.name}: {done} of {self.total} samples"
-        if made > 0 and elapsed > 0:
-            rate = made / elapsed
-            left = (self.total - done) / rate
-            line += f", {rate:.2f}/s" + ("" if final else f", about {_duration(left)} left")
-        self.say(line)
-
-
-def _duration(seconds: float) -> str:
-    """`1 h 05 min`, `12 min` or `40 s`."""
-    s = int(seconds)
-    if s >= 3600:
-        return f"{s // 3600} h {s % 3600 // 60:02d} min"
-    return f"{s // 60} min" if s >= 60 else f"{s} s"
 
 
 def _append_part(part: Path, records: list[dict[str, Any]]) -> None:

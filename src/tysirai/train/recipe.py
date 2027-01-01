@@ -20,6 +20,7 @@ A recipe is a YAML or JSON file, schema `recipe/1`:
     precision: "no"                     # no, fp16 or bf16
     grad_clip: 5.0
     checkpoint_every: 10000
+    checkpoint_keep: 2                  # the newest ones (and the best epoch); default null: all
 
 Video clips, augmentation and a validation split with checkpoint selection (all optional):
 
@@ -110,20 +111,70 @@ def training_data(
     data: list[dict[str, Any]],
     selected_on: list[dict[str, Any]],
     arrays: dict[str, Any] | None = None,
+    sensitive: list[str] | None = None,
 ) -> dict[str, Any]:
     """The record that a trainer writes into the model folder for the leak check of an evaluation
     (`tysirai.eval.evaluator.TRAINING_RECORD`): the splits of `data` gave the weights, those of
     `selected_on` chose the epoch or a value of the recipe. A split has `dataset`, `split` and
     `ids`, the hash of the file that names its samples (None: the whole split). `arrays` has what
-    the values of a medium of numbers mean (`tysirai.data.arrays.array_meaning`)."""
+    the values of a medium of numbers mean (`tysirai.data.arrays.array_meaning`), and `sensitive`
+    the sensitive labels that the model read. A dataset with samples that its card leaves out
+    (`removed.tsv`) has the version of this list in `removed`."""
+    from tysirai.catalog.source import CatalogUnavailableError
+    from tysirai.catalog.tiers import CatalogError, find_card
+
+    def known(split: dict[str, Any]) -> dict[str, Any]:
+        try:
+            listed = find_card(split["dataset"]).card.removed
+        except (CatalogError, CatalogUnavailableError):
+            return split
+        return split if listed is None else {**split, "removed": listed.version}
+
     return {
         "training": "training/2",
         "model": model,
         "init": init,
-        "data": data,
-        "selected_on": selected_on,
+        "data": [known(s) for s in data],
+        "selected_on": [known(s) for s in selected_on],
         **({"arrays": arrays} if arrays else {}),
+        **({"sensitive_inputs": sensitive} if sensitive else {}),
     }
+
+
+def sensitive_media(
+    splits: list[TrainSplit],
+    media: str,
+    allowed: list[str] | None,
+    catalogs: list[Path] | None = None,
+) -> list[str]:
+    """The sensitive labels that `media` of the datasets of `splits` is made from. Raises
+    `ValueError` for one that `allowed` does not name, and when `media` is itself a label. With
+    None as `allowed` nothing is refused. An unknown dataset fails when it is read."""
+    from tysirai.catalog.derived import sensitive_inputs
+    from tysirai.catalog.source import CatalogUnavailableError
+    from tysirai.catalog.tiers import CatalogError, find_card
+
+    found: set[str] = set()
+    for name in dict.fromkeys(s.dataset for s in splits):
+        try:
+            each = find_card(name, catalogs)
+        except (CatalogError, CatalogUnavailableError):
+            continue
+        card = each.card
+        if allowed is not None and media in card.layers:
+            raise ValueError(
+                f"data.media: {media!r} is a label of {name}, not an image, a clip or an array"
+            )
+        if card.files is None:
+            continue
+        from tysirai.data.fields import known_fields  # needs torch
+
+        models, derived = known_fields(each)
+        try:
+            found.update(sensitive_inputs(card, [media], allowed, derived, models))
+        except ValueError as exc:
+            raise ValueError(f"data.media: {exc}") from None
+    return sorted(found)
 
 
 def val_on_test(val: list[TrainSplit], allowed: bool) -> str | None:
@@ -205,6 +256,7 @@ class Select(_Strict):
         "f1",
         "specificity",
         "f1_macro",
+        "balanced_accuracy",
         "mae",
         "auroc_mean",
         "loss",
@@ -220,19 +272,44 @@ class Select(_Strict):
         return data
 
 
+class StopEarly(_Strict):
+    """When a run ends before its last step, by the metric and the mode of `select`: after
+    `patience` validations in a row without an improvement, or at the first one whose score is
+    `target` or better. An undefined score is no improvement."""
+
+    patience: int | None = Field(default=None, gt=0)
+    min_delta: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    """The smallest improvement that `patience` counts. `select` still keeps the best score."""
+    target: float | None = Field(default=None, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def _check_rule(self) -> StopEarly:
+        if self.patience is None and self.target is None:
+            raise ValueError("stop_early: give patience, target or both")
+        if self.patience is None and self.min_delta:
+            raise ValueError("stop_early: min_delta needs patience")
+        return self
+
+
 class Data(_Strict):
     train: list[TrainSplit] = Field(min_length=1)
     media: str = "image"
     target: str | None = "text"
     """None with an `objective`, which has no target."""
+    allow_sensitive: list[str] = Field(default_factory=list)
+    """The sensitive labels, such as `gender`, that `media` may be made from; without it they are
+    refused (`tysirai.catalog.derived.sensitive_inputs`)."""
     resize: tuple[Annotated[int, Field(gt=0)], Annotated[int, Field(gt=0)]] | None = None
     val_on_test: bool = False
     """Allow a `val` split that is the test part of a benchmark of the catalog; the recipe,
     recorded with the model, marks the run."""
     val: list[TrainSplit] = Field(default_factory=list)
-    """Validation splits, scored after every epoch: the argmax of the loss logits with the
-    binary metrics (two classes) or `accuracy` and `f1_macro` (more), and the MAE of the
-    values of an `l1` or `mse` loss."""
+    """Validation splits, scored after every epoch, or as `validate_every` says: the argmax of
+    the loss logits with the binary metrics (two classes) or `accuracy` and `f1_macro` (more),
+    and with `balanced_accuracy`; the MAE of the values of an `l1` or `mse` loss."""
+    val_limit: int | None = Field(default=None, gt=0)
+    """The largest number of validation rows that are scored. The choice is random with a fixed
+    seed, not the one of the run, so every seed and every recipe is scored on the same rows."""
     id: str | None = None
     """The column whose values are the sample ids of the `ids` files."""
     augment: Augment | None = None
@@ -240,6 +317,9 @@ class Data(_Strict):
     """Keep only the samples whose target the CTC decoder can read: every character in its
     alphabet (case folded as the loss does) and at most its `max_length` characters, as the
     training code of the clova STR models does."""
+    sample: Literal["balanced"] | None = None
+    """How an epoch reads the training rows: each row once (the default), or `balanced`: as many
+    rows, drawn with replacement so that each class has the same share. For `cross_entropy`."""
 
 
 class Loss(_Strict):
@@ -252,6 +332,15 @@ class Loss(_Strict):
     label_smoothing: float = Field(default=0.0, ge=0, lt=1)
     """For `cross_entropy`: the part of each target that is spread evenly over the K classes,
     the right one included, as torch does. The validation scores the true labels."""
+    class_weight: (
+        Literal["balanced", "sqrt_balanced"]
+        | Annotated[list[Annotated[float, Field(gt=0)]], Field(min_length=1)]
+        | None
+    ) = None
+    """For `cross_entropy` and `bce`: the weight of each class, from the training rows
+    (`balanced`: `n / (K * n_c)`, `sqrt_balanced`: its square root) or as given, one number per
+    class. For `bce`, the weight of the positives of each class: `balanced` is the number of
+    negatives over that of positives (`tysirai.train.balance`)."""
 
 
 class Objective(_Strict):
@@ -476,9 +565,18 @@ class Recipe(_Strict):
     seeds it with `seed + epoch`, so seed 42 at epoch 1 reads the order of seed 43 at epoch 0;
     `pair` seeds it from the pair (seed, epoch), so every seed and epoch get their own order."""
     select: Select | None = None
+    stop_early: StopEarly | None = None
     precision: Literal["no", "fp16", "bf16"] = "no"
     grad_clip: float | None = Field(default=None, gt=0)
+    validate_every: int | float | None = Field(default=None, gt=0)
+    """When the validation splits are scored: a whole number is a number of steps, a number below
+    1 a part of an epoch; null is the end of every epoch. The last step is always scored."""
     checkpoint_every: int = Field(default=1000, gt=0)
+    checkpoint_minutes: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    """The longest time between two checkpoints, beside the other reasons to write one."""
+    checkpoint_keep: int | None = Field(default=None, ge=2)
+    """The number of newest checkpoints kept; null keeps all. With `select`, the one of the best
+    epoch is kept as well. Two at least: a resume goes back one when the newest is damaged."""
     freeze: list[str] = Field(default_factory=list)
     """Graph nodes whose weights are not trained; they run in eval mode. When they are the
     first part of the graph (they read only the input and each other, and no other node reads
@@ -552,12 +650,31 @@ class Recipe(_Strict):
             raise ValueError("give steps or epochs, not both")
         if self.select is not None and not self.data.val:
             raise ValueError("select needs validation splits (data.val)")
+        if self.stop_early is not None and self.select is None:
+            raise ValueError("stop_early needs select: it reads its metric and mode")
+        if self.validate_every is not None and not self.data.val:
+            raise ValueError("validate_every needs validation splits (data.val)")
+        if isinstance(self.validate_every, float) and self.validate_every >= 1:
+            raise ValueError(
+                "validate_every: a whole number of steps, or a part of an epoch below 1"
+            )
+        if self.data.val_limit is not None and not self.data.val:
+            raise ValueError("data.val_limit needs validation splits (data.val)")
         if self.data.val and self.kind == "ctc":
             raise ValueError("validation scores classes or values: not with a ctc loss")
         if self.loss is not None and self.loss.uncertain is not None and self.kind != "bce":
             raise ValueError("loss.uncertain is for the bce loss only")
         if self.loss is not None and self.loss.label_smoothing and self.kind != "cross_entropy":
             raise ValueError("loss.label_smoothing is for the cross_entropy loss only")
+        weighted = self.loss is not None and self.loss.class_weight is not None
+        if weighted and self.kind not in ("cross_entropy", "bce"):
+            raise ValueError("loss.class_weight is for the cross_entropy and bce losses only")
+        if self.data.sample is not None and self.kind != "cross_entropy":
+            raise ValueError("data.sample is for the cross_entropy loss only")
+        if self.data.sample is not None and weighted:
+            raise ValueError(
+                "give data.sample or loss.class_weight: both have the same effect twice"
+            )
         if self.mixes and self.kind != "cross_entropy":
             raise ValueError("augment.mixup and cutmix are for the cross_entropy loss only")
         if self.select is not None and self.loss is not None:
