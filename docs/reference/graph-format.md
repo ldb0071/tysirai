@@ -136,7 +136,8 @@ stream.set_param("det", "max_size", 480)  # applied before the next step of "det
    an executor of its own. Inside an executor, nodes run in order with direct values. An
    executor reads only from earlier executors.
 2. **Links.** Between executors, each value goes through a link with the policy of its
-   producer key (`node:port`, or the name of a graph input) in `runtime.edges`. `FIFO` (the
+   producer key (`node:port`, or the name of a graph input; in a pipeline file also the output of
+   a source, as `video:images`) in `runtime.edges`. `FIFO` (the
    default, size `max` or 8) waits when full and loses nothing. `LIFO` (size `max` or 1) keeps
    the newest items, drops the older ones and counts them (`stream.dropped()`); a `LIFO` key
    must be read by one executor only, since two readers would drop different items and a node

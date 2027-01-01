@@ -279,8 +279,32 @@ def split(raw: Mapping[str, Any]) -> Pipeline:
     graph["inputs"] = {key: types[key] for key in inputs}
     graph["nodes"] = nodes
     graph["outputs"] = {**dict(raw.get("outputs", {})), **{v: k for k, v in outputs.items()}}
+    runtime = raw.get("runtime")
+    edges = runtime.get("edges") if isinstance(runtime, dict) else None
+    if isinstance(runtime, dict) and isinstance(edges, dict):  # else the graph schema refuses it
+        graph["runtime"] = {**runtime, "edges": _source_edges(edges, pipeline, kinds)}
     pipeline.graph, pipeline.outputs = graph, outputs
     return pipeline
+
+
+def _source_edges(
+    edges: Mapping[str, Any], pipeline: Pipeline, kinds: Mapping[str, Any]
+) -> dict[str, Any]:
+    """`runtime.edges` with the port of a source (`cam:images`) as its graph input."""
+    found: dict[str, Any] = {}
+    for ref, spec in edges.items():
+        producer, _, out = ref.partition(":")
+        key = ref
+        if producer in kinds and out:
+            kind, key = kinds[producer], pipeline.key(producer, out)
+            if out not in kind.types and out not in getattr(kind, "values", ()):
+                raise ValueError(f"runtime.edges.{ref}: {producer!r} has no output {out!r}")
+            if key not in pipeline.inputs:  # read by the sinks only: there is no queue
+                raise ValueError(f"runtime.edges.{ref}: no node reads it")
+        if key in found and found[key] != spec:
+            raise ValueError(f"runtime.edges.{ref}: the input {key!r} has two settings")
+        found[key] = spec
+    return found
 
 
 def frame_group(order: list[str], nodes: Mapping[str, Any], key: str) -> list[str]:
@@ -303,10 +327,16 @@ def _closure(order: list[str], nodes: Mapping[str, Any], members: Collection[str
 def _stream_executor(model: Any, inputs: Mapping[str, str]) -> Any:
     from tysirai.runtime.stream import StreamExecutor
 
-    # images keep the newest only; small values (an index) are queued, so the source never
-    # waits on them and a join finds the item of the same input
-    lifo = [k for k, kind in inputs.items() if kind == "image"]
-    edges = {k: EdgeSpec(policy="LIFO", max=1) if k in lifo else EdgeSpec(max=4096) for k in inputs}
+    # by default images keep the newest only; small values (an index) are queued, so the source
+    # never waits on them and a join finds the item of the same input
+    runtime = model.document.runtime
+    edges = {
+        k: EdgeSpec(policy="LIFO", max=1) if kind == "image" else EdgeSpec(max=4096)
+        for k, kind in inputs.items()
+    }
+    if runtime is not None:  # the settings of the file win
+        edges |= {k: spec for k, spec in runtime.edges.items() if k in inputs}
+    lifo = [k for k, spec in edges.items() if spec.policy == "LIFO"]
     order, nodes = model.executor.order, model.document.nodes
     merged: list[list[str]] = []
     for key in lifo:  # a node that reads two image inputs joins their groups
@@ -550,6 +580,9 @@ def run(
                 # every image port of the source, also those only sinks read
                 types = getattr(source, "types", {})
                 images = {port for port, kind in types.items() if kind == "image"}
+                queues = [runner.edges[k] for k, kind in kinds.items() if kind == "image"]
+                if queues and all(spec.policy not in ("LIFO", "CONSTANT") for spec in queues):
+                    images = set()  # no frame is dropped: the queues bound those that wait
                 _streamed(
                     runner, source, graph_inputs, deliver, counts, commands, images, context, stop
                 )

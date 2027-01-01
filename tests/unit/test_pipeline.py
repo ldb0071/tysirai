@@ -15,6 +15,7 @@ import torch
 
 from tysirai.core.node import Node
 from tysirai.core.registry import register_node
+from tysirai.core.schema.graph import SchemaError
 from tysirai.core.types import Port, Tensor
 from tysirai.runtime import pipeline
 from tysirai.runtime.pipeline import apply_sets, frame_group, register_sink, register_source, split
@@ -707,6 +708,129 @@ def test_a_late_item_keeps_its_values_but_not_its_image(monkeypatch: pytest.Monk
     assert got[0]["images"] is None and got[0]["frames"].tolist() == [0]
 
 
+@register_source("pipetest.Frames@1")
+class Frames:
+    """Images `images` of the value i for i < `n`, and `frames` = [i], faster than any node."""
+
+    types: ClassVar[dict[str, str]] = {"images": "image", "frames": "frame_index"}
+    paced = False
+
+    def __init__(self, n: int = 12) -> None:
+        self.n = n
+
+    def __iter__(self):  # type: ignore[no-untyped-def]
+        for i in range(self.n):
+            yield {
+                "images": torch.full((1, 3, 2, 2), i, dtype=torch.uint8),
+                "frames": torch.tensor([i]),
+            }
+
+
+@register_node("pipetest.SlowValue@1")
+class SlowValue(Node):
+    """The value of each image, after 20 ms."""
+
+    inputs: ClassVar[dict[str, Port]] = {"images": Tensor("B", 3, "H", "W", dtype="uint8")}
+    outputs: ClassVar[dict[str, Port]] = {"y": Tensor("B", "D", semantic="features")}
+
+    def forward(self, **inputs: Any) -> dict[str, Any]:
+        time.sleep(0.02)
+        return {"y": inputs["images"].float().mean(dim=(2, 3))}
+
+
+@register_node("pipetest.Numbered@1")
+class Numbered(SlowValue):
+    """`SlowValue` that also reads the frame index."""
+
+    inputs: ClassVar[dict[str, Port]] = {**SlowValue.inputs, "frames": Tensor("B", dtype="int64")}
+
+
+def slow(edges: dict[str, Any] | None = None, sources: int = 1) -> dict[str, Any]:
+    """A source, a slow node and a sink that reads both; `sources`: 2 adds a second camera."""
+    cam = {"type": "pipetest.Frames@1", "args": {}}
+    d: dict[str, Any] = {
+        "schema": "graph/1",
+        "nodes": {
+            "cam": cam,
+            "value": {"type": "pipetest.SlowValue@1", "inputs": {"images": "cam:images"}},
+            "sink": {
+                "type": "pipetest.Collect@1",
+                "inputs": {"y": "value:y", "image": "cam:images"},
+            },
+        },
+    }
+    if sources == 2:
+        d["nodes"]["left"] = cam
+        d["nodes"]["other"] = {"type": "pipetest.SlowValue@1", "inputs": {"images": "left:images"}}
+        d["nodes"]["sink"]["inputs"]["other"] = "other:y"
+    if edges is not None:
+        d["runtime"] = {"edges": edges}
+    return d
+
+
+@pytest.mark.parametrize(
+    ("edges", "sources"),
+    [
+        ({"cam:images": {"policy": "FIFO", "max": 5}}, 1),
+        ({"images": {"max": 5}}, 1),  # the name of the graph input, and FIFO by default
+        ({"cam:images": {"max": 5}, "left:images": {"max": 5}}, 2),
+    ],
+)
+def test_a_fifo_queue_of_a_source_keeps_every_frame(
+    monkeypatch: pytest.MonkeyPatch, edges: dict[str, Any], sources: int
+) -> None:
+    monkeypatch.setattr(pipeline, "KEPT", 2)  # fewer than the queue holds
+    Collect.seen.clear()
+    counts = pipeline.run(slow(edges, sources), stream=True, device="cpu")
+    assert (counts["read"], counts["processed"], counts["skipped"]) == (12, 12, 0)
+    assert [int(v["y"][0, 0]) for v in Collect.seen] == list(range(12))
+    # the sinks still get the image of a frame that waited in the queue
+    assert [int(v["image"][0, 0, 0, 0]) for v in Collect.seen] == list(range(12))
+
+
+def test_an_image_input_without_settings_keeps_the_newest_frame() -> None:
+    for edges in (None, {"value:y": {"max": 3}}, {"cam:images": {"policy": "LIFO", "max": 2}}):
+        Collect.seen.clear()
+        counts = pipeline.run(slow(edges), stream=True, device="cpu")
+        assert counts["skipped"] > 0 and counts["processed"] + counts["skipped"] == 12
+        assert int(Collect.seen[-1]["y"][0, 0]) == 11  # the newest is not dropped
+
+
+@pytest.mark.parametrize(
+    ("edges", "message"),
+    [
+        ({"cam:frames": {"max": 5}}, "runtime.edges.cam:frames: no node reads it"),
+        ({"cam:nope": {"max": 5}}, "runtime.edges.cam:nope: 'cam' has no output 'nope'"),
+        ({"cam:images": {"max": 5}, "images": {"max": 4}}, "images.* has two settings"),
+        ({"sink:y": {"max": 5}}, "runtime.edges.sink:y: unknown node"),
+    ],
+)
+def test_a_wrong_edge_of_a_source_is_refused(edges: dict[str, Any], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        pipeline.run(slow(edges), stream=True, device="cpu")
+
+
+@pytest.mark.parametrize("runtime", [[1], {"edges": [1]}, {"edges": {"cam:images": 3}}])
+def test_malformed_runtime_settings_are_refused_as_in_a_graph(runtime: Any) -> None:
+    with pytest.raises(SchemaError, match="runtime"):
+        pipeline.run(slow() | {"runtime": runtime}, device="cpu")
+
+
+@pytest.mark.parametrize(
+    ("policy", "freed"), [("FIFO", set()), ("BROADCAST", set()), ("CONSTANT", {"images"})]
+)
+def test_waiting_images_are_kept_only_when_no_frame_is_dropped(
+    monkeypatch: pytest.MonkeyPatch, policy: str, freed: set[str]
+) -> None:
+    seen: list[Any] = []
+    monkeypatch.setattr(pipeline, "_streamed", lambda *args: seen.append(args[6]))
+    d = slow({"cam:images": {"policy": policy}})
+    reads = {"images": "cam:images", "frames": "cam:frames"}  # CONSTANT needs a streaming key too
+    d["nodes"]["value"] = {"type": "pipetest.Numbered@1", "inputs": reads}
+    pipeline.run(d, stream=True, device="cpu")
+    assert seen == [freed]
+
+
 def test_two_image_inputs_read_by_one_node_share_one_executor() -> None:
     from types import SimpleNamespace
 
@@ -716,7 +840,8 @@ def test_two_image_inputs_read_by_one_node_share_one_executor() -> None:
         "both": SimpleNamespace(inputs={"l": "left", "r": "right", "x": "a:y"}),
     }
     model = SimpleNamespace(
-        executor=SimpleNamespace(order=["a", "b", "both"]), document=SimpleNamespace(nodes=nodes)
+        executor=SimpleNamespace(order=["a", "b", "both"]),
+        document=SimpleNamespace(nodes=nodes, runtime=None),
     )
     seen: dict = {}
 
