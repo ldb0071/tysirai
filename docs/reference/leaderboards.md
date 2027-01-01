@@ -256,7 +256,7 @@ predictions (`tysirai.eval.stats`, built on `scipy.stats.bootstrap`):
    for every row, and the metric is computed again on each resample; accuracy and the Brier score
    take the same path. A class without a drawn sample has no recall, as a class that is not a label of the
    dataset, and a class that is neither a drawn label nor an answer has no F1. A sample that the
-   prefix dropped (`not_found: drop`) is not scored, as in the run. A sample without a prediction is filled as item 15 says (a wrong class, or the
+   prefix dropped (`not_found: drop`) is not scored, drawn or counted in `coverage`, as in the run. A sample without a prediction is filled as item 15 says (a wrong class, or the
    worst answer for AUROC and kappa), so every row is resampled on the same samples. With more than
    two classes, the AUROC of a resample is the mean over the classes it can score (a class
    without a drawn sample, or with only its own samples, has none); with two classes it is the

@@ -925,8 +925,7 @@ def _multiclass_scores(
     sample id order, scored again from the predictions; their mean must be the primary value.
     `answered` marks the samples with a prediction; the others are filled as the card of the
     metric says (`fill_missing` of the scorer). `kept` is 0 for a sample that the prefix of the
-    protocol dropped: it stays in the list, so that the rows keep the same samples, and no
-    metric counts it."""
+    protocol dropped: no metric counts it (`without_dropped`)."""
     import numpy as np
 
     assert protocol.multiclass is not None  # checked by the caller
@@ -964,6 +963,24 @@ def _multiclass_scores(
 def _dropped(protocol: Protocol, record: dict[str, Any]) -> bool:
     """The prefix of the protocol found nothing in the sample, which is then not scored."""
     return protocol.prefix_found and record.get("found", True) is False
+
+
+def without_dropped(
+    scored: list[tuple[list[list[str]], list[tuple[Any, ...]]]],
+) -> list[tuple[list[list[str]], list[tuple[Any, ...]]]]:
+    """The rows of `_multiclass_scores` (the same sample ids) without the samples that the prefix
+    dropped in all of them, so that the bootstrap draws from the scored samples, as the scorer of
+    the run does. A sample that only some rows dropped stays, with the weight 0 in those rows."""
+    import numpy as np
+
+    out: list[tuple[list[list[str]], list[tuple[Any, ...]]]] = [([], []) for _ in scored]
+    for d in range(len(scored[0][0]) if scored else 0):
+        keep = np.any([parts[d][4] > 0 for _, parts in scored], axis=0)
+        for (ids, parts), (new_ids, new_parts) in zip(scored, out, strict=True):
+            probs, labels, answered, metric, kept = parts[d]
+            new_ids.append([i for i, k in zip(ids[d], keep, strict=True) if k])
+            new_parts.append((probs[keep], labels[keep], answered[keep], metric, kept[keep]))
+    return out
 
 
 def _resampled_multiclass(part: tuple[Any, ...], weights: Any) -> Any:
@@ -1087,7 +1104,8 @@ def _coverage(family: str, values: Any) -> list[int]:
 
     if family in ("multilabel", "multiclass"):
         scored = np.asarray(values[2])
-        return [int(scored.sum()), int(scored.size)]
+        total = values[4].sum() if family == "multiclass" else scored.size  # not the dropped ones
+        return [int(scored.sum()), int(total)]
     if family == "detection":
         n = len(values[0])
         return [n, n]
@@ -1686,6 +1704,8 @@ def build_board(
     ]
     if differ:  # the rank groups compare rows sample by sample
         raise BoardError(differ, spec.name)
+    if family == "multiclass":
+        scored = without_dropped(scored)
     samples = [values for _, values in scored]
     for row, values in zip(rows, samples, strict=True):
         row["coverage"] = {d: _coverage(family, v) for d, v in zip(averaged, values, strict=True)}

@@ -116,7 +116,7 @@ def test_samples_that_the_prefix_drops_are_dropped(metric: str) -> None:
     only = np.array([[float(i not in lost) for i in ids], [float(i in lost) for i in ids]])
     found = score(part, only)
     assert found[0] == pytest.approx(scored(protocol, rows)) and np.isnan(found[1])
-    assert build._coverage("multiclass", part) == [48, 60]
+    assert build._coverage("multiclass", part) == [48, 50]  # of the samples that are scored
     # with `not_found: image` the model reads the image, and the sample is scored
     image = spec("multiclass", metric, prefix=PREFIX | {"not_found": "image"})
     prepared(image, rows, scored(image, rows))
@@ -128,9 +128,11 @@ def test_an_unknown_metric_is_refused_by_name() -> None:
         build._resampled_multiclass(part, np.ones((1, 2)))
 
 
-def _compare(monkeypatch: pytest.MonkeyPatch, protocol: Protocol, *runs: Any) -> dict[str, Any]:
+def _compare(
+    monkeypatch: pytest.MonkeyPatch, protocol: Protocol, *runs: Any, cluster: Any = None
+) -> dict[str, Any]:
     monkeypatch.setattr(compare, "load_protocol", lambda ref: protocol)
-    monkeypatch.setattr(build, "dataset_card", lambda ref: SimpleNamespace(cluster=None))
+    monkeypatch.setattr(build, "dataset_card", lambda ref: SimpleNamespace(cluster=cluster))
     made: list[Any] = [
         SimpleNamespace(
             id=f"r{i}",
@@ -175,6 +177,35 @@ def test_dropped_samples_are_not_in_the_test_of_mcnemar(monkeypatch: pytest.Monk
         row |= {"found": False, "prediction": None}  # dropped: no error of the model
     (pair,) = _compare(monkeypatch, protocol, good, bad)["pairs"]
     assert (pair["mcnemar"]["b"], pair["mcnemar"]["c"]) == (4, 0)
+
+
+@pytest.mark.parametrize("metric", SINGLE)
+@pytest.mark.parametrize("cluster", [None, SimpleNamespace(of=lambda i: i[:2])])
+def test_dropped_samples_are_never_drawn(
+    monkeypatch: pytest.MonkeyPatch, metric: str, cluster: Any
+) -> None:
+    """The same pair as without the dropped samples, here two thirds and four whole clusters."""
+    protocol = spec("multiclass", metric, prefix=PREFIX)
+    good = [r | {"found": True} for r in records("multiclass") if r["prediction"]]
+    bad = [r | {"prediction": r["prediction"][::-1]} for r in good]
+    both = [
+        [r if r["sample_id"] < "s20" else r | {"found": False, "prediction": None} for r in rows]
+        for rows in (good, bad)
+    ]
+    kept = [[r for r in rows if r["found"]] for rows in both]
+    assert len(both[0]) > 2 * len(kept[0])
+    found = _compare(monkeypatch, protocol, *both, cluster=cluster)
+    want = _compare(monkeypatch, protocol, *kept, cluster=cluster)
+    assert found["pairs"] == want["pairs"]
+
+
+def test_a_sample_that_one_run_drops_stays_for_the_others(monkeypatch: pytest.MonkeyPatch) -> None:
+    protocol = spec("multiclass", "accuracy", prefix=PREFIX)
+    good = [r | {"found": True} for r in records("multiclass")]
+    other = [dict(r) for r in good]
+    other[0] |= {"found": False, "prediction": None}  # another processor found nothing
+    (pair,) = _compare(monkeypatch, protocol, good, other)["pairs"]
+    assert pair["difference"] == pytest.approx(scored(protocol, good) - scored(protocol, other))
 
 
 def test_dropped_samples_are_not_in_the_views_of_a_board() -> None:

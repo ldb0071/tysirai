@@ -108,8 +108,11 @@ def _value(run: Run, protocol: Protocol, averaged: list[str], metric: str) -> fl
     return float(sum(found)) / len(found)
 
 
-def _cluster_index(protocol: Protocol, averaged: list[str], run: Run) -> list[Any] | None:
-    """What the bootstrap draws of each averaged dataset (`dataset_clusters`)."""
+def _cluster_index(
+    protocol: Protocol, averaged: list[str], run: Run, ids: list[list[str]] | None = None
+) -> list[Any] | None:
+    """What the bootstrap draws of each averaged dataset (`dataset_clusters`); `ids` are the
+    samples of each, when they are not all those of the run."""
     from tysirai.eval.stats import dataset_clusters
     from tysirai.runs.leaderboard.build import dataset_card
 
@@ -118,7 +121,11 @@ def _cluster_index(protocol: Protocol, averaged: list[str], run: Run) -> list[An
         return dataset_clusters(
             entries,
             [dataset_card(e.dataset).cluster for e in entries],
-            lambda d: sorted(str(r["sample_id"]) for r in run.predictions(averaged[d])),
+            lambda d: (
+                sorted(str(r["sample_id"]) for r in run.predictions(averaged[d]))
+                if ids is None
+                else ids[d]
+            ),
         )
     except ValueError as exc:
         raise CompareError([str(exc)]) from None
@@ -271,7 +278,11 @@ def compare_runs(
     ]
     if differ:
         raise CompareError(differ)
-    clusters = _cluster_index(protocol, averaged, runs[0])
+    if kind == "multiclass":
+        scored = build.without_dropped(scored)
+    # a per-sample metric may pair the rows by other keys (VQA)
+    own = None if kind == "per_sample" else scored[0][0]
+    clusters = _cluster_index(protocol, averaged, runs[0], own)
     samples = [s for _, s in scored]
     draws: dict[tuple[int, int], np.ndarray] = {}
     estimate: dict[tuple[int, int], float] = {}
