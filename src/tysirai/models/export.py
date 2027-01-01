@@ -45,6 +45,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import io
+import itertools
 import json
 import math
 import os
@@ -54,6 +55,7 @@ import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
+from functools import partial
 from importlib import metadata
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -70,6 +72,8 @@ if TYPE_CHECKING:
     from tysirai.core.model import GraphModel
     from tysirai.hosts.base import Store
     from tysirai.models.fidelity import FidelityReport
+    from tysirai.models.layers import Change
+    from tysirai.nodes.hub import HubEncoder
 
 __all__ = [
     "FORMATS", "MANIFEST", "PRECISIONS", "Cut", "ExportError", "ExportResult", "export",
@@ -251,7 +255,7 @@ def export(
     `int8` needs `calibrate`, a split as `dataset@version:split`, of which `samples` are drawn
     with `seed`. `blocks`, for `layers`, also writes the outputs after each block for the first
     sample of the fidelity set (`BLOCKS`)."""
-    from tysirai.api import _fetch, load
+    from tysirai.api import _fetch, load, rebuilt_folder
     from tysirai.models.fidelity import load_set
 
     if to not in FORMATS:
@@ -268,7 +272,7 @@ def export(
         raise ExportError("the calibration needs at least 1 sample")
     say = say or (lambda message: None)
     # resolved once: the model and its fidelity set come from the same version
-    folder, _, pinned = _fetch(name, hosts, stacklevel=3)
+    folder, resolved, pinned = _fetch(name, hosts, stacklevel=3)
     model = load(pinned, hosts=hosts, trust_code=trust_code)
     card = model.card
     if card is None or card.fidelity is None:
@@ -281,6 +285,9 @@ def export(
     if target.exists() and (not target.is_dir() or any(target.iterdir())):
         raise ExportError(f"{target} is not an empty folder")
     model.eval()
+    if to == "layers":  # the networks that a node keeps outside the graph are described too
+        for node in _hub_nodes(model).values():
+            node.add_module("network", node.load())
     cut = find_cut(model.graph, model.executor, start, ends)
     _want(model, cut)
     calibration, rows = None, None
@@ -298,7 +305,17 @@ def export(
         raise ExportError(f"{cut.start}: expected a batch of at least 2 tensors to trace")
     if to == "layers":
         return _layers(
-            model, cut, folder, target, inputs, expected, x, blocks=blocks, atol=atol, rtol=rtol
+            model,
+            cut,
+            folder,
+            target,
+            inputs,
+            expected,
+            x,
+            blocks=blocks,
+            atol=atol,
+            rtol=rtol,
+            rebuilt=folder if resolved is None else rebuilt_folder(resolved),
         )
     tools = _versions()
     with tempfile.TemporaryDirectory() as tmp:
@@ -374,21 +391,21 @@ def _layers(
     blocks: bool,
     atol: float,
     rtol: float,
+    rebuilt: Path,
 ) -> ExportResult:
     """Write `layers.json` of the network into `target`, after the network built from it and
     from the weights file gave the outputs of the model."""
-    from safetensors.torch import load_file, save_file
+    from safetensors.torch import save_file
 
-    from tysirai.core.model import WEIGHTS_NAME
     from tysirai.models import layers
     from tysirai.runs.store import canonical_hash
 
     card = model.card
     assert card is not None and card.fidelity is not None  # checked by `export`
-    main = load_file(folder / WEIGHTS_NAME)
     net = _Network(model.executor, cut).eval()
     try:
-        found = layers.describe(net, x.clone(), _saved(net, main), model.executor)
+        weights = _weights(model, cut, net, folder, rebuilt)
+        found = layers.describe(net, x.clone(), weights.saved, model.executor, weights.changes)
         document: dict[str, Any] = {
             "layers": layers.SCHEMA,
             "model": f"{card.name}@{card.version}",
@@ -398,7 +415,7 @@ def _layers(
                 "tysirai": _tysirai_version(),
                 **found.packages,
             },
-            "weights": {"main": {"file": WEIGHTS_NAME, "sha256": _sha256(folder / WEIGHTS_NAME)}},
+            "weights": weights.files,
             "inputs": [{**one, "value": cut.start} for one in found.inputs],
             "outputs": [
                 {**one, "value": key} for one, key in zip(found.outputs, cut.ends, strict=True)
@@ -414,8 +431,8 @@ def _layers(
         raise ExportError(str(exc)) from exc
 
     def network(batch: np.ndarray) -> list[np.ndarray]:
-        tensors = {"main": main, "constants": found.tensors}
-        return [out.numpy() for out in layers.run(read, tensors, torch.from_numpy(batch))]
+        given = {**weights.tensors, "constants": found.tensors}
+        return [out.numpy() for out in layers.run(read, given, torch.from_numpy(batch))]
 
     report, diffs = _passed(model, cut, inputs, expected, network, card, atol, rtol)
     if found.batch:
@@ -434,6 +451,164 @@ def _layers(
     file = target / layers.FILE
     file.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8", newline="\n")
     return ExportResult(target, file, document)
+
+
+def _hub_nodes(model: GraphModel) -> dict[str, HubEncoder]:
+    """The nodes whose weights are a file of another repository."""
+    from tysirai.nodes.hub import HubEncoder
+
+    nodes = {name: model.executor.node(name) for name in model.executor.order}
+    return {name: node for name, node in nodes.items() if isinstance(node, HubEncoder)}
+
+
+@dataclass
+class _Weights:
+    """The weights files that `layers.json` names."""
+
+    files: dict[str, Any] = field(default_factory=dict)
+    """What the file says of each, by its short name."""
+    tensors: dict[str, dict[str, torch.Tensor]] = field(default_factory=dict)
+    saved: dict[str, str] = field(default_factory=dict)
+    """The place of a tensor of the network, as `file:name`."""
+    changes: dict[str, Change] = field(default_factory=dict)
+    """The tensors that are computed from one of a file."""
+
+    def add(
+        self, name: str, file: str, sha256: str, tensors: dict[str, torch.Tensor], key: str | None
+    ) -> None:
+        self.files[name] = {"file": file, "sha256": sha256, **({"key": key} if key else {})}
+        self.tensors[name] = tensors
+
+    def match(
+        self,
+        names: list[str],
+        held: dict[str, tuple[str, torch.Tensor]],
+        made: dict[str, tuple[str, Callable[[torch.Tensor], torch.Tensor]]] | None = None,
+    ) -> None:
+        """Find each tensor of `held` (its place in the network, its name and its values) in the
+        files `names`. It is found by its values, so its name is right whatever is renamed at
+        loading. `made` has the tensors that are computed at loading (`HubEncoder.changes`)."""
+        from tysirai.models.layers import Change, LayersError
+
+        pool = {f"{n}:{key}": t for n in names for key, t in self.tensors[n].items()}
+        by_shape: dict[Any, list[str]] = {}
+        for ref, tensor in pool.items():
+            by_shape.setdefault(tensor.shape, []).append(ref)
+        used: set[str] = set()
+        for target, (name, value) in held.items():
+            if name in (made or {}):
+                source, make = (made or {})[name]
+                ref = f"{names[0]}:{source}"
+                self.changes[target] = Change(ref, pool[ref].float(), make)
+            else:
+                # the same values can stand under several names: the closest name first
+                alike = sorted(by_shape.get(value.shape, ()), key=lambda r: -_common_end(r, name))
+                found = next((r for r in alike if _equal(pool[r], value)), None)
+                if found is not None:
+                    self.saved[target] = ref = found
+                elif value.numel() < 2 or bool((value == value.flatten()[0]).all()):
+                    continue  # its first value, which no file has: a constant
+                elif (part := _part(pool, value)) is not None:
+                    ref, make = part
+                    self.changes[target] = Change(ref, pool[ref].float(), make)
+                else:
+                    raise LayersError(
+                        f"{name} is changed at loading, and how is not described (a node says it "
+                        "with `changes`)"
+                    )
+            used.add(ref)
+        for name in names:
+            kinds = {pool[r].dtype for r in used if r.startswith(f"{name}:")}
+            if any(k.is_floating_point and k != torch.float32 for k in kinds):
+                self.files[name]["read_as"] = "float32"
+
+
+def _part(
+    pool: dict[str, torch.Tensor], value: torch.Tensor
+) -> tuple[str, Callable[[torch.Tensor], torch.Tensor]] | None:
+    """The tensor that `value` is an equal part of, such as the query of a joint `qkv`."""
+    for ref, whole in pool.items():
+        if whole.dim() != value.dim():
+            continue
+        other = [d for d in range(whole.dim()) if whole.shape[d] != value.shape[d]]
+        if len(other) != 1 or whole.shape[other[0]] % max(1, value.shape[other[0]]):
+            continue
+        d, size = other[0], value.shape[other[0]]
+        for start in range(0, whole.shape[d] if size else 0, size or 1):
+            if _equal(whole.narrow(d, start, size), value):
+                return ref, partial(torch.narrow, dim=d, start=start, length=size)
+    return None
+
+
+def _weights(model: GraphModel, cut: Cut, net: nn.Module, folder: Path, rebuilt: Path) -> _Weights:
+    """The files with the weights of `net`: `model.safetensors` of `folder`, the original files
+    of a rebuild model (its own file is in `rebuilt`), and those that a node reads itself."""
+    from safetensors.torch import load_file
+
+    from tysirai.api import _HUB_FILE, _hub_originals
+    from tysirai.core.model import WEIGHTS_NAME
+    from tysirai.models.layers import HUB, ORIGINAL
+    from tysirai.models.remap import WeightMap
+    from tysirai.models.safety import load_checkpoint
+    from tysirai.nodes.hub import MAX_BIN
+
+    out = _Weights()
+    nodes = {n: node for n, node in _hub_nodes(model).items() if n in cut.nodes}
+    inside = tuple(f"executor.nodes.{model.executor.keys[n]}.network." for n in nodes)
+    spec = None if model.card is None else model.card.rebuild
+    originals = None if (folder / WEIGHTS_NAME).is_file() else _hub_originals(folder)
+    if originals is None or spec is None or spec.sources is None or spec.map is None:
+        file = (folder if (folder / WEIGHTS_NAME).is_file() else rebuilt) / WEIGHTS_NAME
+        out.add("main", WEIGHTS_NAME, _sha256(file), load_file(file), None)
+        out.saved = {k: f"main:{n}" for k, n in _saved(net, out.tensors["main"]).items()}
+    else:
+        key = WeightMap.load(folder / spec.map).key
+        paths = iter(originals)
+        for source in spec.sources:
+            path = folder / source.file if source.file else next(paths)
+            tensors = load_checkpoint(path, key=key, module=bool(source.module), max_bytes=MAX_BIN)
+            if source.file:
+                number = sum(not n.startswith(ORIGINAL) for n in out.files) + 1
+                short = "main" if number == 1 else f"main-{number}"
+                out.add(short, source.file, source.sha256, tensors, key)
+                continue
+            found = _HUB_FILE.fullmatch(str(source.url))
+            assert found is not None  # checked by _hub_originals
+            number = sum(n.startswith(ORIGINAL) for n in out.files) + 1
+            out.add(
+                f"{ORIGINAL}{number}",
+                f"hf:{found[1]}@{found[2]}/{found[3]}",
+                source.sha256,
+                tensors,
+                key,
+            )
+        ours = tuple(f"executor.nodes.{model.executor.keys[n]}." for n in cut.nodes)
+        out.match(
+            list(out.files),
+            {
+                k: (k, t)
+                for k, t in net.state_dict().items()
+                if k.startswith(ours) and not k.startswith(inside)
+            },
+        )
+    for (name, node), prefix in zip(nodes.items(), inside, strict=True):
+        original, short = node.original(), f"{HUB}{name}"
+        place = f"hf:{node.model_id}@{node.revision}/{node.file}"
+        out.add(short, place, node.sha256, original, getattr(node, "key", None))
+        held = node.load().state_dict()
+        out.match([short], {prefix + k: (k, t) for k, t in held.items()}, node.changes(original))
+    return out
+
+
+def _common_end(a: str, b: str) -> int:
+    """How many parts of two names are equal, from the end."""
+    pairs = zip(reversed(a.split(".")), reversed(b.split(".")), strict=False)
+    return sum(1 for _ in itertools.takewhile(lambda p: p[0] == p[1], pairs))
+
+
+def _equal(saved: torch.Tensor, held: torch.Tensor) -> bool:
+    first, second = saved.flatten()[:8].to(held.dtype), held.flatten()[:8].cpu()
+    return torch.equal(first, second) and torch.equal(saved.to(held.dtype), held.cpu())
 
 
 def _saved(net: nn.Module, main: dict[str, torch.Tensor]) -> dict[str, str]:
