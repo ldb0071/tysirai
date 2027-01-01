@@ -22,7 +22,7 @@ A `protocol/1` file is read as `protocol/2`; it cannot use the fields added by `
 |---|---|
 | `name`, `version` | `<pack>/<name>` and `v1`, `v2`, ... |
 | `title`, `task` | Description and task, for example `str/recognition`. |
-| `inputs` | Model input to the media of the dataset that feeds it: `{images: image}`. A verification protocol feeds one input with each clip of its trials: `{audio: clip}`. A VQA protocol feeds two, the images and the questions (a `text` media of the card): `{images: image, questions: question}`; no other protocol feeds more than one. |
+| `inputs` | Model input to the media of the dataset that feeds it: `{images: image}`. A verification protocol feeds one input with each clip of its trials: `{audio: clip}`. A VQA protocol feeds two, the images and the questions (a `text` media of the card): `{images: image, questions: question}`; no other protocol feeds more than one. The input of the other protocols is an image, a video or an array: a `text` or `audio` media is refused before the model is loaded. |
 | `target` | Layer of the dataset that holds the label: `text`, `age`. A generation protocol has none. |
 | `target_std` | Layer with the standard deviation of the label (apparent age), needed by `epsilon_error`. |
 | `prediction` | Output of the model that is scored: `text:labels`, `age:years`. A generation protocol has none. |

@@ -1274,11 +1274,7 @@ def _evaluate(
         protocol = protocol.protocol
     if datasets is not None:
         protocol = protocol.subset(datasets)
-    problems = protocol.check_datasets(catalogs)  # before a model or a sample is read (#471)
-    if problems:
-        raise EvaluationError(
-            f"protocol {protocol.name} does not match its datasets: " + "; ".join(problems)
-        )
+    refuse_problems(protocol, catalogs)  # before a model or a sample is read (#471)
     if isinstance(model, str):
         model = load_model(model, trust_code=trust_code, overrides=overrides)
     elif overrides:
@@ -1397,6 +1393,14 @@ def _evaluate(
         finally:
             oracle.feed(model, None)  # no ground truth is left in the model, even on a failure
             _ORACLE_RUN.release()
+
+
+def refuse_problems(protocol: Protocol, catalogs: list[Path] | None = None) -> None:
+    """Raise `EvaluationError` if the protocol does not match the cards of its datasets."""
+    if problems := protocol.check_datasets(catalogs):
+        raise EvaluationError(
+            f"protocol {protocol.name} does not match its datasets: " + "; ".join(problems)
+        )
 
 
 def resolve_sources(

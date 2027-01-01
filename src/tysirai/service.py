@@ -1392,7 +1392,7 @@ def evaluate(
     from tysirai.catalog.scanner import ScanError
     from tysirai.catalog.tiers import CatalogError
     from tysirai.data.loaders import DataNotFoundError, allowing_withdrawn
-    from tysirai.eval.evaluator import EvaluationError
+    from tysirai.eval.evaluator import EvaluationError, refuse_problems
     from tysirai.eval.evaluator import evaluate as run_evaluation
     from tysirai.eval.protocol import ProtocolError, load_protocol
     from tysirai.hosts import HostError, IntegrityError
@@ -1410,7 +1410,8 @@ def evaluate(
     ):
         model: Any = name
         if backend is not None:
-            load_protocol(protocol)  # refused before the model is downloaded
+            asked = load_protocol(protocol)  # refused before the model is downloaded
+            refuse_problems(asked.subset(list(datasets)) if datasets else asked)
             model = load(name, trust_code=trust_code, overrides=overrides, backend=backend)
             overrides = None  # they are in the model
         run = run_evaluation(

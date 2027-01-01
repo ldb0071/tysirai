@@ -672,6 +672,14 @@ class Protocol(_Strict):
         return set(source.values())
 
     @property
+    def unread_media(self) -> frozenset[str]:
+        """The types of media that the evaluation cannot give to the model: a verification
+        decodes the audio of its clips, and a VQA protocol feeds the text of the questions."""
+        if self.is_verification or self.is_vqa:
+            return frozenset()
+        return frozenset({"text", "audio"})
+
+    @property
     def layers(self) -> set[str]:
         """The layers of the dataset that the scores read."""
         key = None if self.verification is None else self.verification.key
@@ -835,6 +843,14 @@ class Protocol(_Strict):
             missing = sorted(self.media - set(card.samples.media) - others)
             if missing:
                 problems.append(f"{entry.name}: {card.name} has no media {missing}")
+            for name, media in self.inputs.items():
+                kind = None if media in entry.fields else card.samples.media.get(media)
+                if kind in self.unread_media:
+                    problems.append(
+                        f"{entry.name}: the input {name!r} reads {media!r} of {card.name}, which "
+                        f"is {kind}; an evaluation with {self.primary} reads images, videos and "
+                        "arrays"
+                    )
             read = sensitive_inputs(card, self.media, None, entry.fields, {})
             if refused := [n for n in read if n not in self.sensitive_inputs]:
                 problems.append(

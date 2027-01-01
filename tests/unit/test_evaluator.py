@@ -1617,3 +1617,32 @@ def test_cut_answers_are_recorded_and_counted(
         run(env)
     monkeypatch.setattr(evaluator, "_predict", real)
     assert run(env).metrics == whole.metrics
+
+
+@pytest.mark.parametrize("kind", ["text", "audio"])
+def test_an_input_that_is_no_image_or_video_is_refused_before_the_model(
+    env: dict[str, Any], kind: str
+) -> None:
+    (file,) = (env["catalogs"][0] / "Toy-STR").glob("*.yaml")
+    card = yaml.safe_load(file.read_text(encoding="utf-8"))
+    card["samples"]["media"]["image"] = kind
+    file.write_text(yaml.safe_dump(card), encoding="utf-8")
+    problems = env["protocol"].check_datasets(env["catalogs"])
+    assert len(problems) == 2 and problems[0].startswith("A: ")
+    assert f"the input 'images' reads 'image' of lab/Toy-STR, which is {kind}" in problems[0]
+    with pytest.raises(EvaluationError, match=f"'images' .* which is {kind}"):
+        evaluate("lab/No-Such-Model", env["protocol"], catalogs=env["catalogs"])
+
+
+def test_a_named_build_is_not_loaded_for_a_protocol_that_does_not_fit(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tysirai import api, service
+
+    monkeypatch.setattr("tysirai.eval.protocol.load_protocol", lambda *a: env["protocol"])
+    monkeypatch.setattr(api, "load", lambda *a, **k: pytest.fail("the model was loaded"))
+    monkeypatch.setattr(
+        Protocol, "check_datasets", lambda self, catalogs=None: [d.name for d in self.datasets]
+    )
+    with pytest.raises(service.ServiceError, match=r"does not match its datasets: B$"):
+        service.evaluate("lab/Model", "toy/bench", backend="onnx", datasets=["B"])
