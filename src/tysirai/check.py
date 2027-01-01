@@ -177,8 +177,14 @@ def _one_step(
     from tysirai.nodes.arrays import unhandled_missing
     from tysirai.train import trainer
 
-    rows = trainer._data(recipe.data.train, recipe, lists)
-    val = trainer._data(recipe.data.val, recipe, lists) if recipe.data.val else None
+    say = partial(checks.ok, "ids")
+    rows = trainer._data(recipe.data.train, recipe, lists, say)
+    val = trainer._data(recipe.data.val, recipe, lists, say) if recipe.data.val else None
+    if val is not None and (scored := trainer.limited_rows(recipe, len(val))) is not None:
+        val = val.select(scored)
+    epochs = recipe.epochs or recipe.steps / max(1, len(rows) // recipe.batch_size)
+    before = " before filter_targets" if recipe.data.filter_targets else ""
+    checks.ok("training rows", f"{len(rows)}{before}, read in {epochs:.3g} epochs")
     # shortcut: filter_targets may drop rows, so it gets four batches; a recipe that drops more
     # than three rows in four of these fails here
     few = recipe.batch_size * (4 if recipe.data.filter_targets else 1)
@@ -214,7 +220,6 @@ def _one_step(
         if said is not None:
             checks.append(Check("missing values", "warn", said, "add an array.Prepare@1 node"))
     augment = recipe.data.augment
-    epochs = recipe.epochs or recipe.steps / max(1, len(rows) // recipe.batch_size)
     if augment is not None and augment.redraw == "per_run" and epochs > 1:
         said = "redraw: per_run: every epoch sees the same changed rows, never the original ones"
         fix = "leave redraw out for a new draw in every epoch"
@@ -254,6 +259,8 @@ def _disk(recipe: Any, rows: int, size: int, free: int, out: Path) -> Check:
     number = each * len(folders)
     need = (number - there + 1) * size
     written = f" ({there} are written)" if there else ""
+    if recipe.checkpoint_minutes is not None and recipe.checkpoint_keep is None:
+        written += ", without those of checkpoint_minutes,"
     text = (
         f"{number} checkpoints of {size / 2**20:.0f} MB{written} and room for one more need "
         f"{need / 2**30:.1f} GB; {free / 2**30:.1f} GB free in the output disk"
@@ -351,8 +358,10 @@ def check_evaluation(
     trust_code: bool = False,
     datasets: Sequence[str] | None = None,
     overrides: Mapping[str, Any] | None = None,
+    backend: str | None = None,
 ) -> list[Check]:
     """The checks of `tysirai evaluate NAME --protocol PROTOCOL`."""
+    from tysirai.api import load
     from tysirai.catalog.derived import trusting_code
     from tysirai.catalog.scanner import Registry
     from tysirai.eval import evaluator
@@ -383,7 +392,11 @@ def check_evaluation(
             )
         model = checks.make(
             "model",
-            lambda: evaluator.load_model(name, trust_code=trust_code, overrides=overrides),
+            lambda: (
+                evaluator.load_model(name, trust_code=trust_code, overrides=overrides)
+                if backend is None
+                else load(name, trust_code=trust_code, overrides=overrides, backend=backend)
+            ),
         )
         if model is not None:
             checks.ok("model", model.loaded_from or name)
