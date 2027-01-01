@@ -997,6 +997,13 @@ def evaluate_command(
             "by `tysirai sample` with the settings of the protocol are scored."
         ),
     ] = None,
+    task: Annotated[
+        str | None,
+        typer.Option(
+            help="For a model of another library that can do more than one thing: classification "
+            "or features (default: what its settings say)."
+        ),
+    ] = None,
 ) -> None:
     """Evaluate a model on a protocol; the run is written to the run store (or reused)."""
     say = None if as_json else (lambda message: console.print(escape(message)))
@@ -1021,7 +1028,7 @@ def evaluate_command(
                 name, one, device=device, batch_size=batch_size, limit=limit,
                 trust_code=trust_code, progress=say,
                 datasets=names, overrides=overrides or None, shard=part,
-                allow_withdrawn=allow_withdrawn, samples=samples, backend=backend,
+                allow_withdrawn=allow_withdrawn, samples=samples, backend=backend, task=task,
             )
             for one in targets
         ]  # fmt: skip
@@ -1195,6 +1202,10 @@ def sample_command(
     trust_code: Annotated[
         bool, typer.Option("--trust-code", help="Allow code named by the graph.")
     ] = False,
+    backend: Annotated[
+        str | None,
+        typer.Option(help="Build of the model: torch, onnx, ... (default: the one of its card)."),
+    ] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Machine-readable output.")] = False,
 ) -> None:
     """Draw samples from a generative model, one seed per sample."""
@@ -1211,7 +1222,7 @@ def sample_command(
         result = service.sample(
             name, out, n=n, first_seed=first_seed, solver=solver, steps=steps,
             batch_size=batch_size, device=device, resume=resume, shard=_shard(shard),
-            trust_code=trust_code, progress=say, precision=precision,
+            trust_code=trust_code, progress=say, precision=precision, backend=backend,
             condition=classes, guidance=guidance,
         )  # fmt: skip
     except ServiceError as exc:

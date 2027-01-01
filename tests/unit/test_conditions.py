@@ -389,10 +389,16 @@ def test_the_command(tmp_path: Path) -> None:
     given = ["sample", saved(tmp_path / "model"), "--steps", "2", "--device", "cpu", "--n", "4"]
     out = tmp_path / "out"
     result = CliRunner().invoke(
-        app, [*given, "--out", str(out), "--condition", "y=0,1", "--guidance", "1.5"]
-    )
+        app,
+        [*given, "--out", str(out), "--condition", "y=0,1", "--guidance", "1.5", "--backend",
+         "torch"],
+    )  # fmt: skip
     assert result.exit_code == 0, result.output
     assert load_samples(out)["condition_y"][:] == [0, 1, 0, 1]
+    result = CliRunner().invoke(
+        app, [*given, "--out", str(tmp_path / "no"), "--condition", "y=0", "--backend", "onnx"]
+    )
+    assert result.exit_code == 2 and "has no build 'onnx'" in result.output
     for wrong in ("y", "y=a", "y=1,"):
         result = CliRunner().invoke(app, [*given, "--out", str(out), "--condition", wrong])
         assert result.exit_code == 2 and "expected NAME=CLASS" in result.output

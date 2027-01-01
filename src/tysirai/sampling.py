@@ -317,15 +317,16 @@ def sample(
     precision: str = "no",
     condition: Mapping[str, int | Sequence[int]] | None = None,
     guidance: float = 1.0,
+    backend: str | None = None,
 ) -> dict[str, Any]:
     """Draw `n` samples of a generative model into the folder `out`, with the seeds `first_seed`
     to `first_seed + n - 1`. `shard=(i, m)` draws the part of one of `m` processes, all with the
     same folder; `resume` keeps the finished parts. `precision` (`no`, `fp16` or `bf16`) is that
-    of the network. `condition` gives the class for each condition of the model, by its graph
-    input: a number for all samples, or a list (a column of a dataset, for example) whose value
-    `i` is for sample `i`, from the start again at its end. `guidance` above 1 follows the class
-    more strongly (`Sampler`). Gives `path`, `n`, `parts`, `done` (the
-    finished parts) and `complete`; `load_samples` reads the folder."""
+    of the network, and `backend` the build of a model with several. `condition` gives the class
+    for each condition of the model, by its graph input: a number for all samples, or a list (a
+    column of a dataset, for example) whose value `i` is for sample `i`, from the start again at
+    its end. `guidance` above 1 follows the class more strongly (`Sampler`). Gives `path`, `n`,
+    `parts`, `done` (the finished parts) and `complete`; `load_samples` reads the folder."""
     from filelock import FileLock
 
     from tysirai.api import load
@@ -348,7 +349,9 @@ def sample(
 
     device = device or default_device()
     if isinstance(model, str):
-        model = load(model, trust_code=trust_code)
+        model = load(model, trust_code=trust_code, backend=backend)
+    elif backend is not None:
+        raise ValueError("backend: choose the build when the model is loaded")
     if model.loaded_from is None:
         raise SamplingError(
             f"the model has no address for {NAME}; save it and load it with tysirai.load"
