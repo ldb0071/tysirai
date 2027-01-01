@@ -517,12 +517,12 @@ so every sample is counted; a value `unknown` in the data means the same and joi
 
 | Field | Content |
 |---|---|
-| `groups` | Per group, the scores of a run on its samples alone, with the interval when the metrics have one. Also `samples` (all of them, answered or not), `small`, and `labels`: the samples of each class, or for multi-label metrics the positive samples of each class. |
+| `groups` | Per group, the scores of a run on its samples alone, with the interval when the metrics have one. Also `samples` (all of them, answered or not), `small`, and `labels`: the samples of each class, or for multi-label metrics the positive samples of each class. `small` and `labels` do not count the samples that the prefix dropped (`not_found: drop`), since these are not scored. |
 | `metric` | The primary metric, which the next three fields compare. |
 | `worst` | The worst group and its value. |
 | `gap` | The distance between the best and the worst group. |
 | `mean` | The unweighted mean over the groups. |
-| `left_out` | The groups that are not compared: those with fewer than `min_group` samples, and those without a value of the primary metric. |
+| `left_out` | The groups that are not compared: those with fewer than `min_group` samples that count (see `small`), and those without a value of the primary metric. |
 
 A metric that a group cannot have is `null`, never 0: a group with one class has no AUROC. When the
 labels of a group cannot be scored at all, `problem` says why.

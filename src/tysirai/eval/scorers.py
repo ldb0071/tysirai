@@ -315,9 +315,11 @@ def _by_group(
     values: dict[str, float] = {}
     for name in spec.in_order(parts):
         part = parts[name]
-        small = len(part) < protocol.min_group
+        # a sample that the prefix dropped is not scored
+        seen = [r for r in part if not protocol.prefix_found or r.get("found", True)]
+        small = len(seen) < protocol.min_group
         found: dict[str, Any] = {"samples": len(part), "small": small}
-        counts = _label_counts(protocol, _column(part, "label"))
+        counts = _label_counts(protocol, _column(seen, "label"))
         if counts is not None:
             found["labels"] = counts
         try:

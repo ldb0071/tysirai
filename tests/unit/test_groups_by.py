@@ -123,6 +123,25 @@ def test_the_samples_of_each_label_are_counted() -> None:
     assert total == {c: sum(r["label"][k] == 1 for r in rows) for k, c in enumerate("ab")}
 
 
+@pytest.mark.parametrize("kind", ["multiclass", "number"])
+def test_a_group_is_as_large_as_what_the_prefix_found(kind: str) -> None:
+    """With `not_found: drop` only the samples that the prefix found are scored."""
+    rows = [r | {"found": True} for r in records(kind, 200)]
+    for i, row in enumerate(rows):
+        row["layers"] = {"hospital": "seen" if i < 80 else "lost"}
+        if i >= 85:  # 5 of the 120 samples of `lost` are left
+            row |= {"found": False, "prediction": None}
+    prefix = {"graph": "g.json", "output": "face", "found": "found", "not_found": "drop"}
+    spec = protocol(kind, [{"layer": "hospital"}], min_group=50, prefix=prefix)
+    by = scored(spec, rows)["groups_by"]["hospital"]
+    lost = by["groups"]["lost"]
+    assert (lost["samples"], lost["n"], lost["no_face"]) == (120, 5, 115)
+    assert lost["small"] is True and by["groups"]["seen"]["small"] is False
+    assert by["worst"]["group"] == "seen" and by["left_out"] == ["lost"]
+    if kind == "multiclass":
+        assert sum(lost["labels"].values()) == 5
+
+
 def test_a_shortcut_is_seen_in_the_mean_over_the_groups() -> None:
     """The model reads the hospital, and the disease is common in one of them (model B of the
     issue). The noise is the quantiles of a normal law, so the AUROC has no sampling error."""
