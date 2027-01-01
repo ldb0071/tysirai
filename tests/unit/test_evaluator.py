@@ -1259,6 +1259,15 @@ def test_the_check_of_an_evaluation_that_can_run(
     assert found["one batch"].status == "ok" and "not in the store" in found["run"].detail
     assert found["training data"].status == "not checked"  # the model has no card
     assert not (env["tmp"] / "runs").exists()
+    said = iter(["selected", "unknown"])  # of the two datasets
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            "tysirai.eval.evaluator._leak_check",
+            lambda *a: {"status": next(said), "reasons": ["why"]},
+        )
+        chosen = check()["training data"]
+    assert chosen.status == "warn" and "not a test score" in (chosen.fix or "")
+    assert chosen.detail == "selected for A (why), unknown for B (why)"
     made = run(env)
     assert found["run"].detail.startswith(f"run {made.id} ")  # the id that evaluate gives
     assert "is in the store" in check()["run"].detail
@@ -1634,8 +1643,9 @@ def test_an_input_that_is_no_image_or_video_is_refused_before_the_model(
         evaluate("lab/No-Such-Model", env["protocol"], catalogs=env["catalogs"])
 
 
+@pytest.mark.parametrize("given", [{"backend": "onnx"}, {"task": "toy/str"}])
 def test_a_named_build_is_not_loaded_for_a_protocol_that_does_not_fit(
-    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch, given: dict[str, str]
 ) -> None:
     from tysirai import api, service
 
@@ -1645,7 +1655,7 @@ def test_a_named_build_is_not_loaded_for_a_protocol_that_does_not_fit(
         Protocol, "check_datasets", lambda self, catalogs=None: [d.name for d in self.datasets]
     )
     with pytest.raises(service.ServiceError, match=r"does not match its datasets: B$"):
-        service.evaluate("lab/Model", "toy/bench", backend="onnx", datasets=["B"])
+        service.evaluate("lab/Model", "toy/bench", datasets=["B"], **given)
 
 
 @pytest.mark.parametrize(
