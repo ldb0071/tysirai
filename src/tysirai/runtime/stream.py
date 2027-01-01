@@ -341,6 +341,14 @@ class StreamExecutor:
         key = next((k for k in self.reads[group] if self._policy(k) == "BATCH"), None)
         return Link("BATCH", self.edges[key].max).size if key is not None else 0
 
+    def holds(self, key: str) -> int:
+        """The most items of `key` that wait in the link of a reader, or in its batch; 0 for a
+        link that drops items."""
+        links = [self._link(key, group) for group, keys in self.reads.items() if key in keys]
+        # a BATCH link holds two batches, while its reader works on a third one
+        times = {"FIFO": 1, "BATCH": 3}
+        return max((times.get(link.policy, 0) * link.size for link in links), default=0)
+
     def _link(self, key: str, group: str) -> Link:
         spec = self.edges.get(key)
         link = Link(spec.policy, spec.max, spec.timeout_ms) if spec is not None else Link()

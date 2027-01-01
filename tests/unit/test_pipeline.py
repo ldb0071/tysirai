@@ -789,6 +789,45 @@ def test_a_fifo_queue_of_a_source_keeps_every_frame(
     assert [int(v["image"][0, 0, 0, 0]) for v in Collect.seen] == list(range(12))
 
 
+@pytest.mark.parametrize("queue", [{"max": 30}, {"policy": "BATCH", "max": 10, "timeout_ms": 0}])
+def test_a_frame_keeps_its_image_when_only_the_other_camera_drops_frames(
+    monkeypatch: pytest.MonkeyPatch, queue: dict[str, Any]
+) -> None:
+    """The frames of `cam` wait in a queue longer than KEPT; `left` keeps the newest only."""
+    monkeypatch.setattr(pipeline, "KEPT", 12)
+    monkeypatch.setattr(SlowValue, "rowwise", True)
+    Collect.seen.clear()
+    d = slow({"cam:images": queue, "left:images": {"policy": "LIFO", "max": 1}}, 2)
+    d["nodes"]["cam"] = d["nodes"]["left"] = {"type": "pipetest.Frames@1", "args": {"n": 60}}
+    counts = pipeline.run(d, stream=True, device="cpu")
+    assert counts["processed"] == len(Collect.seen) > 1 and counts["skipped"] > 0
+    for v in Collect.seen:
+        assert v["image"] is not None and int(v["image"][0, 0, 0, 0]) == int(v["y"][0, 0])
+
+
+@pytest.mark.parametrize(
+    ("edges", "more"),
+    [
+        ({}, 0),  # LIFO
+        ({"value:y": {"max": 100}}, 100),
+        ({"cam:images": {"max": 200}, "value:y": {"max": 100}}, 300),
+        ({"cam:images": {"policy": "BATCH", "max": 10}}, 30),
+        ({"cam:frames": {"max": 500}}, 0),  # no image
+    ],
+)
+def test_the_queues_that_drop_nothing_count_for_the_images_that_wait(
+    monkeypatch: pytest.MonkeyPatch, edges: dict[str, Any], more: int
+) -> None:
+    seen: list[Any] = []
+    monkeypatch.setattr(pipeline, "_streamed", lambda *args: seen.append(args[9]))
+    monkeypatch.setattr(SlowValue, "rowwise", True)
+    d = slow(edges)
+    reads = {"images": "cam:images", "frames": "cam:frames"}
+    d["nodes"]["value"] = {"type": "pipetest.Numbered@1", "inputs": reads}
+    pipeline.run(d, stream=True, device="cpu")
+    assert seen == [pipeline.KEPT + more]
+
+
 def test_an_image_input_without_settings_keeps_the_newest_frame() -> None:
     for edges in (None, {"value:y": {"max": 3}}, {"cam:images": {"policy": "LIFO", "max": 2}}):
         Collect.seen.clear()

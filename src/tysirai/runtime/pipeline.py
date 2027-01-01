@@ -583,9 +583,13 @@ def run(
                 queues = [runner.edges[k] for k, kind in kinds.items() if kind == "image"]
                 if queues and all(spec.policy not in ("LIFO", "CONSTANT") for spec in queues):
                     images = set()  # no frame is dropped: the queues bound those that wait
+                # else a frame can still wait in the queues that drop nothing, one after the other
+                small = {k for k, kind in kinds.items() if kind != "image"}
+                limit = KEPT + sum(runner.holds(k) for k in runner.edges if k not in small)
                 _streamed(
-                    runner, source, graph_inputs, deliver, counts, commands, images, context, stop
-                )
+                    runner, source, graph_inputs, deliver, counts, commands, images, context,
+                    stop, limit,
+                )  # fmt: skip
     counts["skipped"] = counts["read"] - counts["processed"] - counts["paused"]
     note = getattr(source, "note", "")
     if counts["ended"] == "source lost":  # the sinks are closed: what they wrote can be read
@@ -642,7 +646,11 @@ def _streamed(
     images: set[str],
     context: RunContext | None = None,
     stop: threading.Event | None = None,
+    limit: int | None = None,
 ) -> None:
+    """`limit`: the newer items after which a waiting item loses its `images`; by default
+    `KEPT`."""
+    limit = KEPT if limit is None else limit
     paused, started = threading.Event(), threading.Event()
     stop = stop if stop is not None else threading.Event()  # a caller may stop it directly
     if commands is not None and context is not None:
@@ -670,9 +678,9 @@ def _streamed(
                 counts["paused"] += 1
                 continue
             kept[sent] = item
-            old = kept.get(sent - KEPT)
-            if old is not None:  # still waited for after KEPT more items: free its images
-                kept[sent - KEPT] = {k: (None if k in images else v) for k, v in old.items()}
+            old = kept.get(sent - limit)
+            if old is not None:  # still waited for after `limit` more items: free its images
+                kept[sent - limit] = {k: (None if k in images else v) for k, v in old.items()}
             sent += 1
             yield graph_inputs(item)
 
