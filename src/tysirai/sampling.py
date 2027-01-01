@@ -186,6 +186,9 @@ class Sampler:
         condition of the model, the class of each sample."""
         o, step = self.spec, self.model.executor.step
         classes = _classes(o, condition or {})
+        for name, chosen in classes.items():
+            if len(chosen) != len(seeds):
+                raise ValueError(f"condition {name}: {len(chosen)} values for {len(seeds)} seeds")
         device = next((p.device for p in self.model.parameters()), torch.device("cpu"))
         draws = [torch.Generator().manual_seed(s) for s in seeds]
         x = torch.stack([torch.randn(self.shape, generator=g) for g in draws]).to(device)

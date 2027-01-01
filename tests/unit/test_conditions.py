@@ -331,6 +331,16 @@ def test_guidance_moves_the_network_away_from_none(tmp_path: Path) -> None:
         torch.testing.assert_close(found, want, atol=1e-4, rtol=0)
 
 
+def test_a_class_for_each_seed(tmp_path: Path) -> None:
+    pytest.importorskip("diffusers")
+    sampler = Sampler(tysirai.load(saved(tmp_path / "model")), steps=2)
+    SEEN.clear()
+    for classes in ([1], [0, 1, 1]):
+        with pytest.raises(ValueError, match=f"condition y: {len(classes)} values for 2 seeds"):
+            sampler.draw([0, 1], {"y": classes})
+    assert not SEEN  # refused before the network runs
+
+
 @pytest.mark.parametrize(
     ("objective", "given", "match"),
     [
