@@ -106,6 +106,7 @@ from tysirai.train.recipe import (
     Pretrained,
     Recipe,
     TrainSplit,
+    sensitive_media,
     training_data,
     val_on_test,
 )
@@ -243,6 +244,10 @@ def _train(
     )
     of_cards = [*(recipe.data.train * of_card), *(recipe.data.val * val_of_card)]
     spec = _array_spec(recipe, of_cards)  # refused before a file is written
+    try:
+        sensitive_media(of_cards, recipe.data.media, recipe.data.allow_sensitive)
+    except ValueError as exc:
+        raise TrainingError(str(exc)) from exc
     array, val_array = spec if of_card else None, spec if val_of_card else None
     out = Path(out)
     if recipe.data.augment is not None and recipe.data.augment.transforms:  # refused before data
@@ -890,6 +895,7 @@ def check_folder(out: Path, recipe: Recipe, resume: bool) -> None:
         )
         for one in (was, now):  # it permits a run and changes no step; a stricter rule may ask
             one["data"].pop("val_on_test")  # for it after the run started (#876)
+            one["data"].pop("allow_sensitive")
             one.pop("checkpoint_keep")  # no step either: a full disk may ask for it (#938)
             one.pop("freeze_cache")  # it changes the speed only (#943)
         changed = sorted(k for k in was.keys() | now.keys() if was.get(k) != now.get(k))
@@ -2525,9 +2531,10 @@ def training_record(recipe: Recipe, out: Path, model: GraphModel) -> dict[str, A
 
     init = recipe.init if isinstance(recipe.init, str) else "pretrained"
     chosen = named(recipe.data.val) if recipe.select is not None else []
-    spec = _array_spec(recipe)
+    spec, splits = _array_spec(recipe), [*recipe.data.train, *recipe.data.val]
+    read = sensitive_media(splits, recipe.data.media, None)  # refused before the training
     arrays = None if spec is None else {recipe.data.media: model_meaning(model.document, spec)}
-    return training_data(recipe.model, init, named(recipe.data.train), chosen, arrays)
+    return training_data(recipe.model, init, named(recipe.data.train), chosen, arrays, read)
 
 
 def _finish(
