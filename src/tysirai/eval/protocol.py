@@ -77,7 +77,7 @@ from tysirai.catalog.source import (
 )
 from tysirai.catalog.tiers import CatalogError, Found, find_card
 from tysirai.core.schema import load_yaml
-from tysirai.eval.corruptions import LEVELS, corruption_set
+from tysirai.eval.corruptions import LEVELS, may_move
 from tysirai.eval.corruptions import SET as CORRUPTION_SET
 from tysirai.eval.metrics.card import MetricCard, card_for, in_family
 from tysirai.eval.metrics.classification import BinaryScores
@@ -833,11 +833,17 @@ class Protocol(_Strict):
 
     def check_datasets(self, catalogs: list[Path] | None = None) -> list[str]:
         """Problems of the datasets against their cards: card, split, target and inputs. A set of
-        changes that is not installed is one too."""
+        changes that is not installed, or that may move the boxes or masks, is one too."""
         problems = []
         if self.corruptions is not None:
+            name = self.corruptions.set
             try:
-                corruption_set(self.corruptions.set)
+                if may_move(name) and self.family in ("detection", "segmentation"):
+                    problems.append(
+                        f"corruptions: {name} may move the content of an image, and the labels of "
+                        f"a {self.family} protocol do not follow; a set that never does is "
+                        "registered with moves=False"
+                    )
             except LookupError as exc:
                 problems.append(f"corruptions: {exc.args[0]}")
         for entry in self.datasets:

@@ -602,6 +602,42 @@ def test_other_families_refuse_the_changes() -> None:
         Protocol.parse(PROTOCOL).corrupted("noise")
 
 
+def _tilt(x: np.ndarray, level: int, rng: np.random.RandomState) -> np.ndarray:
+    return np.roll(x, level, axis=1)
+
+
+@pytest.mark.parametrize("metric", ["coco_ap", "dice", "accuracy"])
+def test_a_set_that_may_move_the_content_is_not_for_boxes_and_masks(
+    run_on: Any, metric: str
+) -> None:
+    (catalog,) = run_on.catalogs
+    register_corruptions("corruptionstest/tilt@v1", {"tilt": _tilt})
+    register_corruptions("corruptionstest/fog@v1", {"fog": _tilt}, moves=False)
+    places = {k: v for k, v in PROTOCOL.items() if k != "multiclass"}
+    places |= {"metrics": [metric], "primary": metric}
+    if metric == "coco_ap":
+        places["detection"] = {"scores": "out:scores", "valid": "out:valid"}
+    plain = Protocol.parse(PROTOCOL if metric == "accuracy" else places)
+    before = plain.check_datasets([catalog])
+    for name in (BASIC, "corruptionstest/fog@v1"):
+        assert plain.corrupted(name).check_datasets([catalog]) == before
+    found = plain.corrupted("corruptionstest/tilt@v1").check_datasets([catalog])
+    if metric == "accuracy":  # the class of an image does not depend on a place
+        assert found == before
+    else:
+        (problem,) = [p for p in found if p not in before]
+        assert problem.startswith("corruptions: corruptionstest/tilt@v1 may move the content")
+        assert plain.family in problem and "moves=False" in problem
+
+
+def test_a_registered_set_cannot_be_declared_otherwise_later() -> None:
+    change = {"fog": _tilt}
+    register_corruptions("corruptionstest/mist@v1", change)
+    register_corruptions("corruptionstest/mist@v1", change)  # the same again is fine
+    with pytest.raises(ValueError, match="already registered"):
+        register_corruptions("corruptionstest/mist@v1", change, moves=False)
+
+
 def test_only_images_are_changed() -> None:
     import datasets
 

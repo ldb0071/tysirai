@@ -523,5 +523,7 @@ A pack adds its own set when it is imported:
 from tysirai.eval.corruptions import register_corruptions
 
 # pixels (H, W, 3) uint8, level 1 to 5, a numpy RandomState; gives pixels of the same size
-register_corruptions("mypack/fog@v1", {"fog": lambda pixels, level, rng: ...})
+register_corruptions("mypack/fog@v1", {"fog": lambda pixels, level, rng: ...}, moves=False)
 ```
+
+`moves=False` says that no change of the set moves the content of an image (a rotation or a shift does). Detection and segmentation protocols refuse a set without it, since the boxes and the masks stay where they are.

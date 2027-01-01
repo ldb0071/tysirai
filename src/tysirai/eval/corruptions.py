@@ -19,7 +19,8 @@ Dietterich, 2019); no change moves the content, so labels, boxes and masks stay 
 5. `brightness`: a darker image, every value times a factor.
 
 A released set never changes: another function or level is a new version (`@v2`). A pack adds a set
-with `register_corruptions` when it is imported.
+with `register_corruptions` when it is imported, and says there whether a change may move the
+content: detection and segmentation refuse such a set.
 
 Built on: numpy (`RandomState`, whose stream is frozen), Pillow (blur and JPEG).
 """
@@ -45,6 +46,7 @@ __all__ = [
     "Function",
     "corrupt",
     "corruption_set",
+    "may_move",
     "register_corruptions",
     "summary",
     "table",
@@ -59,6 +61,7 @@ Function = Callable[[np.ndarray, int, np.random.RandomState], np.ndarray]
 """`(image, level, random numbers) -> image`: `uint8` pixels `(H, W, 3)`, the level from 1 to 5, and
 the generator of this sample, change and level."""
 _sets: dict[str, dict[str, Function]] = {}
+_moves: dict[str, bool] = {}
 
 
 @dataclass(frozen=True)
@@ -73,15 +76,19 @@ class Corruption:
         return f"{self.name}-{self.level}"
 
 
-def register_corruptions(name: str, functions: Mapping[str, Function]) -> None:
-    """Register the set `name` (for example `corruptions/basic@v1`), a function per change."""
+def register_corruptions(
+    name: str, functions: Mapping[str, Function], *, moves: bool = True
+) -> None:
+    """Register the set `name` (for example `corruptions/basic@v1`), a function per change.
+    `moves=False` says that no change moves the content of an image. Only such a set is used for
+    detection and segmentation, since the boxes and the masks stay where they are."""
     if not re.fullmatch(SET, name) or not all(_CHANGE.fullmatch(f) for f in functions):
         raise ValueError(f"{name!r}: a set has the name <pack>/<name>@v<N>, a change a plain name")
     if not functions:
         raise ValueError(f"the corruptions {name!r} have no change")
-    if name in _sets and _sets[name] != dict(functions):
+    if name in _sets and (_sets[name], _moves[name]) != (dict(functions), moves):
         raise ValueError(f"the corruptions {name!r} are already registered")
-    _sets[name] = dict(functions)
+    _sets[name], _moves[name] = dict(functions), moves
 
 
 def corruption_set(name: str) -> Mapping[str, Function]:
@@ -94,6 +101,12 @@ def corruption_set(name: str) -> Mapping[str, Function]:
     if name not in _sets:
         raise LookupError(f"no corruptions {name!r}; the installed sets are {sorted(_sets)}")
     return MappingProxyType(_sets[name])
+
+
+def may_move(name: str) -> bool:
+    """Whether a change of the set `name` may move the content of an image."""
+    corruption_set(name)  # loads the packs, and refuses an unknown name
+    return _moves[name]
 
 
 def corrupt(image: Any, change: Corruption, sample: str) -> Any:
@@ -154,6 +167,7 @@ register_corruptions(
         "contrast": _contrast,
         "brightness": _brightness,
     },
+    moves=False,
 )
 
 
