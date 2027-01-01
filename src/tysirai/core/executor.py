@@ -74,8 +74,9 @@ class Executor(nn.Module):
         runtime = graph.document.runtime
         if unused := [k for k in UNUSED_SETTINGS if runtime is not None and getattr(runtime, k)]:
             # of this line (`stacklevel=1`): a graph that is built twice in a run gives it once
+            name = f" {graph.document.task!r}" if graph.document.task else ""  # a stack has several
             warnings.warn(
-                f"the runtime settings {', '.join(unused)} of the graph have no effect: this "
+                f"the runtime settings {', '.join(unused)} of the graph{name} have no effect: this "
                 "version checks them, but does not use them",
                 UserWarning,
                 stacklevel=1,
