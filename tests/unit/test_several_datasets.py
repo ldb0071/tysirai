@@ -78,6 +78,22 @@ def test_several_datasets_as_one_table(named: Path) -> None:
         load_dataset([TOY, "lab/Toy/age@v1"], "all")
 
 
+def test_labels_with_other_names_are_not_joined(named: Path, tmp_path: Path) -> None:
+    card: dict[str, Any] = yaml.safe_load((named / "card.yaml").read_text(encoding="utf-8"))
+    names = list(card["layers"]["gender"]["values"].values())
+    card["layers"]["gender"]["values"] = {"m": names[0], "f": "Woman"}  # the type is the same
+    write(named / "card.yaml", card)
+    service.data_scan([tmp_path / "named"])
+    with pytest.raises(ValueError, match=r"'gender' has other names.*Woman.*mix="):
+        load_dataset([TOY, NAMED], "all", needs=["gender"])
+    assert len(load_dataset([TOY, NAMED], "all", needs=["age"])) == 46  # not asked for
+    mixed = load_dataset([TOY, NAMED], "all", needs=["gender"], mix=["gender"])
+    assert "Woman" in mixed["gender"][:]
+    card["layers"]["gender"]["values"] = {"f": names[1], "m": names[0]}  # another order of the keys
+    write(named / "card.yaml", card)
+    assert len(load_dataset([TOY, NAMED], "all", needs=["gender"])) == 46
+
+
 def test_another_label_with_the_same_name(named: Path, tmp_path: Path) -> None:
     card: dict[str, Any] = yaml.safe_load((named / "card.yaml").read_text(encoding="utf-8"))
     card["layers"]["age"]["type"] = "age.apparent"
@@ -182,15 +198,23 @@ def test_audit(named: Path) -> None:
     assert [f["check"] for f in calm["findings"]] == []
     card = yaml.safe_load((named / "card.yaml").read_text(encoding="utf-8"))
     rows = gzip.decompress((named / "manifests/release.tsv.gz").read_bytes()).decode().split("\n")
-    split = ["split", *("train" if n < 20 else "test" for n in range(40))]
-    text = "\n".join(f"{s}\t{row}" for s, row in zip(split, rows, strict=True))
-    card["splits"] = {"train": {"size": 20}, "test": {"size": 20}}
-    card["sha256"]["manifests/release.tsv.gz"] = write(
-        named / "manifests/release.tsv.gz", gzip.compress(text.encode())
-    )
-    write(named / "card.yaml", card)
-    service.data_scan([named.parent.parent / "named"])
-    (across,) = service.data_audit(NAMED)["findings"]
+
+    def divide(size: int) -> list[dict[str, Any]]:
+        split = ["split", *("train" if n < size else "test" for n in range(40))]
+        text = "\n".join(f"{s}\t{row}" for s, row in zip(split, rows, strict=True))
+        card["splits"] = {"train": {"size": size}, "test": {"size": 40 - size}}
+        card["sha256"]["manifests/release.tsv.gz"] = write(
+            named / "manifests/release.tsv.gz", gzip.compress(text.encode())
+        )
+        write(named / "card.yaml", card)
+        service.data_scan([named.parent.parent / "named"])
+        findings: list[dict[str, Any]] = service.data_audit(NAMED)["findings"]
+        return findings
+
+    persons = next(f for f in divide(18) if f["check"] == "group_across_splits")  # four per person
+    assert (persons["samples"], persons["of"], len(persons["examples"])) == (2, 22, 2)
+    assert "of 1 units (subject)" in persons["text"]
+    (across,) = divide(20)
     assert (across["check"], across["where"]) == ("identical_across_splits", "train, test")
     assert (across["samples"], across["of"], across["examples"]) == (1, 20, [AGAIN])
     assert len(load_dataset(NAMED, "test")) == 20  # an official split stays as it is
