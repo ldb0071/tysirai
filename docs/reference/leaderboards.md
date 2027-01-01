@@ -251,8 +251,8 @@ predictions (`tysirai.eval.stats`, built on `scipy.stats.bootstrap`):
    so the rows pair the same questions; set `data_variant` when copies of several variants
    exist.
 11. **Single-label metrics.** On a protocol with a `multiclass` section, a board ranks by
-   `accuracy`, `balanced_accuracy`, `f1_macro`, `auroc`, `quadratic_kappa`, `ece` or `brier`. Most
-   of them are not means of per-sample values (kappa takes the draws as sample weights), so the samples are resampled as the images of item 9, with the same draws
+   `accuracy`, `balanced_accuracy`, `f1_macro`, `auroc`, `quadratic_kappa`, `ece`,
+   `brier`, `aurc`, `augrc`, `accuracy@cov<N>` or `coverage@err<N>`. Most of them are not means of per-sample values (kappa takes the draws as sample weights), so the samples are resampled as the images of item 9, with the same draws
    for every row, and the metric is computed again on each resample; accuracy and the Brier score
    take the same path. A class without a drawn sample has no recall, as a class that is not a label of the
    dataset, and a class that is neither a drawn label nor an answer has no F1. A sample that the

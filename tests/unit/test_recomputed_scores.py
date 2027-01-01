@@ -23,7 +23,8 @@ from tysirai.runs.leaderboard import BoardError, build
 pytest.importorskip("sklearn")
 pytest.importorskip("scipy")
 
-SINGLE = [*MULTICLASS_METRICS, *CALIBRATION_METRICS]
+SELECTIVE = ["aurc", "augrc", "accuracy@cov80", "coverage@err20"]
+SINGLE = [*MULTICLASS_METRICS, *CALIBRATION_METRICS, *SELECTIVE]
 SEVERAL = [f"{kind}_{of}" for kind in ("auroc", "ece", "brier") for of in ("mean", "left_lung")]
 CLASSES = {"multiclass": ["a", "b", "c"], "multilabel": ["Heart", "Left Lung", "Right Lung"]}
 PREFIX = {"graph": "g.json", "output": "faces", "found": "found"}
@@ -119,7 +120,30 @@ def test_samples_that_the_prefix_drops_are_dropped(metric: str) -> None:
     assert build._coverage("multiclass", part) == [48, 50]  # of the samples that are scored
     # with `not_found: image` the model reads the image, and the sample is scored
     image = spec("multiclass", metric, prefix=PREFIX | {"not_found": "image"})
-    prepared(image, rows, scored(image, rows))
+    want = scored(image, rows)
+    _, part, score = prepared(image, rows, want)
+    assert build._coverage("multiclass", part) == [48, 60] and part[4].tolist() == [1.0] * 60
+    assert score(part, np.ones((1, 60)))[0] == pytest.approx(want)
+
+
+@pytest.mark.parametrize("label", [None, 7])
+@pytest.mark.parametrize("metric", SINGLE)
+def test_the_label_of_a_dropped_sample_is_not_read(
+    monkeypatch: pytest.MonkeyPatch, metric: str, label: int | None
+) -> None:
+    """Nothing scores it, so it may be empty or no class: the run has a score all the same."""
+    protocol = spec("multiclass", metric, prefix=PREFIX)
+    good = [r | {"found": True} for r in records("multiclass")]
+    for row in good[20:30]:
+        row |= {"found": False, "prediction": None, "label": label}
+    bad = [r | {"prediction": r["prediction"] and r["prediction"][::-1]} for r in good]
+    ids, part, _ = prepared(protocol, good, scored(protocol, good))
+    assert len(ids) == 60 and build._coverage("multiclass", part) == [48, 50]
+    (pair,) = _compare(monkeypatch, protocol, good, bad)["pairs"]
+    assert pair["difference"] == pytest.approx(scored(protocol, good) - scored(protocol, bad))
+    good[0]["label"] = 7  # of a sample that is scored
+    with pytest.raises(BoardError, match="labels outside 0 to 2"):
+        prepared(protocol, good, 0.5)
 
 
 def test_an_unknown_metric_is_refused_by_name() -> None:

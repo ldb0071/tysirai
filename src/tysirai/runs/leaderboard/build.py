@@ -974,11 +974,15 @@ def _multiclass_scores(
             ]
         )
         probs = np.array([p if ok else [0.0] * k for p, ok in zip(given, scored, strict=True)])
-        labels = np.array([int(r["label"]) for r in records])
+        lost = [_dropped(protocol, r) for r in records]
+        # nothing scores a dropped sample, and its label may be empty: class 0 in its place
+        labels = np.array(
+            [0 if gone else int(r["label"]) for r, gone in zip(records, lost, strict=True)]
+        )
         if labels.size and (labels.min() < 0 or labels.max() >= k):
             raise BoardError([f"{name}: run {run.id} has labels outside 0 to {k - 1} in {dataset}"])
         probs = fill_multiclass(probs, labels, scored, metric)
-        kept = np.array([not _dropped(protocol, r) for r in records], dtype=float)
+        kept = 1.0 - np.array(lost, dtype=float)
         parts.append((probs, labels, scored * kept, metric, kept))
     ones = [_resampled_multiclass(p, np.ones((1, len(p[0]))))[0] for p in parts]
     again = sum(float(v) for v in ones) / len(parts)
