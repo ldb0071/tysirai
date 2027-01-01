@@ -301,8 +301,8 @@ def _source_edges(
                 raise ValueError(f"runtime.edges.{ref}: {producer!r} has no output {out!r}")
             if key not in pipeline.inputs:  # read by the sinks only: there is no queue
                 raise ValueError(f"runtime.edges.{ref}: no node reads it")
-        if key in found and found[key] != spec:
-            raise ValueError(f"runtime.edges.{ref}: the input {key!r} has two settings")
+        if key in found:  # by the name of the input and by that of the source
+            raise ValueError(f"runtime.edges.{ref}: the input {key!r} is set twice")
         found[key] = spec
     return found
 

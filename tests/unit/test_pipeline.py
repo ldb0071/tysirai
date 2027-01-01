@@ -772,6 +772,7 @@ def slow(edges: dict[str, Any] | None = None, sources: int = 1) -> dict[str, Any
     ("edges", "sources"),
     [
         ({"cam:images": {"policy": "FIFO", "max": 5}}, 1),
+        ({"cam:images": {"policy": "BROADCAST", "max": 5}}, 1),
         ({"images": {"max": 5}}, 1),  # the name of the graph input, and FIFO by default
         ({"cam:images": {"max": 5}, "left:images": {"max": 5}}, 2),
     ],
@@ -801,7 +802,8 @@ def test_an_image_input_without_settings_keeps_the_newest_frame() -> None:
     [
         ({"cam:frames": {"max": 5}}, "runtime.edges.cam:frames: no node reads it"),
         ({"cam:nope": {"max": 5}}, "runtime.edges.cam:nope: 'cam' has no output 'nope'"),
-        ({"cam:images": {"max": 5}, "images": {"max": 4}}, "images.* has two settings"),
+        ({"cam:images": {"max": 5}, "images": {"max": 4}}, "images.* is set twice"),
+        ({"images": {"max": 5}, "cam:images": {"max": 5}}, "images.* is set twice"),
         ({"sink:y": {"max": 5}}, "runtime.edges.sink:y: unknown node"),
     ],
 )
