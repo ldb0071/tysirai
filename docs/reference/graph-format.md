@@ -232,7 +232,8 @@ with Server(model, device="cuda", edges=batch) as server:
    up to the numerics of a larger batch. Requests of different sizes can share a batch; the
    nodes then run once per size.
 2. Placement: `runtime.placement` of the graph, with `place` on top, as `tysirai run` does
-   (Section 7.2); without a placement, `device` moves the whole model.
+   (Section 7.2); without a placement, `device` moves the whole model. The inputs of each
+   request go to the device of the model.
    The server puts the model in evaluation mode (`eval`), as `tysirai run` does: dropout is
    off and batch normalization uses its running statistics, so a request does not change
    the answer to the others in its batch.
@@ -248,13 +249,12 @@ with Server(model, device="cuda", edges=batch) as server:
    read it (a tensor, or a list of tensors where the graph accepts ragged items; its number
    of dimensions, its fixed sizes and its dtype; text as a list of strings; a chat as a list
    of conversations, each a list of messages with a `role`) and refuses a malformed request
-   with `ValueError`, so it never enters the stream. A node error fails every request in the
-   stream at that time, the valid requests batched with it included, each with its own
-   `ExecutionError` that names no other request (the error goes to the log of `tysirai.runtime.serve.server`); the server
-   waits for the threads of that stream to stop and starts a new stream for the next ones.
-   The items of a failed batch are not retried one by one, since a retry would run a
-   stateful node twice on the same items. A result that cannot be copied fails its request
-   only. `close` answers the queued requests, then stops; a `submit` that races with `close`
+   with `ValueError`, so it never enters the stream. So are inputs with different batch sizes
+   that one node reads row by row. A node error fails its request only, with an
+   `ExecutionError` that gives the reason (also in the log of `tysirai.runtime.serve.server`);
+   the other requests go on. When a batch fails, its requests run again one by one, and only
+   those that fail alone get the error; this is safe, since the nodes of a batch are rowwise.
+   A result that cannot be copied fails its request only. `close` answers the queued requests, then stops; a `submit` that races with `close`
    is either queued before it or refused.
 6. `server.batched()` gives the batches of the `BATCH` links, as in `stream`.
    `scripts/serve_benchmark.py` measures a stack with N clients against one client in eager.

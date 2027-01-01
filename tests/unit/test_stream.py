@@ -755,7 +755,7 @@ def test_a_dropped_item_still_reads_the_other_joined_links() -> None:
     for link in (x, a, b):
         link.close()  # frees a stuck worker
     assert got and got[0] is not None, "item 0 of `b` was never read: the source is stuck"
-    assert [seqs for seqs, _, _ in got[0]] == [[1]]
+    assert [seq for seq, _ in got[0]] == [1]
 
 
 def test_closing_the_run_closes_the_indexed_run_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -779,3 +779,15 @@ def test_closing_the_run_closes_the_indexed_run_at_once(monkeypatch: pytest.Monk
     assert next(run) == {"y": 1}
     run.close()  # the caller stops early: the cleanup of the run happens now
     assert closed.is_set()
+
+
+def test_a_failed_item_is_given_to_the_caller_and_the_stream_goes_on() -> None:
+    failed: list[tuple[int, str]] = []
+    stream = StreamExecutor(graph())
+    bad = items(5)
+    bad[2] = {"x": torch.full((2, 3), -1.0)}
+    got = list(stream.run_indexed(bad, failed=lambda seq, exc: failed.append((seq, str(exc)))))
+    assert [seq for seq, _ in got] == [0, 1, 3, 4]
+    assert [seq for seq, _ in failed] == [2] and "node 'p'" in failed[0][1]
+    with pytest.raises(ExecutionError, match="node 'p'"):  # without it, the run fails as before
+        list(stream.run_indexed(bad))

@@ -20,7 +20,7 @@ from tysirai.runtime.serve import Busy, Server
 
 @register_node("servetest.Affine@1")
 class Affine(Node):
-    """`y = 2 x + 1`, `delay` seconds per call; fails on a negative input."""
+    """`y = 2 x + 1`, `delay` seconds per call; fails on an input below `low`."""
 
     inputs: ClassVar[dict[str, Port]] = {"x": Tensor("B", "D")}
     outputs: ClassVar[dict[str, Port]] = {"y": Tensor("B", "D", semantic="features")}
@@ -28,7 +28,7 @@ class Affine(Node):
 
     def __init__(self) -> None:
         super().__init__()
-        self.delay = 0.0
+        self.delay, self.low = 0.0, 0.0
         self.gate: threading.Event | None = None  # set: the call may finish
         self.calls: list[int] = []
         self.inference: list[bool] = []
@@ -37,7 +37,7 @@ class Affine(Node):
         x = inputs["x"]
         self.calls.append(len(x))
         self.inference.append(torch.is_inference_mode_enabled())
-        if (x < 0).any():
+        if (x < self.low).any():
             raise ValueError("negative input")
         time.sleep(self.delay)
         if self.gate is not None:
@@ -380,3 +380,130 @@ def test_the_ports_of_the_reading_nodes_are_checked_too() -> None:
             server.submit({"x": torch.ones(1, 4, dtype=torch.uint8)})
         y = server.infer({"x": torch.ones(1, 3, dtype=torch.uint8)}, timeout=30)["y"]
     assert torch.equal(y, torch.ones(1, 3))
+
+
+@register_node("servetest.Sum@1")
+class Sum(Node):
+    """`a + b` by row, and `c` once per item: it may have another number of rows."""
+
+    inputs: ClassVar[dict[str, Port]] = {
+        "a": Tensor("B", "D"),
+        "b": Tensor("B", "D"),
+        "c": Tensor("B", "D"),
+    }
+    outputs: ClassVar[dict[str, Port]] = {"y": Tensor("B", "D", semantic="features")}
+    item_inputs: ClassVar[frozenset[str]] = frozenset({"c"})
+
+    def forward(self, **inputs: Any) -> dict[str, Any]:
+        return {"y": inputs["a"] + inputs["b"] + inputs["c"].sum()}
+
+
+@register_node("servetest.Same@1")
+class Same(Node):
+    """Gives `x` back; it has one weight, so it is on a device."""
+
+    inputs: ClassVar[dict[str, Port]] = {"x": Tensor("B", "D")}
+    outputs: ClassVar[dict[str, Port]] = {"y": Tensor("B", "D", semantic="features")}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.ones(1))
+        self.seen: list[str] = []
+
+    def forward(self, **inputs: Any) -> dict[str, Any]:
+        self.seen.append(inputs["x"].device.type)
+        return {"y": inputs["x"]}
+
+
+def chain(edges: dict[str, Any] | None = None) -> GraphModel:
+    """Two nodes, `f` then `g`, each in its own executor."""
+    affine = {"type": "servetest.Affine@1"}
+    return GraphModel(
+        {
+            "schema": "graph/1",
+            "inputs": {"x": "features"},
+            "nodes": {
+                "f": {**affine, "inputs": {"x": "x"}},
+                "g": {**affine, "inputs": {"x": "f:y"}},
+            },
+            "outputs": {"y": "g:y"},
+            "runtime": {"edges": edges or {}},
+        }
+    )
+
+
+BATCHED = {"policy": "BATCH", "max": 3, "timeout_ms": 5000}
+
+
+@pytest.mark.parametrize(
+    "edges", [{}, {"x": BATCHED}, {"f:y": BATCHED}, {"x": BATCHED, "f:y": BATCHED}]
+)
+@pytest.mark.parametrize("bad", [-1.0, -0.25])  # fails in `f`, or gives `f` a good answer
+def test_a_bad_request_of_one_client_does_not_fail_the_others(
+    edges: dict[str, Any], bad: float
+) -> None:
+    m = chain(edges)
+    if bad == -0.25:  # `f` takes it, and `g` fails on 2 x + 1 = 0.5
+        m.executor.node("f").low, m.executor.node("g").low = -1.0, 0.75
+    with Server(m) as server:
+        futures = [server.submit({"x": torch.full((2, 3), x)}) for x in (1.0, bad, 2.0)]
+        errors = [f.exception(30) for f in futures]
+        assert [e is None for e in errors] == [True, False, True]
+        assert "a node failed" in str(errors[1]) and "negative input" in str(errors[1])
+        for x, future in ((1.0, futures[0]), (2.0, futures[2])):
+            assert torch.equal(future.result(0)["y"], torch.full((2, 3), 4 * x + 3))
+        # the same stream goes on, and the places of all requests are free again
+        later = [server.submit({"x": torch.full((1, 3), 1.0)}, wait=0) for _ in range(3)]
+        assert all(torch.equal(f.result(30)["y"], torch.full((1, 3), 7.0)) for f in later)
+
+
+def test_only_a_failed_batch_runs_again_request_by_request() -> None:
+    m = model({"edges": {"x": {"policy": "BATCH", "max": 4, "timeout_ms": 5000}}})
+    sizes = (3, 5, 3, 5)
+    with Server(m) as server:
+        futures = [
+            server.submit({"x": torch.full((1, d), -1.0 if i == 2 else 1.0)})
+            for i, d in enumerate(sizes)
+        ]
+        assert [f.exception(30) is None for f in futures] == [True, True, False, True]
+    assert sorted(m.executor.node("f").calls) == [1, 1, 2, 2]  # the group of size 5 ran once
+
+
+def test_requests_of_two_dtypes_in_one_batch_get_their_answers() -> None:
+    m = model({"edges": {"x": {"policy": "BATCH", "max": 2, "timeout_ms": 5000}}})
+    with Server(m) as server:
+        futures = [
+            server.submit({"x": torch.ones(1, 2, dtype=d)}) for d in (torch.float, torch.half)
+        ]
+        assert [f.result(30)["y"].dtype for f in futures] == [torch.float, torch.half]
+
+
+def test_different_batch_sizes_are_refused_by_submit() -> None:
+    doc = {
+        "schema": "graph/1",
+        "inputs": {"a": "features", "b": "features", "c": "features"},
+        "nodes": {"s": {"type": "servetest.Sum@1", "inputs": {"a": "a", "b": "b", "c": "c"}}},
+        "outputs": {"y": "s:y"},
+    }
+    one, two = torch.ones(1, 3), torch.ones(2, 3)
+    with Server(GraphModel(doc)) as server:
+        with pytest.raises(ValueError, match=r"node 's' .*'a': 2, 'b': 1"):
+            server.submit({"a": two, "b": one, "c": two})
+        y = server.infer({"a": two, "b": two, "c": one}, timeout=30)["y"]  # `c` is per item
+    assert torch.equal(y, torch.full((2, 3), 5.0))
+
+
+@pytest.mark.parametrize("device", ["meta", None])  # None: the model is there already
+def test_the_inputs_go_to_the_device_of_the_model(device: str | None) -> None:
+    doc = {
+        "schema": "graph/1",
+        "inputs": {"x": "features"},
+        "nodes": {"f": {"type": "servetest.Same@1", "inputs": {"x": "x"}}},
+        "outputs": {"y": "f:y"},
+    }
+    m = GraphModel(doc)
+    if device is None:
+        m.to("meta")  # a device that each computer has
+    with Server(m, device=device) as server:
+        assert server.infer({"x": torch.ones(1, 2)}, timeout=30)["y"].device.type == "meta"
+    assert m.executor.node("f").seen == ["meta"]
