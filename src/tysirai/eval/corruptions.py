@@ -157,27 +157,44 @@ register_corruptions(
 )
 
 
+def _scored(protocol: Protocol, scores: Any) -> int:
+    """The samples that every metric of the protocol scores: not those that the prefix dropped,
+    nor those without an answer when a metric leaves them out (most score them as wrong)."""
+    from tysirai.eval.metrics.card import card_for
+
+    cards = [card_for(protocol.family, metric) for metric in protocol.metrics]
+    left_out = any(card.missing == "excluded" for card in cards)
+    return int(scores.n if left_out else scores.n + getattr(scores, "failures", 0))
+
+
 def summary(
     protocol: Protocol, scores: Mapping[str, Any], changed: Iterable[tuple[str, Corruption, Any]]
 ) -> dict[str, Any]:
     """The `corruptions` of `metrics.json`: per dataset the metrics for every change and level,
     their mean, and the loss, how much worse that mean is than the score on the images as they
-    are (above 0 is worse, for every metric). `scores` holds the usual scores of each dataset."""
+    are (above 0 is worse, for every metric). `n` counts the scored samples: a change with another
+    count than the usual one has the scores of other samples, so there is no mean and no loss.
+    `scores` holds the usual scores of each dataset."""
     from tysirai.eval.metrics.card import card_for
 
     assert protocol.corruptions is not None
-    datasets: dict[str, Any] = {name: {"scores": {}} for name in scores}
+    datasets: dict[str, Any] = {
+        name: {"n": _scored(protocol, usual), "scores": {}} for name, usual in scores.items()
+    }
     for name, change, found in changed:
         levels = datasets[name]["scores"].setdefault(change.name, {})
-        levels[str(change.level)] = {m: found.get(m) for m in protocol.metrics}
+        levels[str(change.level)] = {
+            "n": _scored(protocol, found),
+            **{m: found.get(m) for m in protocol.metrics},
+        }
     for name, own in datasets.items():
         own["mean"], own["loss"] = {}, {}
+        passes = [level for levels in own["scores"].values() for level in levels.values()]
+        same = all(level["n"] == own["n"] for level in passes)
         for metric in protocol.metrics:
-            values = [
-                level[metric] for levels in own["scores"].values() for level in levels.values()
-            ]
+            values = [level[metric] for level in passes]
             clean, mean = scores[name].get(metric), None
-            if None not in values:  # undefined at one level: no mean over the others
+            if same and None not in values:  # undefined at one level: no mean over the others
                 mean = sum(values) / len(values)
             sign = 1 if card_for(protocol.family, metric).direction == "higher" else -1
             own["mean"][metric] = mean
@@ -199,11 +216,20 @@ def table(metrics: Mapping[str, Any]) -> list[str]:
     for name, own in found["datasets"].items():
         clean = metrics["datasets"][name][metric]
         lines.append(f"{name}: {metric} {cell(clean)} on the images as they are")
-        lines.append(f"  {found['set']:<22}" + "".join(f"level {k:<5}" for k in found["levels"]))
+        rows = {found["set"]: [f"level {k}" for k in found["levels"]]}
         for change, levels in own["scores"].items():
-            row = "".join(f"{cell(levels[str(k)][metric]):<11}" for k in found["levels"])
-            lines.append(f"  {change:<22}{row}".rstrip())
+            each = [levels[str(k)] for k in found["levels"]]
+            rows[change] = [
+                cell(x[metric]) + ("" if x["n"] == own["n"] else f" ({x['n']})") for x in each
+            ]
+        width = max(9, *(len(x) for row in rows.values() for x in row)) + 2
+        for first, row in rows.items():
+            lines.append(f"  {first:<22}{''.join(f'{x:<{width}}' for x in row)}".rstrip())
         worse = own["loss"][metric]
         said = "" if worse is None else f", {abs(worse):.4f} {'worse' if worse >= 0 else 'better'}"
         lines.append(f"  mean {cell(own['mean'][metric])}{said}")
+        if any(x["n"] != own["n"] for levels in own["scores"].values() for x in levels.values()):
+            lines.append(
+                f"  (n): scored samples, where not {own['n']}; no mean over different samples"
+            )
     return lines

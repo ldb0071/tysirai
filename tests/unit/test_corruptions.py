@@ -16,7 +16,7 @@ from tysirai.catalog.scanner import Registry, scan
 from tysirai.core.model import GraphModel
 from tysirai.core.node import Node
 from tysirai.core.registry import register_node
-from tysirai.core.types import Port, Tensor
+from tysirai.core.types import Port, Tensor, register_tag
 from tysirai.data.loaders import register_labels
 from tysirai.eval.corruptions import (
     Corruption,
@@ -28,6 +28,8 @@ from tysirai.eval.corruptions import (
 )
 from tysirai.eval.evaluator import EvaluationError, evaluate
 from tysirai.eval.from_file import FileScoringError, score_file
+from tysirai.eval.metrics.multiclass import MulticlassScores
+from tysirai.eval.metrics.regression import NumberScores
 from tysirai.eval.prefix import read_batch
 from tysirai.eval.protocol import Protocol, ProtocolError
 from tysirai.hosts.integrity import sha256_file
@@ -356,14 +358,102 @@ def test_the_cache_of_the_prefix_is_not_used_for_changed_images(
     assert found.metrics["corruptions"] == run_on(CHANGED).metrics["corruptions"]
 
 
+def given(accuracy: float, brier: float | None) -> MulticlassScores:
+    return MulticlassScores(5, 5, "accuracy", 0, {"accuracy": accuracy, "brier": brier})
+
+
 def test_an_undefined_metric_has_no_mean() -> None:
     changes = [Corruption(BASIC, "noise", 1), Corruption(BASIC, "noise", 5)]
-    scores = ({"accuracy": 0.5, "brier": None}, {"accuracy": 0.7, "brier": 0.2})
+    scores = (given(0.5, None), given(0.7, 0.2))
     changed = [("test", c, s) for c, s in zip(changes, scores, strict=True)]
-    found = summary(Protocol.parse(CHANGED), {"test": {"accuracy": 1.0, "brier": 0.1}}, changed)
+    found = summary(Protocol.parse(CHANGED), {"test": given(1.0, 0.1)}, changed)
     test = found["datasets"]["test"]
     assert test["mean"] == {"accuracy": pytest.approx(0.6), "brier": None}
     assert test["loss"] == {"accuracy": pytest.approx(0.4), "brier": None}
+
+
+FOUND = register_tag("corruptionstest.found")
+
+
+@register_node("corruptionstest.Find@1")
+class Find(Node):
+    """A prefix that finds its object in images that are not too dark."""
+
+    inputs: ClassVar[dict[str, Port]] = {"images": Tensor("B", 3, "H", "W", dtype="uint8")}
+    outputs: ClassVar[dict[str, Port]] = {
+        "faces": Tensor("B", 3, "H", "W", dtype="uint8", semantic="face"),
+        "found": Tensor("B", dtype="bool", semantic=FOUND),
+    }
+
+    def forward(self, **inputs: Any) -> dict[str, Any]:
+        images = torch.stack(list(inputs["images"]))
+        return {"faces": images, "found": images.double().mean(dim=(1, 2, 3)) > 20}
+
+
+def finds_less(tmp_path: Path) -> dict[str, Any]:
+    """A protocol whose prefix leaves out the samples where it finds nothing."""
+    folder = tmp_path / "core" / "protocols" / "toy"
+    folder.mkdir(parents=True)
+    graph = {
+        "schema": "graph/1",
+        "task": "toy/light",
+        "inputs": {"images": "image"},
+        "nodes": {"find": {"type": "corruptionstest.Find@1", "inputs": {"images": "images"}}},
+        "outputs": {"faces": "find:faces", "found": "find:found"},
+    }
+    (folder / "find.json").write_text(json.dumps(graph), encoding="utf-8")
+    prefix = {"graph": "find.json", "output": "faces", "found": "found", "not_found": "drop"}
+    return CHANGED | {"prefix": prefix}
+
+
+def test_a_score_on_fewer_samples_has_no_mean(run_on: Any, tmp_path: Path) -> None:
+    """The prefix finds less in the changed images: their scores are of other samples."""
+    run = run_on(finds_less(tmp_path))
+    assert run.metrics["datasets"]["test"]["n"] == 5
+    test = run.metrics["corruptions"]["datasets"]["test"]
+    # the gray values 30, 60 and 90 become 4, 9 and 14 at level 5; 220 and 200 stay above 20
+    assert test["n"] == 5
+    assert {n: levels["5"]["n"] for n, levels in test["scores"].items()} == {
+        "noise": 5, "blur": 5, "jpeg": 5, "contrast": 5, "brightness": 2,
+    }  # fmt: skip
+    assert test["scores"]["brightness"]["5"]["accuracy"] == 0  # the score of the level stays
+    assert test["mean"] == test["loss"] == {"accuracy": None, "brier": None}
+    lines = table(run.metrics)
+    assert next(x for x in lines if "brightness" in x).split() == [
+        "brightness", "1.0000", "0.0000", "(2)",
+    ]  # fmt: skip
+    assert lines[-1] == "  (n): scored samples, where not 5; no mean over different samples"
+
+
+def test_a_stored_run_has_the_same_rule(
+    run_on: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tysirai import service
+
+    config = f"catalogs: [{run_on.catalogs[0].as_posix()}]\n"
+    (tmp_path / "home" / "config.yaml").write_text(config, encoding="utf-8")
+    spec = finds_less(tmp_path)
+    monkeypatch.setattr("tysirai.runs.store.RunStore", lambda: RunStore(tmp_path / "runs"))
+    monkeypatch.setattr("tysirai.eval.protocol.load_protocol", lambda *_: Protocol.parse(spec))
+    test = service.runs_score(run_on(spec).id, ["brier"])["corruptions"]["datasets"]["test"]
+    assert (test["n"], test["scores"]["brightness"]["5"]["n"]) == (5, 2)
+    assert test["mean"] == test["loss"] == {"brier": None}
+
+
+def test_a_sample_without_an_answer_is_scored() -> None:
+    """It counts as wrong, so the score covers the same samples; a numeric metric leaves it out."""
+    change = Corruption(BASIC, "noise", 1)
+    answers = MulticlassScores(3, 5, "accuracy", 2, {"accuracy": 0.6, "brier": 0.5})
+    test = summary(Protocol.parse(CHANGED), {"test": given(1.0, 0.1)}, [("test", change, answers)])
+    found = test["datasets"]["test"]
+    assert found["scores"]["noise"]["1"]["n"] == 5
+    assert found["loss"]["accuracy"] == pytest.approx(0.4)
+    number = {k: v for k, v in CHANGED.items() if k != "multiclass"}
+    number |= {"metrics": ["mae"], "primary": "mae"}
+    scores = {"test": NumberScores(5, 5, 0, 0, {"mae": 1.0})}
+    fewer = [("test", change, NumberScores(3, 5, 0, 2, {"mae": 0.5}))]
+    found = summary(Protocol.parse(number), scores, fewer)["datasets"]["test"]
+    assert found["scores"]["noise"]["1"] == {"n": 3, "mae": 0.5} and found["mean"]["mae"] is None
 
 
 def test_the_option_makes_a_run_of_its_own(run_on: Any) -> None:
@@ -443,7 +533,10 @@ def test_other_metrics_of_a_stored_run_have_the_changed_images_too(
     assert (found["set"], found["levels"]) == (BASIC, [1, 3, 5])
     for change, levels in kept["datasets"]["test"]["scores"].items():
         for level, scores in levels.items():
-            assert found["datasets"]["test"]["scores"][change][level] == {"brier": scores["brier"]}
+            assert found["datasets"]["test"]["scores"][change][level] == {
+                "n": 5,
+                "brier": scores["brier"],
+            }
     assert found["datasets"]["test"]["loss"]["brier"] == kept["datasets"]["test"]["loss"]["brier"]
     assert "corruptions" not in service.runs_score(run_on(PROTOCOL).id, ["brier"])
 
