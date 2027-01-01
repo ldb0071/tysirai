@@ -23,12 +23,20 @@ from itertools import combinations
 from pathlib import Path
 from typing import Any
 
+from tysirai.catalog.groups import shared_groups
 from tysirai.catalog.names import known_names
-from tysirai.catalog.protocols import benchmarks_of, fold_codes
+from tysirai.catalog.protocols import benchmarks_of, fold_codes, row_ids
 from tysirai.catalog.scanner import Registry
 from tysirai.catalog.selection import Selection
 from tysirai.catalog.tiers import Found, find_card
-from tysirai.data.loaders import DataNotFoundError, SplitSource, _group, _load_one, contents
+from tysirai.data.loaders import (
+    DataNotFoundError,
+    SplitSource,
+    _group,
+    _load_one,
+    contents,
+    read_column,
+)
 
 __all__ = ["audit"]
 
@@ -129,11 +137,11 @@ def audit(
             f"samples of {b} have a file that is identical to one of {a}", shared,
         )  # fmt: skip
         if unit is not None:
-            both = {*one.groups} & {*two.groups}
-            shared = [i for i, g in zip(two.ids, two.groups, strict=True) if g in both]
+            (pair,) = shared_groups({a: one.groups, b: two.groups})
             add(
-                "group_across_splits", "note", f"{a}, {b}", len(shared), len(two.ids),
-                f"samples of {b} are of {len(both):,} units ({unit}) that are also in {a}", shared,
+                "group_across_splits", "note", f"{a}, {b}", len(pair.rows), len(two.ids),
+                f"samples of {b} are of {len(pair.groups):,} units ({unit}) that are also in {a}",
+                (two.ids[i] for i in pair.rows),
             )  # fmt: skip
     _benchmarks(found, splits, add)
 
@@ -178,7 +186,7 @@ def _read(found: Found, registry: Registry) -> tuple[dict[str, _Split], dict[str
         except DataNotFoundError as exc:
             absent[split] = str(exc)
             continue
-        ids = [str(i) for i in data["sample_id"]]
+        ids = [str(i) for i in read_column(data, "sample_id")]
         labels = {
             n: data[n][:]
             for n, layer in card.layers.items()
@@ -210,15 +218,21 @@ def _benchmarks(found: Found, splits: dict[str, _Split], add: Any) -> None:
     """Identical files in train and test of the folds of each benchmark of the dataset."""
     if found.card.listed is None:
         return
-    rule = found.card.samples.id
     same = {i: s for data in splits.values() for i, s in zip(data.ids, data.same, strict=True)}
-    known = {c: rule.format(path=p) for d in splits.values() for c, p in d.source.known.items()}
+    known = row_ids(found.card) if found.card.in_rows else {
+        c: found.card.samples.id.format(path=p)
+        for d in splits.values()
+        for c, p in d.source.known.items()
+    }  # fmt: skip
     for ref, (spec, parts) in benchmarks_of(found).items():
         rows, count = [], 0
         for i, fold in enumerate(spec.folds):
-            train = {c for name, codes in parts.items() if name not in fold["test"] for c in codes}
+            if "train" in fold:
+                train = {*fold_codes(found, f"{ref}#{i}-train")}
+            else:  # published folds that name only their test parts: the rest is for training
+                train = {c for name, of in parts.items() if name not in fold["test"] for c in of}
             seen = {same.get(known.get(c, "")) for c in train} - {None}
-            test = [known[c] for c in fold_codes(found, f"{ref}#{i}") if c in known]
+            test = [known[c] for c in fold_codes(found, f"{ref}#{i}") if known.get(c) in same]
             count += len(test)
             rows += [sample for sample in test if same.get(sample) in seen]
         add(

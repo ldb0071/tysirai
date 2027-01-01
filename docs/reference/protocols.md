@@ -30,7 +30,7 @@ A `protocol/1` file is read as `protocol/2`; it cannot use the fields added by `
 | `prefix` | A graph run before every model (`graph`: file relative to the protocols folder of the pack; or `model`: a published model with its version, such as `tysirai/YuNet-FaceCrop@v1`), the output that feeds the model (`output`), the output that marks the samples where the prefix found its object (`found`), and, for a prefix that gives all the faces of an image, its `(B, N)` mask of face slots (`valid`, optional). `not_found`: `drop` (default here) does not score a sample where nothing was found, `image` gives the model its full image. |
 | `normalization` | Text only: `lowercase` and `keep` (the characters kept, as a regular expression class), applied to predictions and labels after both are brought to the composed Unicode form (NFC). A `keep` that removes every character of all the labels of a dataset is refused, unless they are punctuation only. |
 | `clip` | Numbers only: predictions are bounded to `[low, high]` before scoring. |
-| `metrics`, `primary` | Metrics computed and the one used for ranking: text (`word_accuracy`, `one_minus_ned`), numeric (`mae`, `cs@k`, and `epsilon_error` of the age pack), detection (`ap`, `ap@<subset>`), segmentation, verification (`eer`, `eer_roc`, `tar@far<x>`), binary (`accuracy`, `precision`, `recall`, `f1`, `specificity`, `f1_macro_by`, with `binary`), multi-label (`auroc_mean`, `auroc_<class>`, with `multilabel`), single-label (`accuracy`, `balanced_accuracy`, `f1_macro`, `auroc`, with `multiclass`) or VQA (`exact_match`, `token_recall`, each also with `_closed` and `_open`, with `vqa`) or generated sets (`frechet`, `mmd`, with `generation`), one kind per protocol. A name may also be a card of a pack with a scorer, of the family of the protocol ([Metrics](metrics.md), Section 4); at least one metric is of the core. |
+| `metrics`, `primary` | Metrics computed and the one used for ranking: text (`word_accuracy`, `one_minus_ned`), numeric (`mae`, `cs@k`, and `epsilon_error` of the age pack), detection (`ap`, `ap@<subset>`, `coco_ap`, `coco_ap50`, `coco_ap75`, `coco_ar100`), segmentation, verification (`eer`, `eer_roc`, `tar@far<x>`), binary (`accuracy`, `precision`, `recall`, `f1`, `specificity`, `f1_macro_by`, with `binary`), multi-label (`auroc_mean`, `auroc_<class>`, with `multilabel`), single-label (`accuracy`, `balanced_accuracy`, `f1_macro`, `auroc`, with `multiclass`) or VQA (`exact_match`, `token_recall`, each also with `_closed` and `_open`, with `vqa`) or generated sets (`frechet`, `mmd`, with `generation`), one kind per protocol. A name may also be a card of a pack with a scorer, of the family of the protocol ([Metrics](metrics.md), Section 4); at least one metric is of the core. |
 | `detection` | Detection only: the outputs of the model with the scores and the validity mask of its boxes (`scores`, `valid`); `prediction` names the boxes. |
 | `verification` | Verification only: the layer that names a sample in the trials files (`key`), the role of a clip to its media (`clips`, for example `{parent: parent_audio}`) and the scoring (`cosine`). See Section 10. |
 | `binary` | Binary classification only: `by`, a layer whose values get their own metrics, and `values`, the names shown for them (`{zuo: left, you: right}`). See Section 11. |
@@ -46,6 +46,49 @@ A `protocol/1` file is read as `protocol/2`; it cannot use the fields added by `
 | `groups` | Groups of datasets, in table order; `average: false` reports a group without an average. |
 | `datasets` | In table order: `name` (column), `dataset` (card with a pinned version), `split` (one split, or a list read as one set), `group`, `benchmark` (the [benchmark](benchmarks.md) whose `test` part is this split; optional), `fold` (the fold of `benchmark` whose `test` part this split is; 0 when left out), `label_map` (text labels replaced before scoring; refused with numeric metrics), and `trials` (verification only: the trials file, relative to the protocols folder of the pack, and its SHA-256). |
 | `notes` | Facts a reader of the results should know, one line each. |
+
+### 1.1 Several datasets in short (`protocol/3`)
+
+A `protocol/3` file has the common part once, and gives for each dataset only what differs, in the
+form of an entry of its `protocols.yaml`. It is read as a `protocol/2` with these datasets.
+
+```yaml
+protocol: protocol/3
+name: face/race
+version: v1
+title: Ethnicity on two datasets
+task: facial-ethnicity-classification
+inputs: {images: image}
+target: ethnicity
+prediction: ethnicity:probs
+classes: [White, Black, Asian, Indian]
+metrics: [accuracy, balanced_accuracy]
+datasets:
+  FairFace:
+    dataset: tysirai/FairFace@v1
+    data: {split: val, train: train, where: {ethnicity: [White, Black, Asian, Indian]}}
+    fields:
+      ethnicity:
+        from: race
+        map: {White: White, Black: Black, Indian: Indian, East Asian: Asian, Southeast Asian: Asian}
+  APPA-REAL:
+    dataset: tysirai/APPA-REAL@v2
+    data: {split: test, train: train}
+    fields: {ethnicity: {from: race, map: {caucasian: White, afroamerican: Black, asian: Asian}}}
+    lacks: {ethnicity: [Indian]}
+```
+
+1. `data.train` is the official training split. It changes no score and is not in the identity of
+   the protocol.
+2. `lacks` names, by label, the classes that a dataset does not have. A missing class that is not
+   named is an error, and so is a named class that the dataset has. It is only for a label with one
+   class per sample; with several labels per sample, a label of -1 is not scored (Section 12).
+3. The datasets share the inputs, the label, the output of the model, the prefix and the metrics;
+   a difference is an error. Each has one test set: folds are refused.
+4. With several labels in `target`, each has a protocol of its own, `face/people-age@v1` of
+   `face/people@v1`.
+5. In Python: `tysirai.new_protocol` and `tysirai.open_protocol` ([guide](../guides/your-dataset.md),
+   Section 3.1).
 
 ## 2. Text metrics
 
@@ -173,6 +216,10 @@ WiderFace-Evaluation):
    positive). A face is found once.
 3. Proposals and found faces are summed over the images at 1,000 score thresholds; AP is the
    area under the precision envelope (VOC, all points).
+
+An image without a face is skipped, as in that evaluation. `coco_ap`, `coco_ap50`, `coco_ap75` and
+`coco_ar100` count the predictions on it, and follow `pycocotools` (`tysirai.eval.metrics.coco`);
+[Metric cards](metrics.md), Section 3, says when to use which.
 
 `ap` scores every face; `ap@<subset>` scores the faces listed in the layer `<subset>` of the
 card. Hand-computed cases are in `tests/unit/test_detection_metrics.py`. On the full WIDER FACE

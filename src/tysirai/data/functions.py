@@ -1,12 +1,14 @@
 """The functions of TysirAI for `apply` in a protocol file (`tysirai.catalog.derived`), and for
 `read` in the `files.yaml` of a dataset, which take the bytes of a file.
 
-Built on: Pillow.
+Built on: Pillow, and scipy for a MATLAB file.
 """
 
 from __future__ import annotations
 
+import csv
 import datetime as dt
+import io
 import re
 from typing import Any
 
@@ -65,6 +67,64 @@ def read_xy(data: bytes) -> list[list[float]]:
     if not points or any(len(p) != 2 for p in points):
         raise ValueError("not a file with one x y per line")
     return points
+
+
+@register_function("boxes.wider@1")
+def read_wider(data: bytes) -> dict[str, list[dict[str, str]]]:
+    """The faces of a `wider_face_*_bbx_gt.txt`: for each image its name, the number of its faces,
+    and a line `x y w h blur expression illumination invalid occlusion pose` for each. An image
+    without a face has one line of zeros."""
+    names = (
+        "x", "y", "w", "h", "blur", "expression", "illumination", "invalid", "occlusion", "pose",
+    )  # fmt: skip
+    lines = iter(data.decode("utf-8").splitlines())
+    out: dict[str, list[dict[str, str]]] = {}
+    for image in lines:
+        count = int(next(lines, "-1"))
+        faces = [next(lines, "").split() for _ in range(max(count, 1))]
+        if count < 0 or image in out or any(len(face) != len(names) for face in faces):
+            raise ValueError(f"{image}: not {count} lines with {len(names)} numbers")
+        out[image] = [dict(zip(names, face, strict=True)) for face in faces[:count]]
+    return out
+
+
+@register_function("boxes.wider_subset@1")
+def read_wider_subset(data: bytes) -> dict[str, list[dict[str, str]]]:
+    """The faces of one subset of the evaluation of WIDER FACE, `wider_easy_val.mat`: for each
+    image, `event/name` without `.jpg`, the places of its faces in the list of faces, from 0."""
+    from scipy.io import loadmat
+
+    mat = loadmat(io.BytesIO(data))
+    return {
+        f"{event[0][0]}/{name[0][0]}": [{"index": str(int(i) - 1)} for i in found[0].ravel()]
+        for event, names, lists in zip(
+            mat["event_list"], mat["file_list"], mat["gt_list"], strict=True
+        )
+        for name, found in zip(names[0], lists[0], strict=True)
+    }
+
+
+_NIH14 = (
+    "Atelectasis", "Cardiomegaly", "Effusion", "Infiltration", "Mass", "Nodule", "Pneumonia",
+    "Pneumothorax", "Consolidation", "Edema", "Emphysema", "Fibrosis", "Pleural_Thickening",
+    "Hernia",
+)  # fmt: skip
+
+
+@register_function("findings.nih14@1")
+def read_nih14(data: bytes) -> dict[str, list[dict[str, str]]]:
+    """The findings of `Data_Entry_2017_v2020.csv` of NIH ChestX-ray14: for each image one row
+    with a column per finding, `1` found and `0` not found. The file has the names in one cell,
+    `Mass|Edema`, or `No Finding`, which is `0` for all 14."""
+    out: dict[str, list[dict[str, str]]] = {}
+    for row in csv.DictReader(io.StringIO(data.decode("utf-8-sig"), newline="")):
+        image, names = row["Image Index"], {*row["Finding Labels"].split("|")}
+        if names != {"No Finding"} and not names <= {*_NIH14}:
+            raise ValueError(f"{image}: unexpected findings {sorted(names)}")
+        found = [{name: str(int(name in names)) for name in _NIH14}]
+        if out.setdefault(image, found) != found:
+            raise ValueError(f"{image}: two rows with different findings")
+    return out
 
 
 @register_function("age.matlab_date@1")

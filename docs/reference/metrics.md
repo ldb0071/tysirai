@@ -57,9 +57,14 @@ protocol. A metric of a pack is scored by the function that its card names in `s
 4. Two computations that differ have two cards, even under one name in the protocols:
    `accuracy` of a segmentation protocol is the card `pixel_accuracy` (pixels of each image,
    then the mean over the images), and `ap` is the card `ap_wider_face`, which is not the
-   average precision of COCO.
+   average precision of COCO (`coco_ap`, Section 3).
 5. A metric that needs the data of one benchmark has its card in its pack: `epsilon_error`
    needs the votes of the annotators of ChaLearn LAP 2015 and is in the age pack.
+6. A metric in a fixed physical unit names it: `unit: mm` for a distance in a scan, `dB` for a
+   PSNR. Its values are shown as they are, with the symbol in the head of the column
+   (`PSNR (dB)`), and never in percent. The units are a closed list (`mm`, `m`, `degrees`,
+   `ms`, `dB`): a card with another one is refused. On the page of a board, the settings of the
+   Space hold the title and `percent: false`.
 
 ## 2. Fields (`metric/1`)
 
@@ -72,7 +77,7 @@ protocol. A metric of a pack is scored by the function that its card names in `s
 | `protocol_name` | The name in a protocol, when it is not `name`. |
 | `pattern` | Regular expression of the names in a protocol, for a metric with a parameter: `cs@5`, `tar@far1`, `auroc_<class>`, `ap@<subset>`. |
 | `direction` | `higher` or `lower` is better. |
-| `unit`, `range` | `share` (0 to 1), `target`, `pixels` or `score`; the lowest and the highest value, `null` when there is none. |
+| `unit`, `range` | `share` (0 to 1), `target`, `pixels`, `score`, or a physical unit: `mm`, `m`, `degrees`, `ms`, `dB`; the lowest and the highest value, `null` when there is none. |
 | `paper_scale` | Factor from the value here to the value papers print: 100 for a share printed in percent. Empty when papers do not agree or it was not checked. |
 | `per_sample` | The per-sample value that a board resamples, when the metric is their mean. |
 | `aggregate` | `mean` of per-sample values, `pooled` counts over the samples, or a `curve` over them. |
@@ -112,6 +117,10 @@ protocol. A metric of a pack is scored by the function that its card names in `s
 | `ece_class` | `ece_(?!mean$)[a-z0-9_]+` | multilabel | lower | share | no | excluded | numpy |
 | `ece_mean` | `ece_mean` | multilabel | lower | share | no | excluded | numpy |
 | `ap_wider_face` | `ap(@[a-z][a-z0-9_]*)?` | detection | higher | share | no | scored | numpy |
+| `coco_ap` | `coco_ap` | detection | higher | share | no | scored | numpy |
+| `coco_ap50` | `coco_ap50` | detection | higher | share | no | scored | numpy |
+| `coco_ap75` | `coco_ap75` | detection | higher | share | no | scored | numpy |
+| `coco_ar100` | `coco_ar100` | detection | higher | share | no | scored | numpy |
 | `eer` | `eer` | verification | lower | share | no | lowest | numpy |
 | `eer_roc` | `eer_roc` | verification | lower | share | no | lowest | numpy |
 | `tar_at_far` | `tar@far([1-9][0-9]?)` | verification | higher | share | no | lowest | numpy |
@@ -128,6 +137,24 @@ protocol. A metric of a pack is scored by the function that its card names in `s
 | `token_recall` | `token_recall(_closed|_open)?` | vqa | higher | share | yes | scored | the standard library |
 | `frechet` | `frechet` | generation | lower | score | no | scored | torchmetrics |
 | `mmd` | `mmd` | generation | lower | score | no | scored | torchmetrics |
+
+**Detection** (#964). `ap` and `ap@<subset>` follow the evaluation of WIDER FACE, and their values
+compare with the numbers printed for that benchmark. That evaluation has two limits:
+
+1. An image without a face is skipped. A detector that finds faces in empty images loses nothing.
+   The run records `images_without_face` and `predictions_without_face`, and `tysirai evaluate`
+   prints them when there are such predictions: `673 predictions on 400 images without a face are
+   not in ap`.
+2. The 1,000 thresholds are steps of the score between its lowest and highest value over the set.
+   Two models with the same order of predictions get different values when their scores are spread
+   differently, for example when most of them are close to 0 or 1.
+
+`coco_ap`, `coco_ap50`, `coco_ap75` and `coco_ar100` follow `pycocotools` and have neither limit
+(`coco_ar100` is a recall, so no false alarm lowers it). Use them for your own images, for a set
+with images without a face, and to compare detectors whose scores are made differently. Use `ap`
+to compare with results published on WIDER FACE. They score boxes of one class and every face:
+there is no `coco_ap@<subset>`. Values are shares, and papers print them in percent.
+`tysirai runs score RUN coco_ap coco_ap50` gives them for a run that is already stored.
 
 **Calibration** (#696). `ece` and `brier` measure whether a probability of 0.8 is right 80% of
 the time; they are secondary metrics, and no board ranks by them.
@@ -325,6 +352,58 @@ Accuracy over classes of a number.
 - $N$: number of samples
 - $\hat{c}_i$: predicted class index of sample i, rounded to the nearest integer
 - $c_i$: index of the class that holds the target of sample i; a target below the first edge is never right
+
+### `coco_ap`
+
+Average precision of COCO, mean over IoU 0.50 to 0.95.
+
+```math
+\mathrm{AP} = \frac{1}{10} \sum_{t} \frac{1}{101} \sum_{r} \max_{k:\, F_{tk} / G \ge r} \frac{F_{tk}}{k}
+```
+
+- $t$: IoU threshold: 0.50, 0.55, ..., 0.95
+- $r$: recall level: 0, 0.01, ..., 1; a level that is not reached counts 0
+- $k$: number of predictions, from the highest score of the set
+- $F_{tk}$: boxes found by the first k predictions at threshold t
+- $G$: number of boxes
+
+### `coco_ap50`
+
+Average precision of COCO at IoU 0.50.
+
+```math
+\mathrm{AP} = \frac{1}{101} \sum_{r} \max_{k:\, F_k / G \ge r} \frac{F_k}{k}
+```
+
+- $r$: recall level: 0, 0.01, ..., 1; a level that is not reached counts 0
+- $k$: number of predictions, from the highest score of the set
+- $F_k$: boxes found by the first k predictions at an IoU of at least 0.50
+- $G$: number of boxes
+
+### `coco_ap75`
+
+Average precision of COCO at IoU 0.75.
+
+```math
+\mathrm{AP} = \frac{1}{101} \sum_{r} \max_{k:\, F_k / G \ge r} \frac{F_k}{k}
+```
+
+- $r$: recall level: 0, 0.01, ..., 1; a level that is not reached counts 0
+- $k$: number of predictions, from the highest score of the set
+- $F_k$: boxes found by the first k predictions at an IoU of at least 0.75
+- $G$: number of boxes
+
+### `coco_ar100`
+
+Average recall of COCO with 100 predictions per image.
+
+```math
+\mathrm{AR} = \frac{1}{10} \sum_{t} \frac{F_t}{G}
+```
+
+- $t$: IoU threshold: 0.50, 0.55, ..., 0.95
+- $F_t$: boxes found at threshold t
+- $G$: number of boxes
 
 ### `cs`
 

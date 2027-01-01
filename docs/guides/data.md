@@ -22,7 +22,7 @@ which at least one has the right SHA-256, is a copy. The scan reports, for each 
 
 | Column | Meaning |
 |---|---|
-| Complete splits | Splits whose files are all present and correct; only these can be loaded. |
+| Complete splits | Splits whose files are all present and correct; only these can be loaded. When a file of no split, such as a table of labels, is changed, no split is complete, since any split can use it. A missing one, such as a README, changes nothing. |
 | Missing | Files of the card not found in the folder. |
 | Changed | Files found whose SHA-256 differs from the card; the scan exits with 1, unless the folder is a complete copy of another version of the same dataset that holds exactly those files (versions can share file paths). |
 | Extra | Files next to the files of the copy, with the same suffix, that the card does not list. |
@@ -31,9 +31,10 @@ A copy recorded by an earlier scan of the same folders that is not found again (
 removed, or none of them matches the card any more) is reported as no longer found, and the scan
 exits with 1. With `--json`, the output has `copies`, `damaged` (the copies that make the scan fail) and `lost`.
 
-The copies are recorded in the local registry `~/.tysirai/data.json` (`TYSIRAI_HOME` replaces
+The copies are recorded in the local registry `~/.tysirai/registry.sqlite` (`TYSIRAI_HOME` replaces
 `~/.tysirai`), with the size, time and SHA-256 of each file, so an unchanged file is not hashed
-again. The registry holds paths of your machine and is never published.
+again. The registry holds paths of your machine and is never published. Before the version 0.2.0 it
+was the file `data.json`: it is moved at the first use, and the old file stays for older versions.
 
 A file is taken as unchanged when its size and modification time are those of its record. A file
 whose content changed with the same size and time (a damaged disk, a copy tool that keeps the
@@ -92,6 +93,12 @@ To choose the fields, the samples and the parts yourself, write a small YAML fil
 
 Some releases have a JPEG photo whose file is cut short. It is not left out and not an error: the
 part that is there is read, the missing part is grey, and a `DamagedImageWarning` names the file.
+When the card hides the names of its files, the warning does not have the name.
+
+Any other file that cannot be read stops the program with a `BrokenSampleError`. It names the
+dataset, the split and the sample, with the error of the reader attached. A training and an
+evaluation stop in the same way, and no sample is skipped. When the card hides the names of its
+files, the message has the row and not the sample id, which can be the file name.
 
 ### 2.1 Several datasets, and random parts
 
@@ -135,7 +142,8 @@ tysirai.load_dataset(
    files that are equal byte by byte are found (Section 7 has a search for the others).
 4. A part without a sample is an error.
 5. A label with the same name and another type, such as a real and an apparent age, is an error.
-   `mix=["age"]` joins them all the same.
+   `mix=["age"]` joins them all the same. So is a label whose values have other names in the
+   cards, such as `White` in one and `caucasian` in the other.
    With the same type, read the `scheme` of each card: an estimated age is not a known age.
 6. In a training recipe, list the datasets under `train` with the split as text,
    `all?parts=train:0.8,test:0.2&seed=1&part=train`. These are the same samples.
@@ -225,8 +233,8 @@ and no copy is distributed (from `tysirai/catalog@v4` on).
 Every card of the catalog is also published as a dataset repository of the `tysirai`
 organization (for example
 [tysirai/IIIT5K-STR](https://huggingface.co/datasets/tysirai/IIIT5K-STR)), tagged with its
-version. The repository holds the card (`card.yaml`) and a README generated from it, never the
-data. The model cards cite these repositories in their results (`model-index`).
+version. The repository holds the card (`card.yaml`), the lists of files that it names and a README
+generated from it, never the data. The model cards cite these repositories in their results (`model-index`).
 
 ```bash
 python scripts/publish_dataset_cards.py [catalog/datasets] [--apply]
