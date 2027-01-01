@@ -3,7 +3,8 @@
 `fetch_outside` gives a local folder with the settings and the weights of a repository that has
 no versions and no manifest of ours. What is taken:
 
-1. the settings: the `.json`, `.txt` and `.jinja` files at the top of the repository;
+1. the settings: the `.json`, `.txt` and `.jinja` files at the top of the repository, and the
+   vocabulary of a tokenizer in another format (`tokenizer.model`, `.tiktoken`, `.bpe`);
 2. the weights: `model.safetensors`, or the parts that `model.safetensors.index.json` names.
 
 Nothing else is fetched, so no code of a repository and no pickle is on the disk. The loader
@@ -25,7 +26,7 @@ import re
 import shutil
 import sys
 import uuid
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -48,12 +49,14 @@ __all__ = [
     "HuggingFaceRepositories",
     "OutsideError",
     "fetch_outside",
+    "fetch_source",
     "settings_files",
     "weight_files",
 ]
 
 _NAME = re.compile(r"[\w.-]+/[\w.-]+", re.ASCII)
-_SETTINGS = (".json", ".txt", ".jinja")
+# without its vocabulary, transformers makes an empty tokenizer and gives no error
+_SETTINGS = (".json", ".txt", ".jinja", ".model", ".tiktoken", ".bpe")
 WEIGHTS = "model.safetensors"
 INDEX = "model.safetensors.index.json"
 
@@ -90,6 +93,18 @@ def fetch_outside(
         )
     folder = host.get(found, weights)
     return folder, host.find(found.repo, found.commit)  # as recorded, with every SHA-256
+
+
+def fetch_source(source: Mapping[str, Any]) -> Path:
+    """The folder with the files of the `source` of a node: `repository`, `commit` and `files`, each
+    path with its SHA-256. A file that is not the one of the graph is an error."""
+    folder, found = fetch_outside(source["repository"], source["commit"])
+    for name, digest in source["files"].items():
+        if found.sha256.get(name) != digest:
+            raise IntegrityError(
+                f"{found.repo}@{found.commit}: {name} is not the file of this graph"
+            )
+    return folder
 
 
 def settings_files(found: Outside) -> list[str]:
