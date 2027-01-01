@@ -85,6 +85,7 @@ from tysirai.eval.metrics.multiclass import MulticlassScores
 from tysirai.eval.metrics.multilabel import RESERVED, MultilabelScores, metric_name
 from tysirai.eval.metrics.regression import NumberScores
 from tysirai.eval.metrics.segmentation import SegmentationScores
+from tysirai.eval.metrics.selective import SELECTIVE
 from tysirai.eval.metrics.text import TextScores
 from tysirai.eval.metrics.verification import VerificationScores
 from tysirai.eval.metrics.vqa import VqaScores
@@ -119,6 +120,7 @@ CORE_METRIC = re.compile(
     r"|f1|f1_macro_by|balanced_accuracy|f1_macro|auroc|quadratic_kappa"
     r"|eer|eer_roc|tar@far[1-9][0-9]?"
     r"|auroc_[a-z0-9_]+|ece|brier|(ece|brier)_[a-z0-9_]+"
+    r"|aurc|augrc|accuracy@cov([1-9][0-9]?|100)|coverage@err[1-9][0-9]?"
     r"|(exact_match|token_recall)(_closed|_open)?|frechet|mmd)"
 )
 """The metrics that the scorers of the families compute; a protocol may add the metrics of a
@@ -556,6 +558,8 @@ class Protocol(_Strict):
                 "multiclass: balanced_accuracy, f1_macro, auroc, quadratic_kappa, ece and brier "
                 "need the `multiclass` section"
             )
+        elif confident := sorted(m for m in self.core_metrics if SELECTIVE.fullmatch(m)):
+            problems.append(f"multiclass: {confident} need the `multiclass` section")
         # the binary and multiclass sections take the names they share with the segmentation metrics
         by_mask = (
             set()
