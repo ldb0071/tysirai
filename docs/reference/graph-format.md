@@ -106,16 +106,21 @@ Node classes declare their ports; the document only binds them.
 ```json
 "runtime": {
   "edges": {"act:out": {"policy": "BATCH", "max": 64, "timeout_ms": 5}},
-  "taps": ["head:probs"],
-  "deterministic": false
+  "placement": {"head": "cpu"}
 }
 ```
 
 It describes how a graph is served (devices, placement, link policies `FIFO`, `LIFO`,
-`CONSTANT`, `BATCH`, `BROADCAST`, taps). It never changes what the graph computes. Of it, the
-executors apply `placement` (Section 7.2) and the stream executor the link policies; the rest
-is read by later modes. The names in `edges`, `taps`, `nodes` and `placement` are checked when
-the graph is built: an unknown node, component or port is an error.
+`CONSTANT`, `BATCH`, `BROADCAST`, taps). It never changes what the graph computes.
+
+| Setting | Today |
+|---|---|
+| `placement` | Works: `tysirai run` and the server put the nodes on these devices (Section 7.2). |
+| `edges` | Works in the stream mode and in the server (Sections 7.1 and 7.3). |
+| `taps`, `nodes`, `devices`, `deterministic` | No effect yet. They are checked and kept in the file, and a run that has one of them gives a warning with its name. |
+
+The names in `edges`, `taps`, `nodes` and `placement` are checked when the graph is built: an
+unknown node, component or port is an error.
 
 ### 7.1 The `stream` mode
 
