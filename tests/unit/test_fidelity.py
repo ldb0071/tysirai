@@ -356,3 +356,10 @@ def test_the_same_nan_and_infinite_values_pass() -> None:
     near = _compare("y", values + torch.tensor([0, 0, 0, 0.5]), values, Tolerance(atol=0.1))
     assert near.max_abs_diff == 0.5 and near.detail == "max |diff| 0.5 beyond atol 0.1, rtol 0"
     assert _compare("y", torch.full((3,), NAN), torch.full((3,), NAN), None).ok
+
+
+def test_a_difference_too_large_for_a_float_is_not_a_number() -> None:
+    big = torch.tensor([1e308, 1.0], dtype=torch.float64)
+    found = _compare("y", big, -big, Tolerance(atol=1.0))
+    assert not found.ok and found.max_abs_diff is None  # JSON has no infinity
+    assert found.detail == "max |diff| inf beyond atol 1, rtol 0"

@@ -19,6 +19,7 @@ Built on: safetensors, torch.
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
@@ -68,7 +69,7 @@ class OutputResult:
     detail: str = ""
     max_abs_diff: float | None = None
     """The largest difference of a floating-point output; None when the two do not have the same
-    NaN and infinite values."""
+    NaN and infinite values, or when it is too large for a float."""
 
 
 @dataclass
@@ -290,7 +291,7 @@ def _compare(name: str, got: Any, want: Any, tol: Tolerance | None) -> OutputRes
         max_abs = float(delta.max()) if delta.numel() else 0.0
         ok = torch.allclose(got, want, atol=atol, rtol=rtol, equal_nan=True)
         detail = "" if ok else f"max |diff| {max_abs:.3g} beyond atol {atol:g}, rtol {rtol:g}"
-        return OutputResult(name, ok, detail, max_abs)
+        return OutputResult(name, ok, detail, max_abs if math.isfinite(max_abs) else None)
     try:
         value = json.loads(json.dumps(got, allow_nan=False))
     except (TypeError, ValueError):
