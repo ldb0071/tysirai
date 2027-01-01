@@ -39,6 +39,7 @@ This page is written by `scripts/dependency_licenses.py` and checked in CI.
 | [pillow](https://python-pillow.org) | MIT-CMU | vision, seg, matlab, cxr, video, vlm, train, data, mcp, generate |
 | [platformdirs](https://github.com/tox-dev/platformdirs) | MIT | core |
 | [pre_commit](https://github.com/pre-commit/pre-commit) | MIT | dev |
+| [pycocotools](https://github.com/ppwwyyxx/cocoapi) | FreeBSD | dev |
 | [pydantic](https://github.com/pydantic/pydantic) | MIT | core |
 | [pytest](https://docs.pytest.org/en/latest/) | MIT | dev |
 | [pytest-cov](https://pytest-cov.readthedocs.io/en/latest/changelog.html) | MIT | dev |
@@ -50,7 +51,7 @@ This page is written by `scripts/dependency_licenses.py` and checked in CI.
 | [ruff](https://docs.astral.sh/ruff) | MIT | dev |
 | [safetensors](https://github.com/huggingface/safetensors) | Apache Software License | core |
 | [scikit-image](https://scikit-image.org) | BSD License | cxr |
-| [scikit-learn](https://scikit-learn.org) | BSD-3-Clause | cxr, audio, report |
+| [scikit-learn](https://scikit-learn.org) | BSD-3-Clause | cxr, audio, data, report |
 | [scipy](https://scipy.org/) | BSD License | face, seg, data, report |
 | [soundfile](https://github.com/bastibe/python-soundfile) | BSD 3-Clause License; BSD License | audio, dev |
 | [speechbrain](https://speechbrain.github.io/) | Apache Software License; Apache-2.0 | audio |

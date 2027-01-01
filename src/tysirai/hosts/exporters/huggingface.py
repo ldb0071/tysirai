@@ -159,7 +159,7 @@ def readme_metadata(card: ModelCard) -> dict[str, Any]:
     """The YAML header of the README for a card."""
     meta: dict[str, Any] = _hub_license(card.licenses.weights)
     meta["library_name"] = "tysirai"
-    meta["tags"] = ["tysirai", card.kind, card.task]
+    meta["tags"] = ["tysirai", card.build().kind, card.task]
     if card.task in HUB_TASKS:
         meta["pipeline_tag"] = HUB_TASKS[card.task]
     if card.model_type != "specialized":
@@ -171,7 +171,7 @@ def readme_metadata(card: ModelCard) -> dict[str, Any]:
     meta["tysirai"] = {
         "name": card.name,
         "version": card.version,
-        "kind": card.kind,
+        "kind": card.build().kind,
         "task": card.task,
         "licenses": card.licenses.model_dump(),
     }
@@ -471,6 +471,14 @@ def training_section(record: dict[str, Any], card: ModelCard) -> str:
         used += f"; {', '.join(map(_code, g.nodes))}: lr x {g.lr_scale}{layers}"
     data = ", ".join(f"{_code(d.dataset)} ({_text(d.split)})" for d in recipe.data.train)
     length = f"{recipe.steps:,}" if recipe.steps else f"{recipe.epochs} epochs"
+    if (early := record.get("stopped_early")) is not None:
+        if (
+            not isinstance(early, dict)
+            or not all(type(early.get(k)) is int for k in ("step", "of"))
+            or early.get("reason") not in ("patience", "target")
+        ):
+            raise ValueError(f"{TRAINING_NAME}: stopped_early needs step, of and a known reason")
+        length = f"{early['step']:,} of {early['of']:,} (stopped early: {early['reason']})"
     size = recipe.data.resize
     targets = "only those the decoder can read" if recipe.data.filter_targets else "all"
     if recipe.objective is not None:
@@ -747,7 +755,8 @@ def _code(value: str) -> str:
 def _body(card: ModelCard, *, call_only: bool = False) -> str:
     lines = [GENERATED, "", f"# {card.name} {card.version}", ""]
     lines += [
-        f"A {_code(card.kind)} model for the task {_code(card.task)}, published by TysirAI.",
+        f"A {_code(card.build().kind)} model for the task {_code(card.task)}, "
+        "published by TysirAI.",
         "",
         *_example(card, call_only=call_only),
         "## Interface",
@@ -761,6 +770,7 @@ def _body(card: ModelCard, *, call_only: bool = False) -> str:
             f"| {kind} | {_cell(_code(name))} | {_cell(_code(value))} |"
             for name, value in items.items()
         ]
+    lines += _builds(card)
     lineage = card.lineage
     lines += ["", "## Lineage", "", f"- Paper: {_text(lineage.paper)}"]
     if lineage.original_code:
@@ -820,6 +830,34 @@ def _body(card: ModelCard, *, call_only: bool = False) -> str:
     return "\n".join(lines) + "\n"
 
 
+PROGRAMS = {
+    "torch": "PyTorch", "jax": "JAX", "tensorflow": "TensorFlow", "keras": "Keras",
+    "onnx": "ONNX Runtime", "tflite": "LiteRT",
+}  # fmt: skip
+
+
+def _builds(card: ModelCard) -> list[str]:
+    """The table of the builds, for a model with more than one."""
+    if len(card.backends or {}) < 2:
+        return []
+    lines = [
+        "", "## Builds", "",
+        "The same model for several programs. The difference is the largest one of each output of "
+        "the converted network on the fidelity set.", "",
+        "| Build | Program | Largest difference | Load |", "|---|---|---|---|",
+    ]  # fmt: skip
+    for name, build in (card.backends or {}).items():
+        apart = ", ".join(f"{_code(k)} {v:.1e}" for k, v in (build.max_abs_diff or {}).items())
+        default = name == card.backend()
+        option = "" if default else f', backend="{name}"'
+        load = f'tysirai.load("hf://{card.name}@{card.version}"{option})'
+        shown = f"{_code(name)} (default)" if default else _code(name)
+        lines.append(
+            f"| {shown} | {PROGRAMS[name]} | {_cell(apart) or '-'} | {_cell(_code(load))} |"
+        )
+    return lines
+
+
 def _example_inputs(card: ModelCard) -> dict[str, str | list[str]] | None:
     """The entry of `EXAMPLES` for a card; None when it does not give every input of the model a
     file that can be read, or texts."""
@@ -865,7 +903,7 @@ def _example(card: ModelCard, *, call_only: bool = False) -> list[str]:
         about.append("This is a software example: the output is not a diagnosis.")
     if about:
         lines += [" ".join(about), ""]
-    if card.rebuild is not None:
+    if card.build().rebuild is not None:
         lines += [_rebuild_note(card), ""]
     return lines
 
@@ -874,7 +912,8 @@ def _rebuild_note(card: ModelCard) -> str:
     """Where the weights of a `rebuild` model come from, by the rule of `tysirai.load`."""
     from tysirai.api import _HUB_FILE  # here: tysirai.api imports the hosts
 
-    urls = [s.url for s in (card.rebuild.sources if card.rebuild else None) or [] if s.url]
+    spec = card.build().rebuild
+    urls = [s.url for s in (spec.sources if spec else None) or [] if s.url]
     if urls and all(_HUB_FILE.fullmatch(url) for url in urls):
         return (
             "This repository has no copy of the original weights: the first load downloads them "

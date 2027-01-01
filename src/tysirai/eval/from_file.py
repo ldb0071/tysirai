@@ -35,10 +35,10 @@ from pathlib import Path
 from typing import Any
 
 from tysirai.catalog.scanner import Registry
-from tysirai.data.loaders import resolve_split
+from tysirai.data.loaders import removal, resolve_split
 from tysirai.eval.metrics.card import card_for
 from tysirai.eval.protocol import Protocol, _benchmark_problems, load_protocol
-from tysirai.eval.scorers import score_records
+from tysirai.eval.scorers import pooled_scores, score_records
 from tysirai.runs.store import RUN_SCHEMA, Run, RunStore, canonical_hash, run_id, write_json
 
 __all__ = ["FileScoringError", "read_prediction_file", "score_file"]
@@ -212,6 +212,7 @@ def score_file(
                 "variant": srcs[0].copy.variant,
                 "split": entry.split,
                 "files": [[rel, sha] for src in srcs for rel, sha in src.files.items()],
+                **removal(srcs),
             }
             for entry, srcs in sources
         ],
@@ -256,7 +257,9 @@ def score_file(
             {
                 "protocol": protocol.ref,
                 "datasets": {n: s.as_dict() for n, s in scores.items()},
-                "averages": protocol.averages(scores),
+                "averages": protocol.averages(
+                    scores, pooled_scores(protocol, work / "predictions")
+                ),
             },
         )
         catalog, revision = protocol.catalog, protocol.catalog_revision

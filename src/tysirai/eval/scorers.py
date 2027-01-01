@@ -154,6 +154,16 @@ def _of_total(scores: Any, records: Records) -> str:
     return f"{scores.n} of {scores.total} scored"
 
 
+def _of_images(scores: Any, records: Records) -> str:
+    left = scores.predictions_without_face
+    if not left or not any(m.partition("@")[0] == "ap" for m in scores.values):
+        return f"{scores.n} images"
+    return (
+        f"{scores.n} images; {left} predictions on {scores.images_without_face} images without a "
+        "face are not in ap"
+    )
+
+
 def _of_trials(scores: Any, records: Records) -> str:
     left = f"; {scores.left_out} resamples left out of the interval" if scores.left_out else ""
     return f"{scores.n} of {len(records)} trials{left}"
@@ -167,7 +177,7 @@ SCORERS: dict[str, Scorer] = {
         Scorer("binary", _binary, _of_total, interval=True),
         Scorer("multilabel", _multilabel, _of_total, interval=True),
         Scorer("multiclass", _multiclass, _of_total, interval=True),
-        Scorer("detection", _detection, lambda s, r: f"{s.n} images"),
+        Scorer("detection", _detection, _of_images),
         Scorer("verification", _verification, _of_trials, interval=True),
         Scorer("segmentation", _segmentation, lambda s, r: f"{s.n} images"),
         Scorer("vqa", _vqa, lambda s, r: f"{s.n} questions"),
@@ -261,6 +271,16 @@ def _clusters(
         return cluster.unit, cluster_index(cluster, _column(records, "sample_id"))
     except ValueError as exc:
         raise ValueError(f"{entry.name}: {exc}") from None
+
+
+def pooled_scores(protocol: Protocol, predictions: Path) -> Any:
+    """The scores of all folds together, from the files of the folder `predictions`, of a protocol
+    with `folds: pooled`; None of others, and of a single fold."""
+    names = [entry.name for entry in protocol.datasets]
+    if protocol.folds != "pooled" or len(names) < 2:
+        return None
+    together = [record for name in names for record in RecordFile(predictions / f"{name}.jsonl")]
+    return score_records(protocol, protocol.datasets[0], together)[0]
 
 
 def score_records(
