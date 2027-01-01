@@ -29,7 +29,14 @@ from tysirai.catalog.protocols import benchmarks_of, fold_codes, row_ids
 from tysirai.catalog.scanner import Registry
 from tysirai.catalog.selection import Selection
 from tysirai.catalog.tiers import Found, find_card
-from tysirai.data.loaders import DataNotFoundError, SplitSource, _group, _load_one, contents
+from tysirai.data.loaders import (
+    DataNotFoundError,
+    SplitSource,
+    _group,
+    _load_one,
+    contents,
+    read_column,
+)
 
 __all__ = ["audit"]
 
@@ -179,7 +186,7 @@ def _read(found: Found, registry: Registry) -> tuple[dict[str, _Split], dict[str
         except DataNotFoundError as exc:
             absent[split] = str(exc)
             continue
-        ids = [str(i) for i in data["sample_id"]]
+        ids = [str(i) for i in read_column(data, "sample_id")]
         labels = {
             n: data[n][:]
             for n, layer in card.layers.items()
