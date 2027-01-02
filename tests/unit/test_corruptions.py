@@ -701,6 +701,19 @@ def test_only_images_are_changed() -> None:
         read_batch(rows, 0, 1, 1, "clip", change=Corruption(BASIC, "noise", 1))
 
 
+@pytest.mark.parametrize("given", [{"backend": "onnx"}, {"task": "toy/light"}])
+def test_a_model_is_not_loaded_for_a_set_that_does_not_exist(
+    run_on: Any, monkeypatch: pytest.MonkeyPatch, given: dict[str, str]
+) -> None:
+    from tysirai import api, service
+    from tysirai.eval import protocol
+
+    monkeypatch.setattr(protocol, "load_protocol", lambda *_, **__: Protocol.parse(PROTOCOL))
+    monkeypatch.setattr(api, "load", lambda *_, **__: pytest.fail("the model is loaded"))
+    with pytest.raises(service.ServiceError, match="corruptions/none@v1"):
+        service.evaluate("lab/M@v1", "toy/light@v1", corruptions="corruptions/none@v1", **given)
+
+
 def test_the_command_passes_the_set_and_prints_the_table(
     run_on: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
