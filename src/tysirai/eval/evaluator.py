@@ -387,7 +387,7 @@ def _predict_scores(
                 f"{protocol.prediction!r} is {shape}, not one score per class ({len(indices)}, {k})"
             )
         scores = scores.detach().cpu().double()
-        if protocol.multiclass is not None:
+        if protocol.multiclass is not None and not (match is not None and match.independent):
             whole_softmax(scores.tolist())
         if match is not None:  # in the order of the protocol
             scores = scores[:, list(match.order)]

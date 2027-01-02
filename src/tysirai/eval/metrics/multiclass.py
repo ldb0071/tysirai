@@ -70,8 +70,9 @@ def multiclass_scores(
     probs: np.ndarray, labels: np.ndarray, metrics: Sequence[str] = MULTICLASS_METRICS
 ) -> dict[str, float]:
     """The `metrics` of `(N, K)` probabilities against `(N,)` class numbers; `auroc` is NaN
-    when no class has both label values."""
-    p, y = _check(probs, labels)
+    when no class has both label values. A sum above 1 is refused for the metrics that need a
+    distribution over the classes (`CALIBRATION_METRICS`)."""
+    p, y = _check(probs, labels, metrics)
     return {m: _metric(m, p, y) for m in metrics}
 
 
@@ -162,9 +163,10 @@ def score_multiclass(
 ) -> MulticlassScores:
     """Score one dataset: `predictions[i]` one probability per class (`None` when the model
     gave none), `labels[i]` the class number. Scores that are not probabilities (a value out of
-    [0, 1], or a sum above 1) are refused, never turned into probabilities: the AUROC of
-    logits is not the AUROC of their softmax. A sum below 1 is that of a model with classes that
-    the protocol does not have (#1162); `whole_softmax` refuses it for the others. With `clusters`,
+    [0, 1]) are refused, never turned into probabilities: the AUROC of logits is not the AUROC of
+    their softmax. A sum below 1 is that of a model with classes that the protocol does not have
+    (#1162), and a sum above 1 that of a model with one sigmoid per class (#1169), which
+    `CALIBRATION_METRICS` refuse; `whole_softmax` refuses both for the others. With `clusters`,
     the cluster number of each sample (the patient), the interval draws whole clusters; one
     cluster gives no interval."""
     from tysirai.eval.stats import proportion_ci, resampled_ci, row_resamples
@@ -183,7 +185,7 @@ def score_multiclass(
     rows = [p if ok else uniform for p, ok in zip(predictions, answered, strict=True)]
     if any(np.shape(r) != (k,) for r in rows):
         raise ValueError(f"expected {k} probabilities per sample, one per class")
-    probs, truth = _check(np.array(rows, dtype=np.float64), np.array(labels))
+    probs, truth = _check(np.array(rows, dtype=np.float64), np.array(labels), metrics)
     found = {m: _metric(m, fill_missing(probs, truth, answered, m), truth) for m in metrics}
     values = {m: (None if np.isnan(found[m]) else found[m]) for m in metrics}
     interval = None
@@ -237,7 +239,9 @@ def fill_missing(
     return out
 
 
-def _check(probs: np.ndarray, labels: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _check(
+    probs: np.ndarray, labels: np.ndarray, metrics: Sequence[str]
+) -> tuple[np.ndarray, np.ndarray]:
     p = np.asarray(probs, dtype=np.float64)
     raw = np.asarray(labels)
     if p.ndim != 2 or p.shape[1] < 2 or raw.shape != (len(p),):
@@ -247,7 +251,10 @@ def _check(probs: np.ndarray, labels: np.ndarray) -> tuple[np.ndarray, np.ndarra
     y = raw.astype(np.int64)
     if y.size and (np.min(y) < 0 or np.max(y) >= p.shape[1]):
         raise ValueError(f"labels are class numbers 0 to {p.shape[1] - 1}")
-    if p.size and (np.min(p) < 0 or np.max(p) > 1 or np.max(p.sum(axis=1)) > 1 + TOLERANCE):
+    whole = not set(CALIBRATION_METRICS).isdisjoint(metrics)
+    if p.size and (
+        np.min(p) < 0 or np.max(p) > 1 or (whole and np.max(p.sum(axis=1)) > 1 + TOLERANCE)
+    ):
         raise ValueError(NOT_PROBABILITIES)
     return p, y
 

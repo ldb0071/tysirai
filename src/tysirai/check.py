@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from tysirai.doctor import Check, _extra, diagnose
-from tysirai.eval.classes import Given, match_model
+from tysirai.eval.classes import Given, load_for, match_model
 
 __all__ = ["check_evaluation", "check_training"]
 
@@ -370,9 +370,9 @@ def check_evaluation(
     corruptions: str | None = None,
     task: str | None = None,
     classes: Given | None = None,
+    templates: Sequence[str] | None = None,
 ) -> list[Check]:
     """The checks of `tysirai evaluate NAME --protocol PROTOCOL`."""
-    from tysirai.api import load
     from tysirai.catalog.derived import trusting_code
     from tysirai.catalog.scanner import Registry
     from tysirai.eval import evaluator
@@ -402,16 +402,17 @@ def check_evaluation(
                 needs=plan.media | plan.layers,
                 fields={k: v for e in plan.datasets for k, v in e.fields.items()},
             )
-        model = checks.make(
-            "model",
-            lambda: (
-                evaluator.load_model(name, trust_code=trust_code, overrides=overrides)
-                if backend is None and task is None
-                else load(
-                    name, trust_code=trust_code, overrides=overrides, backend=backend, task=task
-                )
-            ),
-        )
+
+        def load() -> Any:
+            if (backend is None and task is None and templates is None) or plan is None:
+                made = evaluator.load_model(name, trust_code=trust_code, overrides=overrides)
+                return made, classes
+            return load_for(
+                name, plan, classes, templates, trust_code=trust_code, overrides=overrides,
+                backend=backend, task=task,
+            )  # fmt: skip
+
+        model, classes = checks.make("model", load) or (None, classes)
         if model is not None:
             checks.ok("model", model.loaded_from or name)
         if model is None or not there or checks.failed("protocol"):

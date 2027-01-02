@@ -94,6 +94,8 @@ def load(
     overrides: Mapping[str, Any] | None = None,
     backend: str | None = None,
     task: str | None = None,
+    classes: Sequence[str] | None = None,
+    templates: Sequence[str] | None = None,
 ) -> GraphModel:
     """Load a model by logical name or address (see the module documentation).
 
@@ -112,13 +114,22 @@ def load(
     `task` is for a model of another library that can do more than one thing: `classification`,
     `features` (the encoder of a classifier) or `generation` (a vision-language model).
     Without it, the settings of the model decide. No code of its repository is run.
+
+    A CLIP or SigLIP model gives `features` of images and texts. With `task="classification"` it
+    scores the `classes`, given as texts. `templates` are the sentences around them, such as
+    `["a photo of a {}."]`, with `{}` in the place of the class; without them the class alone is
+    the text.
     """
-    if (found := find_outside(name, hosts, task=task, stacklevel=3)) is not None:
+    texts = {"classes": classes, "templates": templates}
+    if (found := find_outside(name, hosts, task=task, stacklevel=3, **texts)) is not None:
         if overrides or backend is not None:
             raise ValueError(f"{name}: a model of another library has no overrides and no builds")
-        return _load_outside(found, task)
-    if task is not None:
-        raise ValueError(f"{name}: task is for a model of another library, and this is one of ours")
+        return _load_outside(found, task, **texts)
+    if task is not None or classes is not None or templates is not None:
+        raise ValueError(
+            f"{name}: task, classes and templates are for a model of another library, and this is "
+            "one of ours"
+        )
     folder, resolved, pinned = _fetch(name, hosts, backend, stacklevel=3)
     if resolved is None:
         from tysirai.train.progress import is_checkpoint, load_checkpoint_model
@@ -200,6 +211,8 @@ def find_outside(
     *,
     task: str | None = None,
     stacklevel: int = 2,
+    classes: Sequence[str] | None = None,
+    templates: Sequence[str] | None = None,
 ) -> OutsideModel | None:
     """The files of a model of another library, or None for a name of a TysirAI model. A model that
     is not supported, or not for `task`, is refused before its weights are downloaded."""
@@ -249,9 +262,10 @@ def find_outside(
                 f"TysirAI write hf://{ref.repo}@v1"
             )
         try:
-            plan(settings, task, weight_files(found, settings))
+            files = weight_files(found, settings)
+            plan(settings, task, files, classes=classes, templates=templates)
         except OutsideModelError as exc:
-            raise OutsideModelError(f"{name}: {exc}") from exc
+            raise type(exc)(f"{name}: {exc}") from exc
 
     folder, about = fetch_outside(ref.repo, commit, check=check)
     pinned = f"{about.repo}@{about.commit}"
@@ -265,7 +279,12 @@ def find_outside(
     return OutsideModel(folder, about, pinned)
 
 
-def _load_outside(found: OutsideModel, task: str | None) -> GraphModel:
+def _load_outside(
+    found: OutsideModel,
+    task: str | None,
+    classes: Sequence[str] | None = None,
+    templates: Sequence[str] | None = None,
+) -> GraphModel:
     """The model of a repository, with its weights outside the graph; that of a local folder has
     them inside, since a graph does not name a folder of this computer."""
     from tysirai.models.outside import OutsideModelError, load_outside
@@ -275,9 +294,12 @@ def _load_outside(found: OutsideModel, task: str | None) -> GraphModel:
     if not local:
         source |= {"repository": about.repo, "commit": about.commit}
     try:
-        model = load_outside(found.folder, source, task, inside=local, texts=found.texts)
+        model = load_outside(
+            found.folder, source, task, inside=local, texts=found.texts,
+            classes=classes, templates=templates,
+        )  # fmt: skip
     except OutsideModelError as exc:
-        raise OutsideModelError(f"{found.name}: {exc}") from exc
+        raise type(exc)(f"{found.name}: {exc}") from exc
     model.loaded_from = found.name
     model.outside = {k: source.get(k) for k in ("host", "repository", "commit")}
     model.outside["license"] = about.license

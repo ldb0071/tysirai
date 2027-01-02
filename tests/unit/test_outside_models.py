@@ -464,8 +464,8 @@ def test_an_unsupported_model_is_refused_before_its_weights(
         ("siglip_vision_model", False, ["features"]),
         ("segformer", True, ["classification"]),
         ("siglip", True, ["classification"]),
-        ("siglip", False, ["features"]),
-        ("clip", False, ["features"]),
+        ("siglip", False, ["features", "classification"]),
+        ("clip", False, ["features", "classification"]),
     ],
 )
 def test_what_a_model_can_do_is_read_from_its_class(

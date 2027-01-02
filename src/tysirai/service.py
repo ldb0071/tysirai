@@ -1415,6 +1415,7 @@ def evaluate(
     corruptions: str | None = None,
     task: str | None = None,
     classes: Mapping[str, str | int] | str | None = None,
+    templates: Sequence[str] | None = None,
     progress: Say = None,
 ) -> dict[str, Any]:
     """Evaluate a model on a protocol; the run is written to the run store (or reused). Gives
@@ -1422,15 +1423,16 @@ def evaluate(
     yet. A withdrawn dataset is refused unless `allow_withdrawn`. `samples` is the folder of the
     samples of a generation protocol (`tysirai sample`), kept after the run. `backend` is the
     build of the model, by default the one of its card; `task` is that of `tysirai.load`;
-    `classes` are those of a model of another library, as in `tysirai.evaluate`. `corruptions`
+    `classes` are those of a model of another library, as in `tysirai.evaluate`, or the texts of
+    the classes for a zero-shot model, whose `templates` are those of `tysirai.load`. `corruptions`
     names a set of changes of the images, whose scores are added to the usual ones."""
     _check_device(device)
     _check_positive(batch_size=batch_size, limit=limit)
-    from tysirai.api import load
     from tysirai.catalog.cards import CardError
     from tysirai.catalog.scanner import ScanError
     from tysirai.catalog.tiers import CatalogError
     from tysirai.data.loaders import DataNotFoundError, allowing_withdrawn
+    from tysirai.eval.classes import load_for
     from tysirai.eval.evaluator import EvaluationError, refuse_problems
     from tysirai.eval.evaluator import evaluate as run_evaluation
     from tysirai.eval.protocol import ProtocolError, load_protocol
@@ -1448,13 +1450,14 @@ def evaluate(
         allowing_withdrawn(allow_withdrawn),
     ):
         model: Any = name
-        if backend is not None or task is not None:
+        if backend is not None or task is not None or templates is not None:
             asked = load_protocol(protocol)  # refused before the model is downloaded
             asked = asked.subset(list(datasets)) if datasets else asked
             refuse_problems(asked.corrupted(corruptions) if corruptions else asked)
-            model = load(
-                name, trust_code=trust_code, overrides=overrides, backend=backend, task=task
-            )
+            model, classes = load_for(
+                name, asked, classes, templates, trust_code=trust_code, overrides=overrides,
+                backend=backend, task=task,
+            )  # fmt: skip
             overrides = None  # they are in the model
         run = run_evaluation(
             model, protocol, device=device, batch_size=batch_size, limit=limit,
@@ -1485,6 +1488,7 @@ def check_evaluation(
     corruptions: str | None = None,
     task: str | None = None,
     classes: Mapping[str, str | int] | str | None = None,
+    templates: Sequence[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Check an evaluation before it runs: one entry per check, as `doctor`, with the status
     `not checked` too. Nothing is downloaded and no run is written."""
@@ -1496,7 +1500,7 @@ def check_evaluation(
         checks = check(
             name, protocol, device=device, batch_size=batch_size, limit=limit,
             trust_code=trust_code, datasets=datasets, overrides=overrides, backend=backend,
-            corruptions=corruptions, task=task, classes=classes,
+            corruptions=corruptions, task=task, classes=classes, templates=templates,
         )  # fmt: skip
     return [asdict(c) for c in checks]
 

@@ -4,6 +4,7 @@
 2. `cls.LibraryClassifier@1`: pixels to logits, probabilities and the class.
 3. `cls.LibraryEncoder@1`: pixels to features, also from a classifier without its head.
 4. `cls.LibraryImageText@1`: pixels and texts to normalized embeddings, with CLIP or SigLIP (#1169).
+5. `cls.LibraryZeroShot@1`: pixels to the scores of classes that are given as texts, with the same.
 
 `settings` of the networks is the `config.json` of the repository, and `source` says where the
 weights come from: `{host, repository, commit, files}` with the SHA-256 of each weight file. With
@@ -20,7 +21,7 @@ import hashlib
 import json
 import re
 import tempfile
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any, ClassVar
@@ -40,6 +41,7 @@ __all__ = [
     "LibraryEncoder",
     "LibraryImageText",
     "LibraryImages",
+    "LibraryZeroShot",
     "MissingWeightsError",
     "class_names",
     "image_processor",
@@ -51,6 +53,8 @@ LIBRARIES = ("timm", "transformers")
 IMAGE_TEXT = ("clip", "siglip")
 """The model types of `cls.LibraryImageText@1`. The fixed sizes of SigLIP 2 are `siglip` too."""
 _WEIGHTS = (".safetensors", ".bin")
+TEXTS = 256
+"""Texts of one pass through the text encoder."""
 BACKENDS = ("torchvision", "pil")
 _PLACEHOLDER = re.compile(r"LABEL_\d+")
 
@@ -596,6 +600,110 @@ class LibraryImageText(_Library):
             if "texts" in inputs:
                 found["texts"] = net.get_text_features(**self.tokens(inputs["texts"])).pooler_output
         return {k: v.float() / v.float().norm(p=2, dim=-1, keepdim=True) for k, v in found.items()}
+
+
+def check_texts(classes: Sequence[str], templates: Sequence[str]) -> None:
+    """Refuse the texts of a zero-shot classification that cannot be used."""
+    for name, given in (("classes", classes), ("templates", templates)):
+        if isinstance(given, str) or not all(isinstance(t, str) and t.strip() for t in given):
+            raise ValueError(f"{name} must be a list of texts that are not empty")
+    if len(classes) < 2:
+        raise ValueError("classes: a classification needs two or more")
+    if not templates:
+        raise ValueError("templates: the list is empty")
+    if wrong := [t for t in templates if t.count("{}") != 1]:
+        raise ValueError(f"templates: {wrong[0]!r} needs one {{}}, the place of the class name")
+
+
+@register_node("cls.LibraryZeroShot@1")
+class LibraryZeroShot(LibraryImageText):
+    """Zero-shot classification with a CLIP or SigLIP model: the score of a class is the product of
+    the embedding of the image and that of its texts, scaled as the model learned it.
+
+    `classes` are the names, and `templates` the texts around them, with `{}` in the place of the
+    name; the default is the name alone. With several templates, the embedding of a class is the
+    normalized mean of theirs. CLIP gives a softmax over the classes. SigLIP gives a sigmoid for
+    each class, so its probabilities do not sum to 1 (`independent`)."""
+
+    inputs: ClassVar[dict[str, Port]] = {"pixels": Tensor("B", 3, "H", "W")}
+    outputs: ClassVar[dict[str, Port]] = LinearHead.outputs
+
+    def __init__(
+        self,
+        library: str,
+        settings: dict[str, Any],
+        source: dict[str, Any],
+        classes: list[str],
+        templates: list[str] | None = None,
+        weights: str = "source",
+        dtype: str = "float32",
+    ) -> None:
+        templates = ["{}"] if templates is None else templates
+        check_texts(classes, templates)
+        super().__init__(library, settings, source, weights, dtype)
+        self.classes, self.templates = list(classes), list(templates)
+        self._texts: torch.Tensor | None = None
+
+    @classmethod
+    def resolve_sizes(cls, args: Mapping[str, Any]) -> dict[str, int]:
+        return {"C": len(args.get("classes") or ())}
+
+    @property
+    def class_names(self) -> list[str]:
+        return list(self.classes)
+
+    @property
+    def independent(self) -> bool:
+        """Whether each class has a probability of its own, which do not sum to 1."""
+        return bool(self.settings["model_type"] == "siglip")
+
+    def train(self, mode: bool = True) -> LibraryZeroShot:
+        self._texts = None  # the weights may change
+        super().train(mode)
+        return self
+
+    def _load_from_state_dict(self, *args: Any, **kwargs: Any) -> None:
+        self._texts = None
+        super()._load_from_state_dict(*args, **kwargs)
+
+    def _read_files(self, folder: Path) -> None:
+        self._texts = None
+        super()._read_files(folder)
+
+    def class_embeddings(self) -> torch.Tensor:
+        """One normalized embedding per class, kept for the next call unless the model is
+        trained."""
+        if self.training:
+            return self._embed()
+        if self._texts is None:
+            with torch.inference_mode(False), torch.no_grad():  # a normal tensor: it is kept
+                self._texts = self._embed()
+        return self._texts.to(self.anchor.device)
+
+    def _embed(self) -> torch.Tensor:
+        given = [t.replace("{}", name) for name in self.classes for t in self.templates]
+        parts = [
+            LibraryImageText.forward(self, texts=given[i : i + TEXTS])["texts"]
+            for i in range(0, len(given), TEXTS)
+        ]
+        each = torch.cat(parts).unflatten(0, (len(self.classes), len(self.templates)))
+        if len(self.templates) == 1:
+            return each[:, 0]
+        mean = each.mean(1)
+        return mean / mean.norm(p=2, dim=-1, keepdim=True)
+
+    def forward(self, **inputs: Any) -> dict[str, Any]:
+        net: Any = self.load()
+        texts = self.class_embeddings()
+        images = LibraryImageText.forward(self, pixels=inputs["pixels"])["images"]
+        logits = images @ texts.T * net.logit_scale.exp()
+        if not self.independent:
+            return _outputs(logits, self.wanted)
+        logits = logits + net.logit_bias
+        out = _outputs(logits, self.wanted - {"probs"})
+        if "probs" in self.wanted:
+            out["probs"] = torch.sigmoid(logits)
+        return out
 
 
 def _read_tokenizer(files: Mapping[str, bytes]) -> Any:

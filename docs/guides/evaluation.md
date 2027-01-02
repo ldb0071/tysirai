@@ -507,6 +507,11 @@ protocol by name, before the first image, and the scores are put in the order of
    `--classes same-order`, which says that its classes have the order of the protocol. Nothing can
    check that, so a line repeats it. It is refused when the names of the model show another order.
 
+5. A CLIP or SigLIP model has no classes, and takes those of the protocol as texts. Then
+   `--classes` is a file from the class of the protocol to its text, and `--template` gives the text
+   around it ([Other libraries](other-libraries.md), Section 1.2). `classes` of `run.json` has
+   `independent: true` for SigLIP, whose probabilities do not sum to 1.
+
 `--check` does this matching too. The order is part of the id of the run. `run.json` has two more
 fields in `model`: `source` (the host, the repository, the commit, the SHA-256 of the weights, the
 library and its installed version; for a local folder the files only, never its path) and `classes`

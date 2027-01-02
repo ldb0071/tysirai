@@ -31,6 +31,36 @@ cosine = out["images"] @ out["texts"].T  # (1, 2)
 3. When the tokenizer settings of a repository ask for lower case (`do_lower_case`), the texts are read in lower case. This matters for SigLIP 2: [the demo of its original code](https://github.com/google-research/big_vision/blob/main/big_vision/configs/proj/image_text/SigLIP2_demo.ipynb) does the same, and the tokenizer that its repository names ignores the setting. So a text with capital letters has another embedding than in a plain call of `transformers`. For `siglip2-base-patch16-224` and "A Photo Of A Dog" the cosine of the two embeddings is 0.847; for "a photo of a dog" they are equal.
 4. A text that is longer than the model reads (77 tokens for CLIP, 64 for SigLIP) is an error and is not cut.
 
+### 1.2 Zero-shot classification
+
+```python
+model = tysirai.load(
+    name,
+    task="classification",
+    classes=["cat", "dog"],
+    templates=["a photo of a {}."],
+)
+out = model(images=[image])  # cls:logits, cls:probs, cls:label
+```
+
+1. `classes` is required: these models have no classes of their own. `{}` in a template is the place of the class. With several templates, the embedding of a class is the normalized mean of theirs.
+2. Without `templates`, the name of the class alone is the text. A template often changes the score, so name the templates with a result.
+3. CLIP gives a softmax over the classes. SigLIP was trained with a separate sigmoid for each text, and keeps it, so its probabilities do not sum to 1. An evaluation on a protocol with `ece` or `brier`, which need such a sum, is refused for it.
+
+On the command line, the classes of the protocol are the texts. `--template` may be repeated, and `--classes` is a file with another text for some classes:
+
+```bash
+tysirai evaluate openai/clip-vit-base-patch32@3d74acf9a28c67741b2f4f2ea7635f0aaf6f0268 \
+    --task classification --protocol PROTOCOL --template "a photo of a {}." --classes texts.yaml
+```
+
+```yaml
+# texts.yaml: the class of the protocol, and its text
+crane bird: crane, a large bird
+```
+
+The classes and the templates are part of the graph, so other texts give another run.
+
 ## 2. Open a dataset
 
 ```python
@@ -134,6 +164,6 @@ The datasets `ylecun/mnist`, `openai/gsm8k` (both subsets) and `scikit-learn/iri
 
 1. An image model whose only weights are one `pytorch_model.bin` loads too. This is a pickle file, which can hold code: it is scanned and read without running it. Refused are a file that does not pass, a file above 4 GiB, and weights in several pickle files. A vision-language model needs `safetensors`.
 2. A model or a dataset that needs the code of its repository is refused, and so is a quantized model and a folder with an adapter.
-3. Detection and segmentation models do not load by name. CLIP and SigLIP give embeddings only (Section 1.1), and the variant of SigLIP 2 for images of any size (`naflex`) is not supported.
+3. Detection and segmentation models do not load by name. The variant of SigLIP 2 for images of any size (`naflex`) is not supported.
 4. Most models of `timm` do not give the names of their classes, so they are evaluated with `--classes same-order` or a file.
 5. A vision-language model is saved without its weights only (`full=True` is refused).

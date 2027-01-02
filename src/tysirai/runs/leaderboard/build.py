@@ -232,7 +232,8 @@ def _copies_outside(folder: Path) -> bool:
         nodes = load_document(folder / CONFIG_NAME).nodes.values()
     except SchemaError:
         return False
-    return any(n.type.startswith("cls.LibraryClassifier@") for n in nodes)
+    kinds = ("cls.LibraryClassifier@", "cls.LibraryZeroShot@")
+    return any(n.type.startswith(kinds) for n in nodes)
 
 
 _INPUTS = {

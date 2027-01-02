@@ -1074,7 +1074,16 @@ def evaluate_command(
             metavar="FILE.yaml|same-order",
             help="For a model of another library: a file with the class of the model (its name or "
             "number) for each class of the protocol whose name differs, or same-order for a model "
-            "without names whose classes have the order of the protocol.",
+            "without names whose classes have the order of the protocol. For a zero-shot model "
+            "(CLIP, SigLIP): a file with the text of each class, by default its name.",
+        ),
+    ] = None,
+    template: Annotated[
+        list[str] | None,
+        typer.Option(
+            help="For a zero-shot model: the text around the name of a class, with {} in its "
+            "place, e.g. 'a photo of a {}.'. Repeat it for the mean of several (default: the "
+            "name alone)."
         ),
     ] = None,
 ) -> None:
@@ -1094,7 +1103,7 @@ def evaluate_command(
                     name, one, device=device, batch_size=batch_size, limit=limit,
                     trust_code=trust_code, datasets=names, overrides=overrides or None,
                     allow_withdrawn=allow_withdrawn, backend=backend, task=task, classes=given,
-                    corruptions=corruptions,
+                    corruptions=corruptions, templates=template or None,
                 )
             ]  # fmt: skip
             _print_checks(checks, as_json)
@@ -1105,7 +1114,7 @@ def evaluate_command(
                 datasets=names, overrides=overrides or None, shard=part,
                 allow_withdrawn=allow_withdrawn, samples=samples, backend=backend, task=task,
                 corruptions=corruptions,
-                classes=given,
+                classes=given, templates=template or None,
             )
             for one in targets
         ]  # fmt: skip
