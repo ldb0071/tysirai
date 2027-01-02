@@ -478,11 +478,75 @@ function tickStep(max) {
   return [1, 2, 5, 10].find((s) => max / s <= 5) || 20;
 }
 
+/** Round values from `low` to `high`, about five; no fractions between whole numbers. */
+function roundTicks(low, high, whole) {
+  const rough = (high - low) / 5;
+  const ten = 10 ** Math.floor(Math.log10(rough));
+  const step = Math.max([1, 2, 5, 10].find((m) => m * ten >= rough) * ten, whole ? 1 : 0);
+  const first = Math.ceil(low / step);
+  const count = Math.floor(high / step) - first + 1;
+  return Array.from({ length: Math.max(0, count) }, (_, i) => Number(((first + i) * step).toPrecision(12)));
+}
+
+/** An axis over the values, with some space at its ends: `lo` and `hi`, the ticks, and `at`, the
+ * place of a value (0 to 1). `log`: each step multiplies, for sizes from 2 to 33,000 million; an
+ * axis with a zero stays linear. */
+function axis(values, log = false) {
+  const logs = log && Math.min(...values) > 0;
+  const on = logs ? Math.log10 : (v) => v;
+  const back = logs ? (v) => 10 ** v : (v) => v;
+  const [low, high] = [on(Math.min(...values)), on(Math.max(...values))];
+  const pad = (high - low || Math.abs(high) || 1) * 0.08;
+  const start = !logs && low >= 0 ? Math.max(0, low - pad) : low - pad;
+  const end = high + pad;
+  const [lo, hi] = [back(start), back(end)];
+  let ticks = [];
+  if (logs) {
+    const steps = end - start < 2.5 ? [1, 2, 5] : [1];
+    for (let k = Math.floor(start); k <= Math.ceil(end); k++) {
+      ticks.push(...steps.map((m) => Number((m * 10 ** k).toPrecision(12))));
+    }
+    ticks = ticks.filter((v) => v >= lo && v <= hi);
+  }
+  if (ticks.length < 2) ticks = roundTicks(lo, hi, values.every(Number.isInteger));
+  return { lo, hi, ticks, logs, at: (v) => (on(v) - start) / (end - start) };
+}
+
+/** A tick as text: 10,000 and not 10000; a year has no comma (`plain`). */
+function tickText(value, plain = false) {
+  return plain ? String(value) : value.toLocaleString("en-US", { maximumFractionDigits: 6 });
+}
+
+/** The side of each point (`x`, `y`, the `width` of its name) where the name covers no other
+ * name or point and stays in the box; null where there is none. The first points choose first. */
+function labelSides(points, box) {
+  const taken = points.map((p) => ({ x0: p.x - 6, x1: p.x + 6, y0: p.y - 6, y1: p.y + 6 }));
+  const sides = {
+    right: (p) => [p.x + 10, p.y], left: (p) => [p.x - 10 - p.width, p.y],
+    above: (p) => [p.x - p.width / 2, p.y - 14], below: (p) => [p.x - p.width / 2, p.y + 14],
+  };
+  return points.map((p) => {
+    for (const [side, place] of Object.entries(sides)) {
+      const [x, y] = place(p);
+      const own = { x0: x, x1: x + p.width, y0: y - 6, y1: y + 6 };
+      const free = own.x0 >= box.left && own.x1 <= box.right && own.y0 >= box.top
+        && own.y1 <= box.bottom && taken.every(
+        (t) => own.x1 <= t.x0 || own.x0 >= t.x1 || own.y1 <= t.y0 || own.y0 >= t.y1);
+      if (free) {
+        taken.push(own);
+        return side;
+      }
+    }
+    return null;
+  });
+}
+
+/** What the plot can show on its x axis: the field, its unit, and whether the scale is a log. */
 const X_AXES = {
-  "Parameters (M)": ["parameters", 1e6],
-  GFLOPs: ["flops", 1e9],
-  "Size (MB)": ["weights_bytes", 2 ** 20],
-  Year: ["year", 1],
+  "Parameters (M)": ["parameters", 1e6, true],
+  GFLOPs: ["flops", 1e9, true],
+  "Size (MB)": ["weights_bytes", 2 ** 20, true],
+  Year: ["year", 1, false],
 };
 
 function yAxes(rows) {
@@ -612,7 +676,7 @@ const Board = {
   space, LIVE, ALL, X_AXES, AGE_GROUPS, ASCENDING, editions, revision, fileUrl,
   revisionUrl, refsUrl, parseJsonl, groupOrder, datasetOrder, ciHeader, types, typeTitle,
   families, regimes, filterRows, table, datasetTable, groupings, groupTable,
-  errorCurves, curveTable, tickStep, yAxes, points, summary, datasetCards, cardUrl, datasetLinks,
+  errorCurves, curveTable, tickStep, axis, tickText, labelSides, typeOf, yAxes, points, summary, datasetCards, cardUrl, datasetLinks,
   datasetsTable, protocolRefs, asShown, readByTable, hardestTable, sampleTable, errorsTable, confusionTable,
 };
 

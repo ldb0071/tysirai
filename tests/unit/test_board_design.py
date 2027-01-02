@@ -1,4 +1,4 @@
-"""How the board pages show their values: the table and the notes."""
+"""How the board pages show their values: the table, the chart of the Analysis tab, the notes."""
 
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ const first = ["Rank", "Group", "Model", "Accuracy", "95% CI", "Type"];
 assert.deepStrictEqual(t.headers.slice(0, 6), first);
 assert.deepStrictEqual([t.ties, t.score], ["Group", "Accuracy"]);
 // the bar of a score starts at 0 and ends at 100%, so its length is the score
+const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} is not ${b}`);
 const bars = t.rows.map((r) => r[3].bar);
 assert.deepStrictEqual(bars[0], { low: 0.8, high: 1, at: 0.9 });
 assert.deepStrictEqual(bars[2], { low: 0.5, high: 0.5, at: 0.5 });  // no interval
@@ -44,6 +45,26 @@ delete globalThis.SPACE.lowerIsBetter;
 const plain = B.table({ averaged: ["X"] }, [{ ...row(1, 0.9), rank_group: undefined }], false);
 assert.strictEqual(plain.ties, null);  // a board without statistics has no groups
 
+const a = B.axis([2, 33000], true);  // four orders of magnitude: a tick for each
+assert.deepStrictEqual(a.ticks, [1, 10, 100, 1000, 10000]);
+assert.ok(a.at(2) > 0 && a.at(33000) < 1);
+near(a.at(1000) - a.at(100), a.at(100) - a.at(10));
+assert.deepStrictEqual(B.axis([20, 400], true).ticks, [20, 50, 100, 200, 500]);
+assert.ok(B.axis([86, 90], true).ticks.length >= 2);  // a short range has ticks too
+assert.deepStrictEqual(B.axis([2017, 2019]).ticks, [2017, 2018, 2019]);  // no half years
+assert.ok(B.axis([0, 33000]).lo >= 0);  // no negative size
+assert.ok(B.axis([0, 5], true).ticks.every(Number.isFinite));  // zero has no logarithm
+assert.ok(B.axis([7]).ticks.length >= 1);
+assert.deepStrictEqual([0.5, 20, 10000].map((v) => B.tickText(v)), ["0.5", "20", "10,000"]);
+assert.strictEqual(B.tickText(2019, true), "2019");  // a year
+
+// names: beside the point, on a free side, or none
+const at = (x, y) => ({ x, y, width: 50 });
+const box = { left: 0, right: 200, top: 0, bottom: 100 };
+assert.deepStrictEqual(B.labelSides([at(20, 50)], box), ["right"]);
+assert.deepStrictEqual(B.labelSides([at(180, 50)], box), ["left"]);
+const crowd = B.labelSides(Array.from({ length: 9 }, (_, i) => at(100 + i, 50)), box);
+assert.ok(crowd.includes("right") && crowd.includes("left") && crowd.includes(null));
 console.log("ok");
 """
 
@@ -97,6 +118,11 @@ const sort = (name) => table().children[0].children[0].children
   assert.deepStrictEqual(classes(), ["leaders", "leaders", "next-group", "next-group"]);
   const [dagger, double] = notes;
   assert.deepStrictEqual([dagger.hidden, double.hidden], [false, true]);  // only the marks in use
+  const [svg] = els.plot.children.filter((c) => c.tag === "svg");
+  const names = svg.children.filter((c) => /^label/.test(c.class));
+  assert.strictEqual(svg.children.filter((c) => /^dot /.test(c.class)).length, 4);
+  assert.strictEqual(names.length, 4);  // every name is there: a hidden one is shown on its point
+  assert.ok(svg.children.some((c) => /log scale/.test(c.textContent)));
   console.log("ok");
 })().catch((e) => { console.error(e); process.exit(1); });
 """
@@ -113,7 +139,7 @@ def _node(tmp_path: Path, script: str, *args: Path) -> None:
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed")
-def test_the_table(tmp_path: Path) -> None:
+def test_the_table_and_the_axes(tmp_path: Path) -> None:
     _node(tmp_path, DATA, COMMON / "board.js")
 
 

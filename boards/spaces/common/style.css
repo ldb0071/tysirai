@@ -113,7 +113,7 @@ td.name { background: var(--bg); }
 .type-other { --type: var(--muted); }
 .chip { display: inline-flex; align-items: center; gap: 6px; padding: 1px 9px 1px 7px; border-radius: 99px; font-size: 13px; background: color-mix(in srgb, var(--type) 12%, var(--bg)); }
 .chip::before { content: ""; width: 8px; height: 8px; border-radius: 2px; background: var(--type); }
-
+.type-key { display: flex; flex-wrap: wrap; gap: 8px; margin: 4px 0; }
 
 [data-mark] { color: var(--muted); font-size: 14px; }
 
@@ -135,7 +135,11 @@ td.name { background: var(--bg); }
 #plot .grid, #curves-plot .grid { stroke: var(--line); }
 #plot .tick, #plot .label, #curves-plot .tick { fill: var(--muted); font-size: 11px; }
 #plot .axis, #curves-plot .axis { fill: var(--fg); font-size: 13px; }
-#plot .dot { fill: var(--accent); fill-opacity: 0.85; }
+#plot .dot { fill: var(--type); fill-opacity: 0.9; stroke: var(--bg); stroke-width: 1.5; }
+#plot .label { paint-order: stroke; stroke: var(--bg); stroke-width: 3px; pointer-events: none; }
+#plot .label-hidden { visibility: hidden; }
+#plot .dot:hover { fill-opacity: 1; r: 8px; }
+#plot .dot:hover + .label { visibility: visible; fill: var(--fg); font-weight: 600; font-size: 13px; }
 th:has(a.card-link) button.sort { width: auto; padding-right: 2px; }
 th a.card-link { padding-right: 10px; font-weight: normal; text-decoration: none; }
 #dataset-card { align-self: center; }

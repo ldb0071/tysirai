@@ -212,7 +212,7 @@ function drawCurves(dataset) {
   const curves = B.errorCurves(state.rows, shown(), dataset);
   body.hidden = !curves.length;
   if (!curves.length) return;
-  const W = 980, H = 400, L = 60, R = 20, T = 20, Bm = 50;
+  const W = chartWidth(), H = 400, L = 60, R = 20, T = 20, Bm = 50;
   const { svg, add } = drawing("Error against the share of the samples answered", W, H);
   const max = Math.max(...curves.flatMap((c) => c.points.map((p) => p.y)));
   const step = B.tickStep(max);
@@ -304,6 +304,11 @@ function drawDatasets() {
   drawTable($("datasets-table"), data);
 }
 
+/** The width of a chart: that of the window, up to 980, so its text has the same size on a phone. */
+function chartWidth() {
+  return Math.min(980, Math.max(300, (globalThis.innerWidth || 1028) - 48));
+}
+
 /** An empty SVG drawing with a name, and a function that adds an element to it. */
 function drawing(label, width, height) {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -320,41 +325,52 @@ function drawing(label, width, height) {
   return { svg, add };
 }
 
-/** A scatter plot in SVG, with a label per point. */
+/** A scatter plot in SVG. A point has its name beside it where there is room; the name of any
+ * other point is shown when the pointer is on it. */
 function drawPlot() {
   if (!state.board) return;  // no board loaded: the controls change nothing
   const x = $("x-axis").value;
   const y = $("y-axis").value;
   const pts = B.points(shown(), x, y);
-  const W = 980, H = 440, L = 60, R = 170, T = 20, Bm = 50;
+  const W = chartWidth(), H = 440, L = 60, R = 20, T = 20, Bm = 50;
   const { svg, add } = drawing(`${y} against ${x}`, W, H);
   if (!pts.length) {
     $("plot").replaceChildren(el("p", {}, "No model has this value."));
     return;
   }
-  const xs = pts.map((p) => p.x);
-  const ys = pts.map((p) => p.y);
-  const pad = (lo, hi) => (hi - lo || Math.abs(hi) || 1) * 0.08;
-  const [x0, x1] = [Math.min(...xs) - pad(Math.min(...xs), Math.max(...xs)), Math.max(...xs) + pad(Math.min(...xs), Math.max(...xs))];
-  const [y0, y1] = [Math.min(...ys) - pad(Math.min(...ys), Math.max(...ys)), Math.max(...ys) + pad(Math.min(...ys), Math.max(...ys))];
-  const sx = (v) => L + ((v - x0) / (x1 - x0)) * (W - L - R);
-  const sy = (v) => H - Bm - ((v - y0) / (y1 - y0)) * (H - T - Bm);
-  for (let i = 0; i <= 5; i++) {
-    const vx = x0 + ((x1 - x0) * i) / 5;
-    const vy = y0 + ((y1 - y0) * i) / 5;
-    add("line", { x1: sx(vx), x2: sx(vx), y1: T, y2: H - Bm, class: "grid" });
-    add("line", { x1: L, x2: W - R, y1: sy(vy), y2: sy(vy), class: "grid" });
-    add("text", { x: sx(vx), y: H - Bm + 18, class: "tick", "text-anchor": "middle" }, x === "Year" ? vx.toFixed(0) : vx.toFixed(1));
-    add("text", { x: L - 8, y: sy(vy) + 4, class: "tick", "text-anchor": "end" }, vy.toFixed(1));
+  const across = B.axis(pts.map((p) => p.x), B.X_AXES[x][2]);
+  const up = B.axis(pts.map((p) => p.y));
+  const sx = (v) => L + across.at(v) * (W - L - R);
+  const sy = (v) => H - Bm - up.at(v) * (H - T - Bm);
+  for (const v of across.ticks) {
+    add("line", { x1: sx(v), x2: sx(v), y1: T, y2: H - Bm, class: "grid" });
+    add("text", { x: sx(v), y: H - Bm + 18, class: "tick", "text-anchor": "middle" }, B.tickText(v, x === "Year"));
   }
-  add("text", { x: (L + W - R) / 2, y: H - 10, class: "axis", "text-anchor": "middle" }, x);
+  for (const v of up.ticks) {
+    add("line", { x1: L, x2: W - R, y1: sy(v), y2: sy(v), class: "grid" });
+    add("text", { x: L - 8, y: sy(v) + 4, class: "tick", "text-anchor": "end" }, B.tickText(v));
+  }
+  add("text", { x: (L + W - R) / 2, y: H - 10, class: "axis", "text-anchor": "middle" }, across.logs ? `${x}, log scale` : x);
   add("text", { x: 16, y: (T + H - Bm) / 2, class: "axis", "text-anchor": "middle", transform: `rotate(-90 16 ${(T + H - Bm) / 2})` }, `${y}${B.space().yUnit === undefined ? " (%)" : B.space().yUnit}`);
-  for (const p of pts) {
-    const dot = add("circle", { cx: sx(p.x), cy: sy(p.y), r: 6, class: "dot" });
+  const typed = new Map(shown().map((r) => [r.model.split("/").pop(), B.typeOf(r)]));
+  const places = pts.map((p) => ({ x: sx(p.x), y: sy(p.y), width: 6.2 * p.model.length }));
+  const sides = B.labelSides(places, { left: L, right: W - R, top: T, bottom: H - Bm });
+  pts.forEach((p, i) => {
+    const { x: cx, y: cy } = places[i];
+    const dot = add("circle", { cx, cy, r: 6, class: `dot ${typeClass(typed.get(p.model))}` });
     dot.appendChild(document.createElementNS("http://www.w3.org/2000/svg", "title")).textContent = `${p.model}: ${p.y} (${x} ${p.x})`;
-    add("text", { x: sx(p.x) + 9, y: sy(p.y) + 4, class: "label" }, p.model);
-  }
-  $("plot").replaceChildren(svg);
+    // next to its point in the drawing: the style shows a hidden name while the pointer is on it
+    const left = sides[i] === "left" || (!sides[i] && cx > (L + W - R) / 2);
+    const middle = sides[i] === "above" || sides[i] === "below";
+    add("text", {
+      x: cx + (middle ? 0 : left ? -10 : 10), y: cy + 4 + ({ above: -14, below: 14 }[sides[i]] || 0),
+      "text-anchor": middle ? "middle" : left ? "end" : "start", class: sides[i] ? "label" : "label label-hidden",
+    }, p.model);
+  });
+  const present = B.types(shown());
+  const key = el("p", { class: "type-key" });
+  for (const t of present) key.appendChild(el("span", { class: `chip ${typeClass(t)}` }, B.typeTitle(t)));
+  $("plot").replaceChildren(...(present.length > 1 ? [key] : []), svg);
 }
 
 function setYAxes() {
@@ -566,6 +582,14 @@ async function start() {
       tab.scrollIntoView({ block: "nearest", inline: "nearest" });  // the row of tabs scrolls on a phone
     });
   }
+  // a phone that is turned, or another size of the window: the charts are drawn again
+  let width = chartWidth();
+  globalThis.addEventListener?.("resize", () => {
+    if (width === chartWidth() || !state.board) return;
+    width = chartWidth();
+    drawPlot();
+    drawDataset();
+  });
   await loadEditions();
 }
 
