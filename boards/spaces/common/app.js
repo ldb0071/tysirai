@@ -40,12 +40,42 @@ function el(tag, attrs = {}, text = "") {
   return node;
 }
 
-function cellNode(cell, header) {
-  const td = el("td");
-  if (cell.value !== undefined && cell.value !== null) td.className = "num";
+/** The columns with the name of a row: they stay in view when a table scrolls sideways. */
+const NAMES = ["Model", "Test set"];
+
+/** The classes of a column: numbers to the right, the name, the score that ranks the board. */
+function columnClass(data, i, numeric) {
+  const header = data.headers[i];
+  return [
+    numeric ? "num" : "", NAMES.includes(header) ? "name" : "", header === data.score ? "score" : "",
+  ].filter(Boolean).join(" ");
+}
+
+/** The bar of a score: full up to the low end of its interval, lighter up to the high end, and a
+ * line at the score. The numbers are next to it as text. */
+function barNode({ low, high, at }) {
+  const percent = (v) => `${(100 * v).toFixed(2)}%`;
+  const bar = el("span", { class: "bar", "aria-hidden": "true" });
+  bar.appendChild(el("span", { class: "bar-high", style: `width: ${percent(high)}` }));
+  bar.appendChild(el("span", { class: "bar-low", style: `width: ${percent(low)}` }));
+  bar.appendChild(el("span", { class: "bar-at", style: `left: ${percent(at)}` }));
+  return bar;
+}
+
+/** The colors of the model types (style.css); any other type is grey, with its name. */
+const TYPE_COLORS = ["specialized", "vlm", "foundation"];
+const typeClass = (type) => `type-${TYPE_COLORS.includes(type) ? type : "other"}`;
+
+function cellNode(cell, header, name) {
+  const td = el("td", name ? { class: name } : {});
   if (cell.href) {
     const a = el("a", { href: cell.href, target: "_blank", rel: "noopener" }, cell.text);
     td.appendChild(a);
+  } else if (cell.type) {
+    td.appendChild(el("span", { class: `chip ${typeClass(cell.type)}` }, cell.text));
+  } else if (cell.bar) {
+    td.appendChild(barNode(cell.bar));
+    td.appendChild(el("span", {}, cell.text));
   } else {
     td.textContent = cell.text;
   }
@@ -79,8 +109,10 @@ function drawTable(container, data) {
   const table = el("table");
   const head = el("tr");
   const active = sort && sort.container === container.id ? sort.header : null;
-  for (const h of data.headers) {
-    const th = el("th", { scope: "col" });
+  const numeric = (i) => data.rows.some((r) => r[i].value !== undefined && r[i].value !== null);
+  data.headers.forEach((h, at) => {
+    const name = columnClass(data, at, numeric(at));
+    const th = el("th", { scope: "col", ...(name ? { class: name } : {}) });
     if (h === active) {
       // Ranks (low to high) and text (A to Z) sort ascending first; other numbers descending.
       const column = data.headers.indexOf(h);
@@ -106,13 +138,23 @@ function drawTable(container, data) {
       }, "↗"));
     }
     head.appendChild(th);
-  }
+  });
   table.appendChild(el("thead")).appendChild(head);
   const body = table.appendChild(el("tbody"));
-  for (const r of rows) {
+  // the groups of models without a significant difference, while the rows are in the order of the rank
+  const ties = data.ties && (!active || active === "Rank" || active === data.ties)
+    ? data.headers.indexOf(data.ties) : -1;
+  rows.forEach((r, n) => {
     const tr = body.appendChild(el("tr"));
-    r.forEach((cell, i) => tr.appendChild(cellNode(cell, data.headers[i])));
-  }
+    if (ties >= 0) {
+      if (r[ties].value === 1) tr.setAttribute("class", "leaders");
+      else if (n && r[ties].text !== rows[n - 1][ties].text) tr.setAttribute("class", "next-group");
+    }
+    r.forEach((cell, i) => {
+      const number = cell.value !== undefined && cell.value !== null;
+      tr.appendChild(cellNode(cell, data.headers[i], columnClass(data, i, number)));
+    });
+  });
   container.replaceChildren(table);
 }
 

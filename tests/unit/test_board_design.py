@@ -1,4 +1,4 @@
-"""How the board pages start, and the notes below the table."""
+"""How the board pages show their values: the table and the notes."""
 
 from __future__ import annotations
 
@@ -13,6 +13,39 @@ SPACES = Path(__file__).parents[2] / "boards" / "spaces"
 COMMON = SPACES / "common"
 NODE = shutil.which("node")
 PAGES = sorted(p.parent.name for p in SPACES.glob("*/index.html"))
+
+DATA = r"""
+const assert = require("assert");
+globalThis.SPACE = { metric: "accuracy", primaryTitle: "Accuracy", averageColumns: [] };
+const B = require(process.argv[2]);
+const board = { averaged: ["X"], statistics: { confidence: 0.95 } };
+const row = (i, primary, ci) => ({
+  rank: i, rank_group: i, model: `lab/m${i}`, type: "vlm", primary, ci, average: {}, groups: {},
+  datasets: { X: {} },
+});
+const three = [row(1, 0.9, [0.8, 1]), row(2, 0.6, [0.5, 0.7]), row(3, 0.5, null)];
+const t = B.table(board, three, false);
+// the score is next to the name, so a phone shows both
+const first = ["Rank", "Group", "Model", "Accuracy", "95% CI", "Type"];
+assert.deepStrictEqual(t.headers.slice(0, 6), first);
+assert.deepStrictEqual([t.ties, t.score], ["Group", "Accuracy"]);
+// the bar of a score starts at 0 and ends at 100%, so its length is the score
+const bars = t.rows.map((r) => r[3].bar);
+assert.deepStrictEqual(bars[0], { low: 0.8, high: 1, at: 0.9 });
+assert.deepStrictEqual(bars[2], { low: 0.5, high: 0.5, at: 0.5 });  // no interval
+assert.deepStrictEqual(t.rows[0][4], { text: "80.00 to 100.00", value: 80 });
+// an error in years has no 100%: the longest bar is the highest value of the board
+globalThis.SPACE.percent = false;
+globalThis.SPACE.lowerIsBetter = true;
+const years = B.table(board, [row(1, 4, [3, 5]), row(2, 8, [6, 10])], false);
+assert.deepStrictEqual(years.rows.map((r) => r[3].bar.at), [0.4, 0.8]);
+delete globalThis.SPACE.percent;
+delete globalThis.SPACE.lowerIsBetter;
+const plain = B.table({ averaged: ["X"] }, [{ ...row(1, 0.9), rank_group: undefined }], false);
+assert.strictEqual(plain.ties, null);  // a board without statistics has no groups
+
+console.log("ok");
+"""
 
 PAGE = r"""
 const assert = require("assert");
@@ -49,9 +82,19 @@ globalThis.fetch = async (url) => {
   return { ok: true, json: async () => body, text: async () => lines };
 };
 const { start } = require(process.argv[4]);
+const table = () => els["board-table"].children[0];
+const classes = () => table().children[1].children.map((tr) => tr.class || "");
+const sort = (name) => table().children[0].children[0].children
+  .map((th) => th.children[0]).find((b) => b.textContent === name).onclick();
 (async () => {
   await start();
   assert.strictEqual(els.status.textContent, "");
+  // the first group, which holds no significant difference, and a line before each other group
+  assert.deepStrictEqual(classes(), ["leaders", "leaders", "next-group", "next-group"]);
+  sort("Model");
+  assert.deepStrictEqual(classes(), ["", "", "", ""]);  // another order has no groups
+  sort("Rank");
+  assert.deepStrictEqual(classes(), ["leaders", "leaders", "next-group", "next-group"]);
   const [dagger, double] = notes;
   assert.deepStrictEqual([dagger.hidden, double.hidden], [false, true]);  // only the marks in use
   console.log("ok");
@@ -70,7 +113,12 @@ def _node(tmp_path: Path, script: str, *args: Path) -> None:
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed")
-def test_the_page_shows_the_notes_in_use(tmp_path: Path) -> None:
+def test_the_table(tmp_path: Path) -> None:
+    _node(tmp_path, DATA, COMMON / "board.js")
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_the_page_marks_the_groups_and_shows_the_notes_in_use(tmp_path: Path) -> None:
     _node(tmp_path, PAGE, COMMON / "board.js", SPACES / "brain" / "config.js", COMMON / "app.js")
 
 

@@ -312,8 +312,21 @@ function ciCell(row) {
   return { text: `${low.toFixed(2)} to ${high.toFixed(2)}`, value: low };
 }
 
+/** The bar of a score: where the score (`at`) and the ends of its interval are, from 0 to 1. The
+ * bar starts at zero, so its length is the score; it is full at 100%, or, for a value without a
+ * percent such as an error in years, at the highest value of the rows. */
+function barOf(row, rows) {
+  if (row.primary === null || row.primary === undefined) return undefined;
+  const ends = (r) => (Array.isArray(r.ci) ? [...r.ci, r.primary] : [r.primary]);
+  const top = space().percent === false ? Math.max(...rows.flatMap(ends)) : 1;
+  const part = (v) => Math.min(1, Math.max(0, v / (top || 1)));
+  const [low, high] = Array.isArray(row.ci) ? row.ci : [row.primary, row.primary];
+  return { low: part(low), high: part(high), at: part(row.primary) };
+}
+
 /** The leaderboard: headers and rows of cells ({text, href?, value?}); fractions in percent.
- * Boards with statistics (board-results/2) add the rank group and the interval of the average. */
+ * Boards with statistics (board-results/2) add the rank group and the interval of the average.
+ * `score` names the column that ranks the board, `ties` the one of the groups (null: none). */
 function table(board, rows, everyDataset) {
   const groups = groupOrder(rows);
   const datasets = everyDataset ? datasetOrder(board, rows) : [];
@@ -325,8 +338,8 @@ function table(board, rows, everyDataset) {
   const { metric, primaryTitle, averageColumns, showInput } = space();
   const sized = showInput && rows.some((r) => r.input);
   const headers = [
-    "Rank", ...(ci ? ["Group"] : []), "Model", ...(typed ? ["Type"] : []),
-    ...(sized ? ["Input"] : []), primaryTitle, ...(ci ? [ci] : []),
+    "Rank", ...(ci ? ["Group"] : []), "Model", primaryTitle, ...(ci ? [ci] : []),
+    ...(typed ? ["Type"] : []), ...(sized ? ["Input"] : []),
     ...groups.map(groupTitle), ...datasets,
     ...averageColumns.map((c) => c.title), "Parameters (M)", "GFLOPs", "Size (MB)", "Year",
     "Paper", "License", ...(trained ? ["Training data"] : []),
@@ -339,10 +352,10 @@ function table(board, rows, everyDataset) {
       rankCell(r),
       ...(ci ? [{ text: group === null ? "" : String(group), value: group ?? undefined }] : []),
       modelCell(r),
-      ...(typed ? [{ text: typeTitle(typeOf(r)) }] : []),
-      ...(sized ? [inputCell(r)] : []),
-      num(asShown(r.primary)),
+      { ...num(asShown(r.primary)), bar: barOf(r, rows) },
       ...(ci ? [ciCell(r)] : []),
+      ...(typed ? [{ text: typeTitle(typeOf(r)), type: typeOf(r) }] : []),
+      ...(sized ? [inputCell(r)] : []),
       ...groups.map((g) => num(asShown((r.groups[g] || {})[metric]))),
       ...datasets.map((d) => num(asShown(r.datasets[d][metric]))),
       ...averageColumns.map((c) => num(asShown(r.average[c.key], percentOf(c)))),
@@ -357,7 +370,9 @@ function table(board, rows, everyDataset) {
       ...(made ? [madeWithCell(r)] : []),
     ];
   });
-  return { headers, rows: cells, links: datasetLinks(board) };
+  return {
+    headers, rows: cells, links: datasetLinks(board), score: primaryTitle, ties: ci ? "Group" : null,
+  };
 }
 
 /** The models ranked on one dataset (lowest first for an error, `lowerIsBetter`). */
@@ -497,7 +512,9 @@ function protocolRefs(board) {
 function summary(board, rows, edition) {
   const where = edition === LIVE ? "live board" : `snapshot ${edition}`;
   const groups = ciHeader(board, rows)
-    ? " Rows in one group do not differ significantly from the first row of the group (paired bootstrap)."
+    ? " Rows in one group do not differ significantly from the first row of the group (paired bootstrap): "
+      + "a line separates the groups, and the first one is in blue. "
+      + "The light end of a bar is the interval of the score."
     : "";
   return (
     `${rows.length} models on ${protocolRefs(board).join(", ")}, ranked by ` +
