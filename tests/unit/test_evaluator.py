@@ -31,6 +31,7 @@ from tysirai.core.types import Port, Tensor, Text
 from tysirai.eval import evaluator
 from tysirai.eval.evaluator import EvaluationError, evaluate, model_identity
 from tysirai.eval.protocol import Protocol, ProtocolError
+from tysirai.hosts.base import HostError
 from tysirai.hosts.integrity import sha256_file
 from tysirai.models.cards import TrainingData
 from tysirai.runs.store import RunError, RunStore, check_run, merge_runs
@@ -1573,6 +1574,97 @@ def test_a_trained_folder_is_checked_by_its_training_record(env: dict[str, Any])
     trained_on("a")  # the whole scored split
     with pytest.raises(EvaluationError, match="split a is the training data of the model"):
         run(env, store=RunStore(env["tmp"] / "s3"))
+
+
+def test_a_published_model_is_checked_by_the_record_of_its_repository(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1181: `training.json` beside the versions, as `scripts/training_cards.py` writes it."""
+    note: dict[str, Any] = {}
+    asked: list[str] = []
+    failure: list[Exception] = []
+    stores: list[Path] = []
+
+    class Host:
+        name = "hub"
+
+        def read_note(self, repo: str, rel: str) -> bytes | None:
+            asked.append(f"{repo}/{rel}")
+            if failure:
+                raise failure[0]
+            return json.dumps(note).encode() if note else None
+
+    monkeypatch.setattr("tysirai.hosts.resolver.open_hosts", lambda: [Host()])
+    model = env["model"]
+    model.loaded_from = "lab/Toy@v2"
+    model.provenance = {"name": "lab/Toy@v2", "host": "hub", "revision": "r", "files": {}}
+    model.card = model_card("lab/Web@v1")
+
+    def leaks() -> dict[str, Any]:
+        model.training_record = None  # a model loaded again, and no stored run
+        stores.append(env["tmp"] / f"s{len(stores)}")
+        return run(env, store=RunStore(stores[-1])).record["leak_check"]
+
+    def checked(train: str, val: str | None = None, **changed: Any) -> dict[str, Any]:
+        def split(name: str) -> list[dict[str, Any]]:
+            return [{"dataset": "lab/Toy-STR@v1", "split": name, "ids": None}]
+
+        data = {"train": split(train), "val": split(val) if val else []}
+        recipe = {"recipe": "probe/1", "data": data, "select": "accuracy"} | changed
+        note.update(schema="training-record/1", model="lab/Toy", version="v2", recipe=recipe)
+        return leaks()
+
+    plain = leaks()  # no record: as the card says
+    assert plain["A"]["status"] == "unknown" and asked == ["lab/Toy/training.json"]
+    assert checked("train") == plain  # the card names the data of the encoder
+    found = checked("train", val="a")
+    assert found["A"]["status"] == "selected" and found["B"] == plain["B"]
+    assert "selected on split a" in found["A"]["reasons"][0]
+    training = {"recipe": "recipe/1", "select": None}
+    assert checked("train", val="a", **training) == plain  # it chose nothing
+    del note["recipe"]["select"]  # the record has the recipe as it is in its file
+    model.card = None
+    assert leaks()["A"] == {"status": "checked"}  # `init` is scratch by default
+    note["recipe"]["recipe"] = "probe/1"  # `select` has a default: `C` was chosen on split a
+    assert leaks()["A"]["status"] == "selected"
+    model.card = SimpleNamespace(lineage=SimpleNamespace(training_data=[]))
+    said: list[str] = []
+    local = PermissionError(13, "Permission denied", "/home/someone/.cache/note")
+    for error, why in ((HostError("the host is busy"), "host is busy"), (local, "PermissionError")):
+        failure[:] = [error]
+        model.training_record = None
+        made = run(env, store=RunStore(env["tmp"] / f"f{len(asked)}"), progress=said.append)
+        found = made.record["leak_check"]["A"]
+        assert found["status"] == "unknown" and why in found["reasons"][0]
+        assert sum(why in line for line in said) == 2  # one line per dataset
+        assert "someone" not in json.dumps(made.record)  # no local path in a published run
+    failure.clear()
+    model.card = model_card("lab/Web@v1")
+    with pytest.raises(EvaluationError, match="split a is the training data of the model"):
+        checked("a")
+    note["version"] = "v1"  # the record of another version
+    assert leaks() == plain
+    note.update(version="v2", recipe={})
+    assert "not complete" in leaks()["A"]["reasons"][0]
+    training = {"recipe": {"data": {"train": [{"dataset": "lab/Toy-STR@v1", "split": "a"}]}}}
+    note.update(model="LAB/toy", **training)  # the Hub ignores the case of a name
+    with pytest.raises(EvaluationError, match="split a is the training data of the model"):
+        leaks()
+
+    folder = env["tmp"] / "copy"  # a local copy of the repository, with its card and the record
+    folder.mkdir()
+    (folder / "training.json").write_text(json.dumps(note), encoding="utf-8")
+    model.loaded_from = "file://" + folder.as_posix()
+    used = model.card.lineage
+    model.card = SimpleNamespace(name="lab/Toy", version="v2", lineage=used)
+    with pytest.raises(EvaluationError, match="split a is the training data of the model"):
+        leaks()
+    model.card = SimpleNamespace(name="lab/Toy", version="v1", lineage=used)
+    assert leaks() == plain
+    for damaged in ("{", '{"data": [{}]}'):
+        (folder / "training.json").write_text(damaged, encoding="utf-8")
+        found = leaks()["A"]
+        assert found["status"] == "unknown" and "training.json of the model" in found["reasons"][0]
 
 
 @register_node("evaltest.CutReader@1")

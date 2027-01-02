@@ -680,25 +680,56 @@ and those that chose it (`tysirai.train.recipe.training_data`)."""
 
 
 def _training_record(model: GraphModel) -> dict[str, Any] | None:
-    """The record written beside a model read from a folder, for a model without a card: `init`
+    """The record written beside a model read from a folder, or that of a published model: `init`
     and `data`, the training splits by `dataset`, `split` and `ids` (the hash of an ids file,
     or None for the whole split). None when there is no record."""
     if (point := getattr(model, "checkpoint", None)) is not None:
         return dict(point["training"]) if point["training"] else None
     name = getattr(model, "loaded_from", None)
-    if getattr(model, "card", None) is not None or not name or not name.startswith("file://"):
+    if not name:
         return None
+    if not name.startswith("file://"):
+        if model.training_record is None:  # asked once per model
+            model.training_record = _published_record(model) or {}
+        return model.training_record or None
     path = Path(name.removeprefix("file://")) / TRAINING_RECORD
     if not path.is_file():
         return None
-    record: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
-    return record
+    from tysirai.hosts.exporters.huggingface import read_training_file
+
+    # a copy of a repository has the record of its latest version
+    of = (model.card.name, model.card.version) if model.card is not None else None
+    return read_training_file(path, of)
+
+
+def _published_record(model: GraphModel) -> dict[str, Any] | None:
+    """The record that the host of a published model keeps beside its versions
+    (`read_training_note`). None for a model that is not from a configured host."""
+    from tysirai.hosts.base import HostError, unread_note
+    from tysirai.hosts.exporters.huggingface import read_training_note
+    from tysirai.hosts.names import parse_ref
+    from tysirai.hosts.resolver import open_hosts
+
+    source = model.provenance or {}
+    if "host" not in source or model.outside is not None:
+        return None
+    ref = parse_ref(source["name"])
+    if ref.kind == "hf":
+        from tysirai.api import resolve_ref
+
+        try:
+            store: Any = resolve_ref(ref)[0]
+        except (HostError, OSError) as exc:
+            return unread_note(exc)
+    else:
+        store = next((s for s in open_hosts() if s.name == source["host"]), None)
+    return read_training_note(store, ref.repo, str(ref.version))
 
 
 def _trained_on(model: GraphModel) -> list[dict[str, Any]] | None:
     """The training splits of the record of `model`, or None without a record."""
     record = _training_record(model)
-    return None if record is None else list(record["data"])
+    return None if record is None or "unread" in record else list(record["data"])
 
 
 def _trained_meaning(model: GraphModel, media: str) -> dict[str, Any] | None:
@@ -916,9 +947,16 @@ def _leak_check(
         for s in record.get("selected_on", [])
         if _same_data(s, tested, names) and shares(s)
     ]
-    if local is not None and record.get("init", "scratch") != "scratch":
+    if "unread" in record:
+        reasons.append(record["unread"])
+    listed = used if isinstance(used, list) else []  # the card names the data of the start too
+    if local is not None and not listed and record.get("init", "scratch") != "scratch":
         reasons.append("the training started from other weights, whose data is not recorded")
     for split in local or []:
+        if not names.same(split["dataset"], ref) and any(
+            names.same(item.dataset, split["dataset"]) for item in listed
+        ):
+            continue  # the reason is given below, for the entry of the card
         if "@" not in split["dataset"]:  # the version that was read is not in the record
             same = names.same(split["dataset"], ref)
             what = f"trained on {split['dataset']}" if same else other(split["dataset"])
