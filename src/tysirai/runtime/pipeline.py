@@ -53,7 +53,8 @@ SOURCES: dict[str, Any] = {}
 end `ended` may say why (`source lost` fails the run) and `note` what to tell the user."""
 SINKS: dict[str, Any] = {}
 """Sink node type name to its class: `__init__(**args)`, `start(info)` (the run header, before
-the first item), `write(values, item)` and `close()`; `stopped` set to true ends the run."""
+the first item), `write(values, item)` and `close()`; `stopped` set to true ends the run.
+`window` set to true in the class says that it needs a screen: `headless` leaves it out."""
 
 COMMANDS: dict[str, Callable[[RunContext, str], str]] = {}
 """Command word to its function `(context, rest of the line) -> message`: a live command of a
@@ -493,6 +494,7 @@ def run(
     path: str | Path | Mapping[str, Any],
     *,
     stream: bool = False,
+    headless: bool = False,
     device: str | None = None,
     overrides: Mapping[str, Any] | None = None,
     slots: Mapping[str, str] | None = None,
@@ -505,7 +507,8 @@ def run(
 ) -> dict[str, Any]:
     """Run a pipeline file; give the numbers of items read, processed, skipped and paused, and why
     the run `ended`: `end of file`, `file incomplete`, `limit`, `cancelled` (also by a sink), or
-    `end of source`. A camera that stops giving frames raises `SourceLostError`. `do` are
+    `end of source`. A camera that stops giving frames raises `SourceLostError`. With `headless`,
+    for a machine without a screen, no window is opened: its sinks are left out. `do` are
     commands run once before any sink opens (for example `gallery DIR`); one that fails stops
     the run. `place` (node or component to device) adds to and overrides `runtime.placement`
     of the file; the other nodes run on `device`. `backend` is the build of every component."""
@@ -516,6 +519,8 @@ def run(
     raw = read_raw(path) if not isinstance(path, Mapping) else dict(path)
     overrides = dict(overrides or {})
     pipeline = split(apply_sets(raw, overrides))
+    if headless:
+        _leave_windows(pipeline)
     _check_paths(pipeline, None if isinstance(path, Mapping) else path)  # before any open
     device = str(as_device(device or default_device()))
     model = build(pipeline.graph, slots=slots, trust_code=trust_code, backend=backend).eval()
@@ -602,6 +607,24 @@ def run(
     if note and counts["ended"] != "cancelled":
         print(f"warning: {note}", file=sys.stderr)
     return counts
+
+
+def _leave_windows(pipeline: Pipeline) -> None:
+    """Take out the sinks that need a screen, and say which. The graph stays as it is, so the
+    other sinks get the same values."""
+    windows = [
+        n for n, (kind, *_) in pipeline.sinks.items() if getattr(SINKS[kind], "window", False)
+    ]
+    names = ", ".join(windows)
+    if len(windows) == len(pipeline.sinks):
+        raise ValueError(
+            f"the only sinks are windows ({names}): without a screen the run gives no output; "
+            "add a sink that writes a file, such as io.JSONL@2"
+        )
+    for name in windows:
+        del pipeline.sinks[name]
+    if windows:
+        print(f"left out (--headless): {names}", file=sys.stderr)
 
 
 def _ended(source: Any) -> str:

@@ -11,6 +11,7 @@ import weakref
 from pathlib import Path
 from typing import Any, ClassVar
 
+import numpy as np
 import pytest
 import torch
 
@@ -1526,3 +1527,106 @@ def test_a_run_names_the_runtime_settings_without_an_effect_once(stream: bool) -
     with pytest.warns(UserWarning, match="settings deterministic of the graph") as caught:
         pipeline.run(d, stream=stream, device="cpu")
     assert sum("have no effect" in str(w.message) for w in caught) == 1
+
+
+def _with_a_window(log: Path) -> dict[str, Any]:
+    """`Numbers` doubled, with a JSONL log and a window."""
+    d = doc()
+    reads = d["nodes"].pop("sink")["inputs"]
+    d["nodes"]["log"] = {"type": "io.JSONL@1", "args": {"path": str(log)}, "inputs": reads}
+    d["nodes"]["screen"] = {"type": "io.Window@1", "inputs": {"images": "double:y"}}
+    return d
+
+
+@pytest.fixture
+def screen(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """A stand-in for the windows of OpenCV; with `on` false, for a machine without a screen."""
+    import cv2
+
+    from tysirai.runtime import sinks
+
+    state: dict[str, Any] = {"on": True, "shown": 0}
+
+    def opened(title: str) -> None:
+        if not state["on"]:
+            raise cv2.error("The function is not implemented")
+
+    def shown(title: str, frame: Any) -> None:
+        state["shown"] += 1
+
+    monkeypatch.setattr(sinks, "_frame", lambda values, label: np.zeros((2, 2, 3), np.uint8))
+    monkeypatch.setattr(cv2, "namedWindow", opened)
+    monkeypatch.setattr(cv2, "imshow", shown)
+    monkeypatch.setattr(cv2, "waitKey", lambda ms: -1)
+    monkeypatch.setattr(cv2, "destroyWindow", lambda title: None)
+    return state
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_one_file_runs_with_its_window_and_without_a_screen(
+    tmp_path: Path, screen: dict[str, Any], capsys: pytest.CaptureFixture[str], stream: bool
+) -> None:
+    """#1074"""
+    log = tmp_path / "log.jsonl"
+    with_window = pipeline.run(_with_a_window(log), stream=stream, device="cpu")
+    written = log.read_bytes()
+    assert screen["shown"] == 6 and written.count(b"\n") == 7  # a header and six items
+    assert "left out" not in capsys.readouterr().err
+    screen["on"] = False
+    with pytest.raises(Exception, match="not implemented"):  # as before, and the log is kept
+        pipeline.run(_with_a_window(log), stream=stream, device="cpu")
+    assert log.read_bytes() == written
+    log.unlink()
+    counts = pipeline.run(_with_a_window(log), stream=stream, device="cpu", headless=True)
+    assert counts == with_window and log.read_bytes() == written and screen["shown"] == 6
+    assert "left out (--headless): screen" in capsys.readouterr().err
+
+
+def test_a_run_with_nothing_but_windows_is_refused_without_a_screen(
+    tmp_path: Path, screen: dict[str, Any]
+) -> None:
+    d = _with_a_window(tmp_path / "log.jsonl")
+    del d["nodes"]["log"]
+    with pytest.raises(ValueError, match=r"only sinks are windows \(screen\).*no output"):
+        pipeline.run(d, device="cpu", headless=True)
+    d["nodes"]["screen"]["inputs"] = {"images": "double:nope"}  # still a checked file
+    with pytest.raises(ValueError, match="nope"):
+        pipeline.run(d | {"nodes": {**d["nodes"], **doc()["nodes"]}}, device="cpu", headless=True)
+
+
+def test_a_sink_of_a_pack_can_say_that_it_is_a_window(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class Screen(Collect):
+        window = True
+
+        def __init__(self) -> None:
+            raise OSError("no screen")
+
+    monkeypatch.setitem(pipeline.SINKS, "pipetest.Screen@1", Screen)
+    Collect.seen.clear()
+    d = doc()
+    d["nodes"]["big"] = {"type": "pipetest.Screen@1", "inputs": {"y": "double:y"}}
+    assert pipeline.run(d, device="cpu", headless=True)["processed"] == 6 == len(Collect.seen)
+    assert "left out (--headless): big" in capsys.readouterr().err
+    capsys.readouterr()
+    pipeline.run(doc(), device="cpu", headless=True)  # no window to leave out
+    assert "left out" not in capsys.readouterr().err
+
+
+def test_tysirai_run_takes_headless(tmp_path: Path, screen: dict[str, Any]) -> None:
+    from typer.testing import CliRunner
+
+    from tysirai.cli.main import app
+
+    screen["on"] = False
+    d = _with_a_window(tmp_path / "log.jsonl")
+    file = tmp_path / "pipeline.json"
+    file.write_text(json.dumps(d), encoding="utf-8")
+    args = ["run", str(file), "--device", "cpu", "--headless", "--set", "screen.title=demo"]
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0 and "processed 6" in result.output, result.output
+    del d["nodes"]["log"]
+    file.write_text(json.dumps(d), encoding="utf-8")
+    alone = CliRunner().invoke(app, args)
+    assert alone.exit_code == 2 and "only sinks are windows" in alone.output

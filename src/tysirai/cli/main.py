@@ -1629,6 +1629,10 @@ def run_command(
     stream: Annotated[
         bool, typer.Option("--stream", help="Live: every node in its thread, late frames skipped.")
     ] = False,
+    headless: Annotated[
+        bool,
+        typer.Option("--headless", help="Leave out the windows, for a machine without a screen."),
+    ] = False,
     device: Annotated[str | None, typer.Option(help="cpu, cuda, cuda:1, npu:0, ...")] = None,
     slot: Annotated[
         list[str] | None, typer.Option("--slot", help="Replace a component: NAME=MODEL.")
@@ -1675,7 +1679,8 @@ def run_command(
     placement = _pairs(place, "--place", "NAME=DEVICE")
     try:
         counts = service.run(
-            pipeline, stream=stream, device=device, overrides=_overrides(set_args),
+            pipeline, stream=stream, headless=headless, device=device,
+            overrides=_overrides(set_args),
             slots=slots, trust_code=trust_code, commands=sys.stdin if stream else None,
             do=do or [], place=placement, backend=backend,
         )  # fmt: skip

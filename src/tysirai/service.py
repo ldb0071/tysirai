@@ -1839,6 +1839,7 @@ def run(
     pipeline: Path,
     *,
     stream: bool = False,
+    headless: bool = False,
     device: str | None = None,
     overrides: dict[str, Any] | None = None,
     slots: dict[str, str] | None = None,
@@ -1852,7 +1853,8 @@ def run(
     """Run a pipeline file: its source, its graph and its sinks. In `stream` mode, `commands`
     gives the live commands (`pause`, `resume`, `set NODE.ARG VALUE`, pack commands). Returns the
     counts of items read, processed, skipped and paused, and why the run `ended`; a camera that
-    stops giving frames is an error. `stop`, when set, ends the run.
+    stops giving frames is an error. `stop`, when set, ends the run. `headless` leaves out the
+    windows, for a machine without a screen.
     `backend` is the build of every model of the graph."""
     _check_device(device)
     from pydantic import ValidationError
@@ -1868,7 +1870,7 @@ def run(
         failed=(UntrustedCodeError, OSError, RuntimeError, ImportError),
     ):
         counts: dict[str, Any] = run_pipeline(
-            pipeline, stream=stream, device=device, overrides=overrides or {},
+            pipeline, stream=stream, headless=headless, device=device, overrides=overrides or {},
             slots=slots or {}, trust_code=trust_code, commands=commands, do=list(do),
             place=place or {}, stop=stop, backend=backend,
         )  # fmt: skip

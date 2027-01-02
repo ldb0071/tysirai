@@ -294,6 +294,8 @@ class VideoWriter2(VideoWriter):
 class Window:
     """A window named `title`; `q` in the window ends the run."""
 
+    window = True
+
     def __init__(self, title: str = "tysirai", label: str | None = None) -> None:
         import cv2
 
