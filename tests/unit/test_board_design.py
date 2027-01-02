@@ -73,6 +73,14 @@ assert.strictEqual(alone.gap, "30.00 behind the first");  // of the board, also 
 const [tied] = B.modelCards(board, rows, [{ ...full, rank_group: 1 }], false);
 assert.strictEqual(tied.gap, "30.00 behind the first, not significant");
 
+// the numbers of the header
+assert.deepStrictEqual(B.headline(board, three).map((s) => [s.title, s.value, s.note]),
+  [["Models", "3", ""], ["Test sets", "1", ""], ["Best Accuracy", "90.00", "m1"]]);
+
+// a board of several protocols counts them, not the folds of a protocol
+const protocols = { ...board, protocols: [{ ref: "a@v1" }, { ref: "b@v1" }] };
+assert.strictEqual(B.headline(protocols, three)[1].value, "2");
+
 const a = B.axis([2, 33000], true);  // four orders of magnitude: a tick for each
 assert.deepStrictEqual(a.ticks, [1, 10, 100, 1000, 10000]);
 assert.ok(a.at(2) > 0 && a.at(33000) < 1);
@@ -155,6 +163,11 @@ const sort = (name) => table().children[0].children[0].children
   view("table");
   assert.deepStrictEqual([els["board-table"].hidden, els["board-cards"].hidden], [false, true]);
   assert.strictEqual(els["board-table"]["aria-busy"], "false");  // the results are in
+  assert.strictEqual(els.stats.children.length, 3);
+  // a column without any value takes no room
+  const ths = () => table().children[0].children[0].children;
+  const headers = () => ths().map((th) => th.children[0].textContent);
+  assert.ok(headers().includes("Parameters (M)") && !headers().includes("License"));
   const [svg] = els.plot.children.filter((c) => c.tag === "svg");
   const names = svg.children.filter((c) => /^label/.test(c.class));
   assert.strictEqual(svg.children.filter((c) => /^dot /.test(c.class)).length, 4);
@@ -192,6 +205,7 @@ def test_every_page_starts_with_a_short_text(space: str) -> None:
     intro = re.search(r'<p class="intro">(.*?)</p>', page, re.S)
     assert intro and len(re.sub(r"<[^>]+>", "", intro[1]).split()) <= 40
     assert '<details class="more">' in page
+    assert '<header class="hero">' in page and 'id="stats"' in page
     assert page.count('type="radio" name="view"') == 2 and 'id="board-cards"' in page
     if "not medical devices" in page:
         assert "not medical devices" in intro[1]  # a warning is not hidden

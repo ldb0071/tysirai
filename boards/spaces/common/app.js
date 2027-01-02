@@ -102,6 +102,8 @@ function slideFrom(before, container) {
   }
 }
 
+const noMatch = () => el("p", { class: "empty" }, "No model matches these filters.");
+
 /** A table with headers that sort it when clicked (numbers high to low, text A to Z). */
 function drawTable(container, data) {
   const rows = [...data.rows];
@@ -125,11 +127,14 @@ function drawTable(container, data) {
       });
     }
   }
+  // a column without a value in any row takes no room
+  const used = data.headers.map((_, i) => !rows.length || rows.some((r) => r[i].text !== ""));
   const table = el("table");
   const head = el("tr");
   const active = sort && sort.container === container.id ? sort.header : null;
   const numeric = (i) => data.rows.some((r) => r[i].value !== undefined && r[i].value !== null);
   data.headers.forEach((h, at) => {
+    if (!used[at]) return;
     const name = columnClass(data, at, numeric(at));
     const th = el("th", { scope: "col", ...(name ? { class: name } : {}) });
     if (h === active) {
@@ -172,11 +177,13 @@ function drawTable(container, data) {
       else if (n && r[ties].text !== rows[n - 1][ties].text) tr.setAttribute("class", "next-group");
     }
     r.forEach((cell, i) => {
+      if (!used[i]) return;
       const number = cell.value !== undefined && cell.value !== null;
       tr.appendChild(cellNode(cell, data.headers[i], columnClass(data, i, number)));
     });
   });
-  container.replaceChildren(table);
+  const none = rows.length ? [] : [noMatch()];
+  container.replaceChildren(table, ...none);
 }
 
 /** The titles and values of a card as a list. */
@@ -218,11 +225,12 @@ function modelCard(card, n) {
 
 function drawLeaderboard() {
   if (!state.board) return;  // no board loaded: the controls change nothing
-  $("caption").textContent = B.summary(state.board, shown(), state.edition);
+  $("caption").textContent = B.lead(state.board, shown(), state.edition);
+  $("reading").textContent = B.reading(state.board, shown());
   const data = B.table(state.board, shown(), state.every, state.rows);
   drawTable($("board-table"), data);
   const cards = B.modelCards(state.board, state.rows, shown(), state.every);
-  $("board-cards").replaceChildren(...cards.map(modelCard));
+  $("board-cards").replaceChildren(...(cards.length ? cards.map(modelCard) : [noMatch()]));
   $("board-table").hidden = state.view === "cards";
   $("board-cards").hidden = state.view !== "cards";
   // the note of a mark (dagger, double dagger) is shown when a row has the mark
@@ -483,11 +491,23 @@ function setRegimes() {
   $("regime-control").hidden = names.length < 2;
 }
 
+/** The numbers at the top of the page: of the whole board, whatever the filters. */
+function drawStats() {
+  $("stats").replaceChildren(...B.headline(state.board, state.rows).map((stat) => {
+    const node = el("div");
+    node.appendChild(el("dt", {}, stat.title));
+    const value = node.appendChild(el("dd", {}, stat.value));
+    if (stat.note) value.appendChild(el("small", {}, stat.note));
+    return node;
+  }));
+}
+
 function drawAll() {
   if (!state.board) return;  // no board loaded: the controls change nothing
   setTypes();
   setFamilies();
   setRegimes();
+  drawStats();
   setYAxes();
   drawLeaderboard();
   drawDataset();
@@ -519,8 +539,8 @@ async function fetchOk(url, read) {
 /** Take the rows, tables, dataset choices and card of the board shown off the page. */
 function clearBoard() {
   Object.assign(state, { board: null, rows: [], space: null, samples: null });
-  $("caption").textContent = "";
-  for (const id of ["board-table", "board-cards", "dataset-table", "datasets-table", "plot", "dataset"]) $(id).replaceChildren();
+  for (const id of ["caption", "reading"]) $(id).textContent = "";
+  for (const id of ["stats", "board-table", "board-cards", "dataset-table", "datasets-table", "plot", "dataset"]) $(id).replaceChildren();
   $("dataset-card").hidden = true;
   for (const id of ["groups-body", "curves-body"]) {
     const body = document.getElementById(id);

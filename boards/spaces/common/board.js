@@ -288,12 +288,30 @@ function regimes(rows) {
     ...present.filter((g) => g === "unknown")];
 }
 
+const nameOf = (row) => row.model.split("/").pop();
+const licenseOf = (row) => (row.licenses || {}).weights;
+const paramsOf = (row) => (row.complexity || {}).parameters;
+
 /** The rows of one model type, one prediction family and one training regime (or all); ranks
  * stay those of the whole board. */
 function filterRows(rows, type, family = ALL, regime = ALL) {
   return rows.filter((r) => (type === ALL || typeOf(r) === type)
     && (family === ALL || familiesOf(r).includes(family))
     && (regime === ALL || regimeOf(r) === regime));
+}
+
+/** The numbers at the top of a page: the models, the test sets and the best score, as
+ * {title, value, note}. */
+function headline(board, rows) {
+  const first = rows.find((r) => r.rank === 1);
+  const best = first ? [{
+    title: `Best ${space().primaryTitle}`, value: asShown(first.primary).toFixed(2), note: nameOf(first),
+  }] : [];
+  return [
+    { title: "Models", value: String(rows.length), note: "" },
+    { title: "Test sets", value: String((board.protocols || datasetOrder(board, rows)).length), note: "" },
+    ...best,
+  ];
 }
 
 /** Header of the interval column, for example "95% CI"; null for boards without intervals
@@ -611,19 +629,26 @@ function protocolRefs(board) {
   return board.protocols ? board.protocols.map((p) => p.ref) : [board.protocol.ref];
 }
 
-function summary(board, rows, edition) {
+/** What the leaderboard shows, in one sentence. */
+function lead(board, rows, edition) {
   const where = edition === LIVE ? "live board" : `snapshot ${edition}`;
+  return `${rows.length} models on ${protocolRefs(board).join(", ")}, ranked by ` +
+    `${space().ranking.replace("{n}", String(board.averaged.length))} (${where}).`;
+}
+
+/** How to read the groups and the bars, and with what the rows were made. */
+function reading(board, rows) {
   const groups = ciHeader(board, rows)
-    ? " Rows in one group do not differ significantly from the first row of the group (paired bootstrap): "
+    ? "Rows in one group do not differ significantly from the first row of the group (paired bootstrap): "
       + "a line separates the groups, and the first one is in blue. "
       + "A full bar is the best score of the board, and its light end is the interval."
       + (space().lowerIsBetter ? " A lower value gives a longer bar." : "")
     : "";
-  return (
-    `${rows.length} models on ${protocolRefs(board).join(", ")}, ranked by ` +
-    `${space().ranking.replace("{n}", String(board.averaged.length))} (${where}).${groups}${madeWithNote(board)}`
-  );
+  return `${groups}${madeWithNote(board)}`.trim();
 }
+
+const summary = (board, rows, edition) =>
+  [lead(board, rows, edition), reading(board, rows)].filter(Boolean).join(" ");
 
 // Per-sample views (samples.json; #423): written by scripts/sample_views.py for a text board, by
 // the board build for a VQA or single-label board. No label and no image, only counts and the
@@ -714,7 +739,7 @@ const ASCENDING = ["Rank", "Group", "Board rank", "Read right by", "Answered rig
 const Board = {
   space, LIVE, ALL, X_AXES, AGE_GROUPS, ASCENDING, editions, revision, fileUrl,
   revisionUrl, refsUrl, parseJsonl, groupOrder, datasetOrder, ciHeader, types, typeTitle,
-  families, regimes, filterRows, table, datasetTable, groupings, groupTable,
+  families, regimes, filterRows, headline, lead, reading, table, datasetTable, groupings, groupTable,
   errorCurves, curveTable, tickStep, axis, tickText, labelSides, modelCards, typeOf, yAxes, points, summary, datasetCards, cardUrl, datasetLinks,
   datasetsTable, protocolRefs, asShown, readByTable, hardestTable, sampleTable, errorsTable, confusionTable,
 };

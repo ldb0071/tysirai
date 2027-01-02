@@ -10,7 +10,15 @@
 </head>
 <body>
 <main>
-  <h1><img src="logo.svg" alt="TysirAI" width="32" height="32">Facial Age Estimation Leaderboard</h1>
+  <header class="hero">
+    <nav aria-label="TysirAI">
+      <a class="brand" href="https://tysirai.com" target="_blank" rel="noopener"><img src="logo.svg" alt="" width="26" height="26">Tysir<span>AI</span></a>
+      <ul>
+        <li><a href="https://github.com/tysirai/tysirai" target="_blank" rel="noopener">GitHub</a></li>
+        <li><a href="https://github.com/tysirai/tysirai/issues/new?template=request-model.yml" target="_blank" rel="noopener">Request a model</a></li>
+      </ul>
+    </nav>
+    <h1>Facial Age Estimation Leaderboard</h1>
   <p class="intro">
     Models that estimate the age of a face, run by <a href="https://github.com/tysirai/tysirai" target="_blank" rel="noopener">TysirAI</a> on FG-NET, UTKFace, CACD and
     APPA-REAL. A lower mean error (MAE) is better.
@@ -29,6 +37,8 @@
       <a href="https://tysirai.com/literature/facial-age-estimation/" target="_blank" rel="noopener">literature tables</a>.
     </p>
   </details>
+    <dl id="stats" class="stats"></dl>
+  </header>
 
   <div class="controls filters">
     <label id="board-control" hidden>Board <select id="board"></select></label>
@@ -56,6 +66,10 @@
       </span>
       <label><input type="checkbox" id="every"> Show every test set</label>
     </div>
+    <details class="more reading">
+      <summary>How to read this table</summary>
+      <p id="reading"></p>
+    </details>
     <div id="board-table" class="table-wrap"></div>
     <div id="board-cards" class="cards" hidden></div>
   </section>
