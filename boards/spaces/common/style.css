@@ -50,7 +50,7 @@ label { display: inline; font-size: inherit; color: inherit; }
 .filter-row { display: flex; flex-wrap: wrap; gap: 12px 16px; align-items: end; }
 .filter-row label { display: grid; gap: 4px; max-width: 100%; color: var(--quiet); font-size: 13px; font-weight: 600; }
 .filter-row :is(select, input[type="search"]) { min-width: 140px; height: 38px; margin: 0; padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg); font: inherit; font-weight: 400; }
-.filter-row :is(select, input):focus-visible, #reset:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.filter-row :is(select, input):focus-visible, .reset:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .filter-row label.search { flex: 1 1 220px; max-width: 360px; }
 .filter-row label.check { display: flex; align-items: center; gap: 8px; height: 38px; color: var(--fg); cursor: pointer; }
 .filter-row label.check input { width: 16px; height: 16px; accent-color: var(--accent); }
@@ -59,7 +59,7 @@ label { display: inline; font-size: inherit; color: inherit; }
 #more-filters .filter-row { margin-top: 10px; }
 .filter-state { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; max-width: none; margin: 8px 0 0; font-size: 14px; font-weight: 600; }
 .filter-state:not(:has(> :not([hidden]):not(:empty))) { margin: 0; }
-#reset { padding: 3px 12px; border: 1px solid var(--accent); border-radius: 99px; background: var(--bg); color: var(--accent); font: inherit; font-size: 13px; cursor: pointer; }
+.reset { padding: 3px 12px; border: 1px solid var(--accent); border-radius: 99px; background: var(--bg); color: var(--accent); font: inherit; font-size: 13px; cursor: pointer; }
 .empty { padding: 24px 10px; color: var(--quiet); }
 .reading { margin: 0 0 12px; }
 .reading p { max-width: 80ch; color: var(--fg); }
@@ -224,6 +224,8 @@ td.name { background: var(--bg); }
 .controls select { height: 36px; padding: 4px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg); font: inherit; font-weight: 400; }
 
 /* The test sets: what a card says, above the table of the one chosen and as a card of each */
+.browse { margin: 0 0 18px; }
+.browse select { max-width: 240px; }  /* a license can be a whole sentence */
 .set-card { min-width: 0; }
 .set-card :is(h3, h4) { margin: 0; font-size: 18px; }
 .set-title { margin: 2px 0 0; color: var(--quiet); font-size: 14px; }

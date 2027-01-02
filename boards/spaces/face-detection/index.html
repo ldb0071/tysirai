@@ -55,7 +55,7 @@
         <label id="leaders-control" class="check" hidden><input type="checkbox" id="leaders"> Only the first group</label>
       </div>
     </details>
-    <p class="filter-state"><span id="count" role="status"></span><button type="button" id="reset" hidden>Clear filters</button><span id="status" role="status"></span></p>
+    <p class="filter-state"><span id="count" role="status"></span><button type="button" id="reset" class="reset" hidden>Clear filters</button><span id="status" role="status"></span></p>
   </div>
 
   <div role="tablist" class="tabs">
@@ -112,6 +112,25 @@
           board publishes no images and no labels: the data stays with its authors.
         </p>
       </div>
+    </div>
+    <div id="sets-filters" class="browse" role="search" aria-label="Filter the test sets" hidden>
+      <div class="filter-row">
+        <label class="search">Find a test set <input type="search" id="sets-search" placeholder="Name, title or paper" autocomplete="off"></label>
+        <label id="sets-group-control" hidden>Group <select id="sets-group"></select></label>
+        <label id="sets-license-control" hidden>License <select id="sets-license"></select></label>
+        <label id="sets-commercial-control" hidden>Commercial use <select id="sets-commercial"></select></label>
+        <label id="sets-size-control" hidden>Samples <select id="sets-size"></select></label>
+        <label>Sort by
+          <select id="sets-order">
+            <option value="">Order of the board</option>
+            <option value="most">Most samples</option>
+            <option value="fewest">Fewest samples</option>
+            <option value="newest">Newest</option>
+            <option value="name">Name</option>
+          </select>
+        </label>
+      </div>
+      <p class="filter-state"><span id="sets-count" role="status"></span><button type="button" id="sets-reset" class="reset" hidden>Clear filters</button></p>
     </div>
     <div id="datasets-table" class="datasets"></div>
   </section>

@@ -160,6 +160,51 @@ assert.ok(crowd.includes("right") && crowd.includes("left") && crowd.includes(nu
 console.log("ok");
 """
 
+SETS = r"""
+const assert = require("assert");
+require(process.argv[3]);
+const B = require(process.argv[2]);
+const entry = (name, group, samples, license, commercial, year, more) => ({ name, group, samples,
+  license, commercial, year, card: `lab/${name}@v1`, title: `${name} images`, split: "test",
+  averaged: true, redistribution: "unstated", source: "https://x.org/a", paper: "", ...more });
+const board = { datasets: [
+  entry("SVT", "classic", 647, "unknown", "unstated", 2011, { paper: "Wang, End-to-End, ICCV" }),
+  entry("IIIT5K", "classic", 3000, "CC-BY-4.0", "allowed", 2012),
+  entry("COCO", "harder", 13697, "unknown", "forbidden", 2016),
+  entry("curve", "harder", null, "unknown", "unstated", null),
+] };
+const sets = B.testSets(board);
+const names = (filter) => B.filterSets(sets, filter).map((s) => s["Test set"].text);
+const all = ["SVT", "IIIT5K", "COCO", "curve"];
+assert.deepStrictEqual(names({}), all);  // no filter: all, in the order of the board
+// the text is looked for in the name, the title and the paper; every word has to be there
+assert.deepStrictEqual(names({ query: " svt " }), ["SVT"]);
+assert.deepStrictEqual(names({ query: "iccv wang" }), ["SVT"]);
+assert.deepStrictEqual(names({ query: "images" }), all);
+assert.deepStrictEqual(names({ query: "wang coco" }), []);
+assert.deepStrictEqual(names({ group: "Harder" }), ["COCO", "curve"]);
+assert.deepStrictEqual(names({ license: "unknown" }), ["SVT", "COCO", "curve"]);
+assert.deepStrictEqual(names({ commercial: "not stated", license: "unknown" }), ["SVT", "curve"]);
+// a size holds its lower end, and not a test set of unknown size
+assert.deepStrictEqual(names({ size: "1000" }), ["IIIT5K"]);
+assert.deepStrictEqual(names({ size: "0" }), ["SVT"]);
+assert.deepStrictEqual(names({ size: "10000" }), ["COCO"]);
+// what is not known is last in both directions
+assert.deepStrictEqual(names({ order: "most" }), ["COCO", "IIIT5K", "SVT", "curve"]);
+assert.deepStrictEqual(names({ order: "fewest" }), ["SVT", "IIIT5K", "COCO", "curve"]);
+assert.deepStrictEqual(names({ order: "newest" }), ["COCO", "IIIT5K", "SVT", "curve"]);
+assert.deepStrictEqual(names({ order: "name" }), ["COCO", "curve", "IIIT5K", "SVT"]);
+// a filter is offered when it has a choice
+const choices = B.setChoices(sets);
+assert.deepStrictEqual(choices.license,
+  [["CC-BY-4.0", "CC-BY-4.0 (1)"], ["unknown", "unknown (3)"]]);
+assert.deepStrictEqual(choices.size.map(([value]) => value), ["0", "1000", "10000"]);
+assert.ok(choices.size.every(([, text]) => text.endsWith(" (1)")));
+const one = B.setChoices(sets.slice(0, 1));
+assert.deepStrictEqual(one, { group: [], license: [], commercial: [], size: [] });
+console.log("ok");
+"""
+
 PAGE = r"""
 const assert = require("assert");
 require(process.argv[3]);
@@ -263,6 +308,35 @@ const sort = (name) => table().children[0].children[0].children
   const sets = within("datasets-table").filter((c) => c.class === "set-card");
   assert.strictEqual(sets.length, 1);
   assert.ok(inside(sets[0]).some((c) => c.textContent === "Set X"));
+  assert.strictEqual(els["sets-filters"].hidden, true);  // nothing to choose from one test set
+  // several test sets can be browsed: a filter narrows the cards, says how many are left
+  const more = { name: "Y", card: "lab/Y@v1", title: "Set Y", split: "test", samples: 9000,
+    averaged: true, license: "CC0", redistribution: "allowed", commercial: "allowed", group: "g" };
+  state.board.datasets.push(more);
+  els.reset.onclick();
+  assert.strictEqual(els["sets-filters"].hidden, false);
+  const cards = () => within("datasets-table").filter((c) => c.class === "set-card")
+    .map((c) => inside(c).find((x) => x.tag === "a").textContent);
+  const heads = () => within("datasets-table").filter((c) => c.tag === "h3").length;
+  const count = () => els["sets-count"].textContent;
+  assert.deepStrictEqual([cards(), heads(), count()], [["X", "Y"], 2, "2 test sets"]);
+  const choose = (id, on, value) => { els[id].value = value; els[id]["on" + on](); };
+  choose("sets-search", "input", "set y");
+  assert.deepStrictEqual([cards(), count()], [["Y"], "1 of 2 test sets"]);
+  assert.strictEqual(els["sets-reset"].hidden, false);
+  assert.strictEqual(shownRows(), 4);  // the models are not filtered by it
+  choose("sets-license", "change", "MIT");
+  assert.deepStrictEqual(cards(), []);
+  assert.ok(within("datasets-table").some((c) => /No test set matches/.test(c.textContent)));
+  els["sets-reset"].onclick();
+  assert.deepStrictEqual(cards(), ["X", "Y"]);
+  assert.deepStrictEqual([els["sets-search"].value, els["sets-reset"].hidden], ["", true]);
+  choose("sets-order", "change", "most");  // one list, so each card says its group
+  assert.deepStrictEqual([cards(), heads()], [["Y", "X"], 0]);
+  assert.ok(within("datasets-table").some((c) => c.tag === "dt" && c.textContent === "Group"));
+  choose("sets-order", "change", "");
+  state.board.datasets.pop();
+  els.reset.onclick();
   assert.ok(/Higher is better/.test(els["plot-hint"].textContent));
   const [svg] = els.plot.children.filter((c) => c.tag === "svg");
   const names = svg.children.filter((c) => /^label/.test(c.class));
@@ -326,6 +400,21 @@ def test_the_table_and_the_axes(tmp_path: Path) -> None:
 @pytest.mark.skipif(NODE is None, reason="node is not installed")
 def test_the_page_marks_the_groups_and_shows_the_notes_in_use(tmp_path: Path) -> None:
     _node(tmp_path, PAGE, COMMON / "board.js", SPACES / "brain" / "config.js", COMMON / "app.js")
+
+
+def test_the_test_sets_can_be_searched_filtered_and_sorted(tmp_path: Path) -> None:
+    _node(tmp_path, SETS, COMMON / "board.js", SPACES / "str" / "config.js")
+
+
+@pytest.mark.parametrize("space", PAGES)
+def test_every_page_can_browse_its_test_sets(space: str) -> None:
+    html = (SPACES / space / "index.html").read_text(encoding="utf-8")
+    tab = html[html.index('id="tab-datasets"') : html.index('id="tab-analysis"')]
+    assert re.search(r'<div id="sets-filters"[^>]* role="search"[^>]* hidden>', tab)
+    for name in ["search", "order", "count", "reset"]:
+        assert f'id="sets-{name}"' in tab
+    for name in ["group", "license", "commercial", "size"]:
+        assert f'id="sets-{name}"' in tab and f'id="sets-{name}-control" hidden' in tab
 
 
 def test_a_hidden_name_of_the_chart_is_shown_on_its_point() -> None:

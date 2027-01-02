@@ -245,6 +245,69 @@ function datasetsTable(board) {
   return { headers, rows: cells };
 }
 
+/** The test sets of the protocol, each with its cells by header. */
+function testSets(board) {
+  const { headers, rows } = datasetsTable(board);
+  return rows.map((cells) => Object.fromEntries(headers.map((h, i) => [h, cells[i]])));
+}
+
+/** The sizes of a test set that the filter offers: each from its first number to the next one. */
+const SET_SIZES = [
+  [0, "Below 1,000"], [1000, "1,000 to 9,999"], [10000, "10,000 to 99,999"], [100000, "100,000 or more"],
+];
+
+/** The size of a test set as the filter names it; "" when its number of samples is not known. */
+function sizeOf(set) {
+  const n = set.Samples.value;
+  if (!Number.isFinite(n)) return "";
+  return String(SET_SIZES.map(([from]) => from).filter((from) => n >= from).pop());
+}
+
+/** What each filter of the test sets compares; "" when a card does not say. */
+const SET_FILTERS = {
+  group: (s) => s.Group.text || "",
+  license: (s) => s.License.text || "",
+  commercial: (s) => s["Commercial use"].text || "",
+  size: sizeOf,
+};
+
+const byName = (a, b) => a["Test set"].text.localeCompare(b["Test set"].text, "en", { sensitivity: "base" });
+
+/** An order by a number, what has none last. */
+const byNumber = (header, sign) => (a, b) => {
+  const [x, y] = [a, b].map((s) => (Number.isFinite(s[header].value) ? sign * s[header].value : Infinity));
+  return x === y ? byName(a, b) : x - y;
+};
+
+const SET_ORDERS = {
+  most: byNumber("Samples", -1), fewest: byNumber("Samples", 1), newest: byNumber("Year", -1), name: byName,
+};
+
+/** The test sets (of `testSets`) that pass: every word of `query` is in the name, the title or the
+ * paper, and the `group`, `license`, `commercial` use and `size` are those chosen. `order` is one of
+ * SET_ORDERS, or that of the board. */
+function filterSets(sets, filter) {
+  const words = (filter.query || "").toLowerCase().split(/\s+/).filter(Boolean);
+  const text = (s) => [s["Test set"], s.Title, s.Paper].map((c) => c.text || "").join(" ").toLowerCase();
+  const left = sets.filter((s) => words.every((w) => text(s).includes(w))
+    && Object.entries(SET_FILTERS).every(([key, of]) => !filter[key] || of(s) === filter[key]));
+  return SET_ORDERS[filter.order] ? left.sort(SET_ORDERS[filter.order]) : left;
+}
+
+/** The values that each filter of the test sets offers, with how many test sets have them; none
+ * when all have the same. */
+function setChoices(sets) {
+  return Object.fromEntries(Object.entries(SET_FILTERS).map(([key, of]) => {
+    const found = sets.map(of);
+    const values = [...new Set(found)].filter(Boolean);
+    if (new Set(found).size < 2) return [key, []];
+    if (key === "size") values.sort((a, b) => a - b);
+    else if (key !== "group") values.sort();  // the groups stay in the order of the board
+    const title = (v) => (key === "size" ? SET_SIZES.find(([from]) => String(from) === v)[1] : v);
+    return [key, values.map((v) => [v, `${title(v)} (${found.filter((f) => f === v).length})`])];
+  }));
+}
+
 function num(value) {
   return { text: value === null ? "" : value.toFixed(2), value };
 }
@@ -829,7 +892,7 @@ const Board = {
   revisionUrl, refsUrl, parseJsonl, groupOrder, datasetOrder, ciHeader, types, typeTitle,
   families, regimes, filterRows, choices, headline, lead, reading, table, datasetTable, groupings, groupTable, shaded, axisTitle,
   errorCurves, curveTable, tickStep, countStep, axis, tickText, labelSides, modelCards, typeOf, yAxes, points, summary, datasetCards, cardUrl, datasetLinks,
-  datasetsTable, protocolRefs, asShown, readByTable, distribution, hardestTable, sampleTable, errorsTable, confusionTable,
+  datasetsTable, testSets, filterSets, setChoices, protocolRefs, asShown, readByTable, distribution, hardestTable, sampleTable, errorsTable, confusionTable,
 };
 
 if (typeof module !== "undefined") module.exports = Board;

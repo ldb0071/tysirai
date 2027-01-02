@@ -8,8 +8,11 @@ const B = globalThis.Board || require("./board.js");  // require: the tests run 
 const NO_FILTER = {
   type: B.ALL, family: B.ALL, regime: B.ALL, query: "", license: "", maxParams: 0, since: 0, leaders: false,
 };
+/** Every filter of the test sets off, in the order of the board. */
+const NO_SET_FILTER = { query: "", group: "", license: "", commercial: "", size: "", order: "" };
 const state = {
   edition: B.LIVE, board: null, rows: [], ...NO_FILTER, every: false, sort: null,
+  sets: { ...NO_SET_FILTER },  // the filters of the Datasets tab
   view: "table",  // the leaderboard as a table or as cards
   request: 0,  // the latest selection (a board or an edition); older replies are dropped
   space: null,  // the Space settings of the board shown
@@ -249,22 +252,17 @@ function drawLeaderboard() {
 }
 
 /** The test sets of the board, each as {column title: cell} (B.datasetsTable). */
-function testSets() {
-  const { headers, rows } = B.datasetsTable(state.board);
-  return rows.map((cells) => Object.fromEntries(headers.map((h, i) => [h, cells[i]])));
-}
-
 const SET_FACTS = [
   "Samples", "Split", "Year", "Averaged", "License", "Redistribution", "Commercial use", "Source", "Paper",
 ];
 
 /** What the card of a test set says, the name first with a link to the card itself. */
-function setCard(set, heading) {
+function setCard(set, heading, titles = SET_FACTS) {
   const node = el("article", { class: "set-card" });
   const name = set["Test set"];
   node.appendChild(el(heading)).appendChild(el("a", { href: name.href, target: "_blank", rel: "noopener" }, name.text));
   if (set.Title.text) node.appendChild(el("p", { class: "set-title" }, set.Title.text));
-  node.appendChild(factsNode(SET_FACTS.filter((t) => set[t].text).map((t) => [t, set[t]])));
+  node.appendChild(factsNode(titles.filter((t) => set[t].text).map((t) => [t, set[t]])));
   return node;
 }
 
@@ -275,7 +273,7 @@ function drawDataset() {
   const current = names.includes(select.value) ? select.value : names[0];
   select.replaceChildren(...names.map((n) => el("option", { value: n }, n)));
   select.value = current;
-  const set = testSets().find((s) => s["Test set"].text === current);
+  const set = B.testSets(state.board).find((s) => s["Test set"].text === current);
   const card = B.datasetLinks(state.board)[current];
   const link = $("dataset-card");
   link.hidden = !card || Boolean(set);  // the name in the facts below links to the card already
@@ -441,21 +439,43 @@ function drawSamples() {
   drawTable(confusion, B.confusionTable(samples, current, key));
 }
 
+/** The filters of the test sets, for a board with several. Returns the test sets they leave. */
+function drawSetFilters(sets) {
+  $("sets-filters").hidden = sets.length < 2;
+  const choices = B.setChoices(sets);
+  for (const [key, all] of [
+    ["group", "All groups"], ["license", "Any license"], ["commercial", "Any"], ["size", "Any size"],
+  ]) setChoice(`sets-${key}`, key, all, choices[key], state.sets, NO_SET_FILTER);
+  $("sets-search").value = state.sets.query;
+  $("sets-order").value = state.sets.order;
+  const left = B.filterSets(sets, state.sets);  // after the choices that this board does not offer are off
+  const count = `${sets.length} test sets`;
+  $("sets-count").textContent = left.length === sets.length ? count : `${left.length} of ${count}`;
+  $("sets-reset").hidden = !Object.keys(NO_SET_FILTER).some((k) => k !== "order" && state.sets[k]);
+  return left;
+}
+
 function drawDatasets() {
   if (!state.board) return;  // no board loaded: the controls change nothing
-  const sets = testSets();
-  if (!sets.length) {
-    $("datasets-table").replaceChildren(el("p", {}, "This edition has no dataset details."));
+  const sets = B.testSets(state.board);
+  const left = drawSetFilters(sets);
+  if (!left.length) {
+    const none = sets.length ? "No test set matches these filters." : "This edition has no dataset details.";
+    $("datasets-table").replaceChildren(el("p", { class: "empty" }, none));
     return;
   }
-  // a card per test set, under the name of its group when the board has several
-  const groups = [...new Set(sets.map((s) => s.Group.text))];
+  // a card per test set, under the name of its group when the board has several. Another order
+  // than that of the board is one list, with the group on each card
+  const several = new Set(sets.map((s) => s.Group.text)).size > 1;
+  const inGroups = several && !state.sets.order;
+  const groups = inGroups ? [...new Set(left.map((s) => s.Group.text))] : [null];
   $("datasets-table").replaceChildren(...groups.map((group) => {
-    const own = sets.filter((s) => s.Group.text === group);
+    const own = inGroups ? left.filter((s) => s.Group.text === group) : left;
     const node = el("div", { class: "set-group" });
-    if (groups.length > 1) node.appendChild(el("h3", {}, `${group || "Other"} (${own.length})`));
+    if (inGroups) node.appendChild(el("h3", {}, `${group || "Other"} (${own.length})`));
     const grid = node.appendChild(el("div", { class: "sets" }));
-    for (const set of own) grid.appendChild(setCard(set, "h4"));
+    const titles = several && !inGroups ? ["Group", ...SET_FACTS] : SET_FACTS;
+    for (const set of own) grid.appendChild(setCard(set, "h4", titles));
     return node;
   }));
 }
@@ -583,13 +603,13 @@ function setRegimes() {
 
 /** A selector of the advanced filters: shown when it has a choice; a choice that the rows do not
  * offer is dropped, so a hidden filter does not hide rows. */
-function setChoice(id, key, all, options) {
-  if (!options.some(([value]) => value === state[key])) state[key] = NO_FILTER[key];
+function setChoice(id, key, all, options, chosen = state, none = NO_FILTER) {
+  if (!options.some(([value]) => value === chosen[key])) chosen[key] = none[key];
   $(id).replaceChildren(
-    el("option", { value: String(NO_FILTER[key]) }, all),
+    el("option", { value: String(none[key]) }, all),
     ...options.map(([value, text]) => el("option", { value: String(value) }, text)),
   );
-  $(id).value = String(state[key]);
+  $(id).value = String(chosen[key]);
   $(`${id}-control`).hidden = !options.length;
 }
 
@@ -761,7 +781,7 @@ function setBoards() {
   $("board").addEventListener("change", async (e) => {
     globalThis.SPACE = boards[Number(e.target.value)];
     clearBoard();  // nothing of the earlier board stays under the new selection
-    Object.assign(state, NO_FILTER, { sort: null });
+    Object.assign(state, NO_FILTER, { sort: null, sets: { ...NO_SET_FILTER } });
     await loadEditions();
   });
 }
@@ -800,6 +820,20 @@ async function start() {
   $("reset").addEventListener("click", () => {
     Object.assign(state, NO_FILTER);
     refilter();
+  });
+  $("sets-search").addEventListener("input", () => {
+    state.sets.query = $("sets-search").value;
+    drawDatasets();
+  });
+  for (const key of ["group", "license", "commercial", "size", "order"]) {
+    $(`sets-${key}`).addEventListener("change", () => {
+      state.sets[key] = $(`sets-${key}`).value;
+      drawDatasets();
+    });
+  }
+  $("sets-reset").addEventListener("click", () => {
+    state.sets = { ...NO_SET_FILTER, order: state.sets.order };  // the order hides nothing
+    drawDatasets();
   });
   $("every").addEventListener("change", (e) => {
     state.every = e.target.checked;
