@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -571,6 +572,68 @@ def test_an_unreadable_run_is_skipped(env: dict[str, Any]) -> None:  # noqa: F81
     (env["store"].root / "0123456789abcdef").mkdir()
     report = build(env, env["tmp"] / "board")
     assert len(report.rows) == 1 and report.skipped[0].startswith("0123456789abcdef")
+
+
+def damage(made: Any) -> None:
+    """Change the predictions of a run, not its record."""
+    file = next((made.path / "predictions").glob("*.jsonl"))
+    file.write_text(file.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+
+
+def hashed_runs(monkeypatch: pytest.MonkeyPatch) -> set[str]:
+    """The ids of the runs whose files are hashed from now on."""
+    from tysirai.runs import store
+
+    found: set[str] = set()
+    real = store.sha256_file
+
+    def noted(path: Path) -> str:
+        found.update(p.name for p in path.parents if (p / "run.json").is_file())
+        return real(path)
+
+    monkeypatch.setattr(store, "sha256_file", noted)
+    store._CHECKED.clear()  # as in a new process
+    return found
+
+
+def test_only_the_files_of_the_chosen_runs_are_hashed(
+    env: dict[str, Any],  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1189"""
+    as_published(env)
+    damage(run(env, limit=2))  # never on a board, so its files are not read
+    made = run(env)
+    hashed = hashed_runs(monkeypatch)
+    report = build(env, env["tmp"] / "board")
+    assert hashed == {made.id} and report.rows[0]["run"] == made.id and report.skipped == []
+
+
+def test_a_chosen_run_with_a_changed_file_is_refused(env: dict[str, Any]) -> None:  # noqa: F811
+    as_published(env)
+    made = run(env)
+    damage(made)
+    with pytest.raises(BoardError, match=rf"no usable run.*{made.id}: files differ") as failed:
+        build(env, env["tmp"] / "board")
+    assert str(failed.value).count("files differ") == 1
+
+
+def test_the_next_run_replaces_one_with_a_changed_file(env: dict[str, Any]) -> None:  # noqa: F811
+    as_published(env)
+    made = run(env)
+    older = RunStore(env["tmp"] / "older")
+    shutil.copytree(made.path, older.path(made.id))
+    file = older.path(made.id) / "run.json"
+    record = json.loads(file.read_text(encoding="utf-8"))
+    file.write_text(json.dumps({**record, "finished": "2000-01-01"}), encoding="utf-8")
+    damage(made)
+    report = build_board(
+        spec(), [older, env["store"]], env["tmp"] / "board",
+        models=published(), protocol=env["protocol"], cards=catalog(env),
+    )  # fmt: skip
+    assert report.rows[0]["run"] == made.id and report.rows[0]["primary"] is not None
+    (why,) = report.skipped
+    assert why.startswith(f"{made.id}: files differ")
 
 
 @pytest.mark.parametrize(

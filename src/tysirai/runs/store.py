@@ -170,6 +170,18 @@ def check_run(folder: Path) -> dict[str, Any]:
 
 
 def _check_run(folder: Path) -> dict[str, Any]:
+    record = _read_record(folder)
+    actual = _files(folder)
+    if actual != record.get("files"):
+        changed = sorted(set(actual.items()) ^ set(record.get("files", {}).items()))
+        raise RunError(
+            f"{folder.name}: files differ from the record: {sorted({k for k, _ in changed})}"
+        )
+    return record
+
+
+def _read_record(folder: Path) -> dict[str, Any]:
+    """The record of a complete run folder. The files that it lists are not checked."""
     path = folder / RUN_FILE
     if not path.is_file():
         raise RunError(f"{folder.name}: no {RUN_FILE}")
@@ -188,12 +200,6 @@ def _check_run(folder: Path) -> dict[str, Any]:
         raise RunError(f"{folder.name}: not a complete {RUN_SCHEMA} run")
     if run_id(record["identity"]) != folder.name or record.get("id") != folder.name:
         raise RunError(f"{folder.name}: the folder name does not match the identity of the run")
-    actual = _files(folder)
-    if actual != record.get("files"):
-        changed = sorted(set(actual.items()) ^ set(record.get("files", {}).items()))
-        raise RunError(
-            f"{folder.name}: files differ from the record: {sorted({k for k, _ in changed})}"
-        )
     return record
 
 
@@ -209,15 +215,18 @@ class RunStore:
     def path(self, rid: str) -> Path:
         return self.root / rid
 
-    def get(self, rid: str) -> Run | None:
-        """The complete run `rid`, checked, or `None` if the store does not have it."""
+    def get(self, rid: str, *, files: bool = True) -> Run | None:
+        """The complete run `rid`, checked, or `None` if the store does not have it.
+
+        With `files=False` only its record is read, to choose between many runs: no file is
+        hashed, and `metrics` is empty. Get the chosen run again, with its files."""
         folder = self.path(rid)
         if not folder.is_dir():
             return None
         if not folder.resolve().is_relative_to(self.root.resolve()):  # a link to a folder outside
             raise RunError(f"{rid}: the run folder is outside the run store")
-        record = check_run(folder)
-        metrics = json.loads((folder / "metrics.json").read_text(encoding="utf-8"))
+        record = check_run(folder) if files else _read_record(folder)
+        metrics = json.loads((folder / "metrics.json").read_text("utf-8")) if files else {}
         return Run(rid, folder, record, metrics, reused=True, extra_models=_extra_models(folder))
 
     def add_model(self, run: Run, model: dict[str, Any]) -> None:

@@ -368,7 +368,7 @@ def build_report(
         except Exception as exc:  # a host error names the model; the report lists all
             problems.append(f"{name}: {exc}")
             continue
-        run, why = _choose(name, model, runs, part.ref, part.accepted)
+        run, why = _choose(name, model, runs, part.ref, part.accepted, skipped=skipped)
         if run is None:
             problems.append(str(why))
         else:

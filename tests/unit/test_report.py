@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 import yaml
 from test_evaluator import env, run  # noqa: F401  (fixtures shared with the evaluator tests)
-from test_leaderboard import as_published, build, published, spec
+from test_leaderboard import as_published, build, damage, hashed_runs, published, spec
 from typer.testing import CliRunner
 
 from tysirai.cli.main import app
@@ -155,6 +155,22 @@ def test_unusable_runs_and_foreign_files_stop_the_report(env: dict[str, Any]) ->
     (env["tmp"] / "tables").mkdir()
     (env["tmp"] / "tables/toy.tex").write_text("by hand", encoding="utf-8")
     with pytest.raises(ReportError, match=r"toy\.tex exists and was not written by this command"):
+        write(env, report())
+
+
+def test_only_the_files_of_the_chosen_runs_are_hashed(
+    env: dict[str, Any],  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1189"""
+    as_published(env)
+    damage(run(env, limit=2))
+    made = run(env)
+    hashed = hashed_runs(monkeypatch)
+    write(env, report())
+    assert hashed == {made.id}
+    damage(made)
+    with pytest.raises(ReportError, match=rf"{made.id}: files differ"):
         write(env, report())
 
 

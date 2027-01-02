@@ -460,7 +460,8 @@ def _check_record(record: dict[str, Any], models: Sequence[dict[str, Any]] = ())
 
 
 def _collect(stores: Sequence[RunStore]) -> tuple[list[Run], list[str]]:
-    """Every readable run of the stores, and the folders that are not.
+    """The record of every readable run of the stores, and the folders that are not. The files
+    of a run are checked when it is chosen (`_choose`), so a large store costs little.
 
     A run id found in several stores is kept once per store: two evaluations of the same
     identity have the same id but may differ (finish time, predictions on other hardware), so
@@ -472,7 +473,7 @@ def _collect(stores: Sequence[RunStore]) -> tuple[list[Run], list[str]]:
     for store in stores:
         for rid in store.ids():
             try:
-                run = store.get(rid)
+                run = store.get(rid, files=False)
                 if run is not None:
                     _check_record(run.record, run.models[1:])
             except (RunError, OSError, ValueError) as exc:
@@ -500,8 +501,10 @@ def _choose(
     ref: str,
     protocol_shas: Collection[str],
     variant: str | None = None,
+    skipped: list[str] | None = None,
 ) -> tuple[Run | None, str | None]:
-    """The run of one model on the protocol `ref`, or why there is none."""
+    """The run of one model on the protocol `ref`, or why there is none. Its files are checked:
+    the next run replaces one with a changed file, which is added to `skipped`."""
     of_model = [r for r in runs if (r.record.get("model") or {}).get("name") == name]
     if not of_model:
         return None, f"{name}: no run"
@@ -554,9 +557,20 @@ def _choose(
             why.append(f"{r.id} did not read every dataset from the variant {variant}")
         else:
             usable.append(r)
-    if not usable:
-        return None, f"{name}: no usable run of {ref}: " + "; ".join(why)
-    return max(usable, key=_order), None
+    damaged: list[str] = []
+    for r in sorted(usable, key=_order, reverse=True):
+        try:
+            whole = RunStore(r.path.parent).get(r.id)
+        except (RunError, OSError, ValueError) as exc:
+            damaged.append(str(exc))
+            continue
+        if whole is None:
+            damaged.append(f"{r.id}: removed during the build")
+            continue
+        if skipped is not None:
+            skipped += [d for d in damaged if d not in skipped]
+        return replace(r, metrics=whole.metrics), None
+    return None, f"{name}: no usable run of {ref}: " + "; ".join(why + damaged)
 
 
 def _mean(values: dict[str, Any], names: list[str], weights: dict[str, float], metric: str) -> Any:
@@ -1746,8 +1760,9 @@ def build_board(
         for part in parts:
             own_name = of_row[part.ref]
             run, why = _choose(
-                own_name, published[own_name], runs, part.ref, part.accepted, spec.data_variant
-            )
+                own_name, published[own_name], runs, part.ref, part.accepted,
+                spec.data_variant, skipped,
+            )  # fmt: skip
             if run is None:
                 problems.append(str(why))
             else:

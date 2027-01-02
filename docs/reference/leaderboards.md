@@ -109,6 +109,11 @@ be read, or whose `run.json` has a field of another type than the build reads (f
 `metric_cards` value that is not a text), is reported and skipped, with the field; when the
 build fails, the skipped runs are listed with the reasons.
 
+The runs are chosen by their `run.json`. Only the files of the chosen runs are then checked
+against their SHA-256, so the time of a build does not grow with the predictions of the other
+runs of the store. When a file of the chosen run was changed, that run is reported and the next
+usable one takes its place; without another one, the build fails and names the changed file.
+
 ## 3. Output
 
 ```
