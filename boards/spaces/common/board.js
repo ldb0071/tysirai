@@ -304,7 +304,7 @@ function filterRows(rows, type, family = ALL, regime = ALL, more = {}) {
     && (regime === ALL || regimeOf(r) === regime)
     && (!query || nameOf(r).toLowerCase().includes(query))
     && (!license || licenseOf(r) === license)
-    && (!maxParams || paramsOf(r) <= maxParams)
+    && (!maxParams || (Number.isFinite(paramsOf(r)) && paramsOf(r) <= maxParams))
     && (!since || r.year >= since)
     && (!leaders || r.rank_group === 1));
 }
@@ -356,10 +356,15 @@ function ciCell(row) {
 
 /** A scale for bars, from 0 to 1: full at the best of `values`, so a column whose best value is
  * 55% still shows the differences. The bar starts at zero; where lower is better (an error in
- * years), its length is the best value divided by the value, so longer is better too. */
+ * years), its length is the best value divided by the value, so longer is better too. Nothing can
+ * be divided by a best error of zero: then the bar is the distance to the worst value. */
 function barScale(values, lower = space().lowerIsBetter) {
   const known = values.filter((v) => v !== null && v !== undefined);
   const best = lower ? Math.min(...known) : Math.max(...known);
+  if (lower && best === 0) {
+    const worst = Math.max(...known);
+    return (v) => (worst ? 1 - v / worst : 1);
+  }
   return (v) => Math.min(1, Math.max(0, (lower ? best / v : v / best) || 0));
 }
 const valueBar = (at) => ({ low: at, high: at, at });
@@ -436,7 +441,7 @@ function gapOf(row, all) {
 }
 
 /** The columns that a card shows at its top, and those in the part that opens. */
-const CARD_TOP = ["Rank", "Group", "Model", "Type"];
+const CARD_TOP = ["Rank", "Model", "Type"];
 const CARD_MORE = ["Input", "Paper", "License", "Training data", "Counted answers (%)", "Made with"];
 
 /** A card per row, with the values of its table row: the name, the rank, the score with its bar and

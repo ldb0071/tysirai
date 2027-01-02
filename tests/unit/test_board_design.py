@@ -49,6 +49,11 @@ const [young, old] = B.table(board, [row(1, 4, [3, 5]), row(2, 8, [6, 10])], fal
   .rows.map((r) => r[3].bar);
 assert.deepStrictEqual(young, { low: 0.6, high: 1, at: 0.75 });
 assert.deepStrictEqual([old.low, old.at, old.high], [0.3, 0.375, 0.5]);
+// an error of zero is the best there is: a full bar, and the others by their distance to it
+const [exact, off] = B.table(board, [row(1, 0, [0, 1]), row(2, 2, [1, 4])], false)
+  .rows.map((r) => r[3].bar);
+assert.deepStrictEqual(exact, { low: 0.75, high: 1, at: 1 });
+assert.deepStrictEqual(off, { low: 0, high: 0.75, at: 0.5 });
 delete globalThis.SPACE.lowerIsBetter;
 const plain = B.table({ averaged: ["X"] }, [{ ...row(1, 0.9), rank_group: undefined }], false);
 assert.strictEqual(plain.ties, null);  // a board without statistics has no groups
@@ -65,7 +70,8 @@ assert.ok(best.leads && !second.leads && !open.leads);
 assert.strictEqual(best.gap, "");
 assert.strictEqual(second.gap, "30.00 behind the first");
 assert.strictEqual(open.gap, "");  // no rank: no place behind the first
-assert.deepStrictEqual(second.facts, [["Parameters (M)", { text: "5.00", value: 5 }]]);
+assert.deepStrictEqual(second.facts.map(([k, c]) => [k, c.text]), [
+  ["Group", "2"], ["Parameters (M)", "5.00"]]);
 assert.deepStrictEqual(second.more.map(([k, c]) => [k, c.text]), [
   ["Paper", "arXiv:2101.1"], ["License", "mit"], ["Training data", "A"]]);
 const [alone] = B.modelCards(board, rows, [full], false);
@@ -78,7 +84,7 @@ const list = [
   { ...row(1, 0.9), model: "lab/Alpha", year: 2025, licenses: { weights: "mit" },
     complexity: { parameters: 5e6 } },
   { ...row(2, 0.8), model: "lab/beta", year: 2021, complexity: { parameters: 5e9 } },
-  { ...row(3, 0.7), model: "lab/gamma" },
+  { ...row(3, 0.7), model: "lab/gamma", complexity: { parameters: null } },
 ];
 const kept = (more) => B.filterRows(list, "all", "all", "all", more).map((r) => r.rank);
 assert.deepStrictEqual(kept({}), [1, 2, 3]);
@@ -256,6 +262,14 @@ const sort = (name) => table().children[0].children[0].children
   const names = svg.children.filter((c) => /^label/.test(c.class));
   assert.strictEqual(svg.children.filter((c) => /^dot /.test(c.class)).length, 4);
   assert.strictEqual(names.length, 4);  // every name is there: a hidden one is shown on its point
+  // two models of the same name have the color of their own type
+  const [one, two] = state.rows;
+  Object.assign(two, { model: "other/m1", type: "vlm" });
+  one.type = "specialized";
+  els.reset.onclick();
+  const dots = els.plot.children.find((c) => c.tag === "svg").children
+    .filter((c) => /^dot /.test(c.class)).map((c) => c.class);
+  assert.notStrictEqual(dots[0], dots[1]);
   assert.ok(svg.children.some((c) => /log scale/.test(c.textContent)));
   // the samples by the number of models that are right: a column per number, and a summary
   samplesTab = node("section");
@@ -267,6 +281,14 @@ const sort = (name) => table().children[0].children[0].children
   const tip = "2 of 2 models: 3 samples (75.00%)";
   assert.ok(within("samples-distribution").some((c) => c.textContent === tip));
   assert.ok(within("samples-summary").some((c) => c.tag === "dd" && c.textContent === "75.00%"));
+  // a board that does not load leaves nothing of the last one, its notes neither
+  assert.strictEqual(dagger.hidden, false);
+  globalThis.fetch = async () => { throw new Error("offline"); };
+  globalThis.SPACE = { ...globalThis.SPACE, title: "Other" };  // another board is selected
+  els.edition.onchange({ target: { value: "live" } });
+  for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+  assert.match(els.status.textContent, /could not be loaded/);
+  assert.deepStrictEqual([els["board-table"].children.length, dagger.hidden], [0, true]);
   console.log("ok");
 })().catch((e) => { console.error(e); process.exit(1); });
 """

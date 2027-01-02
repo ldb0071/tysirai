@@ -482,7 +482,8 @@ function drawPlot() {
   if (!state.board) return;  // no board loaded: the controls change nothing
   const x = $("x-axis").value;
   const y = $("y-axis").value;
-  const pts = B.points(shown(), x, y);
+  // row by row, so that a point has the type of its own model: two models can share a name
+  const pts = shown().flatMap((r) => B.points([r], x, y).map((p) => ({ ...p, type: B.typeOf(r) })));
   const better = B.space().lowerIsBetter ? "Lower" : "Higher";
   $("plot-hint").textContent = `Each point is a model. ${better} is better, and `
     + `${x === "Year" ? "older" : "cheaper"} models are on the left.`;
@@ -506,12 +507,11 @@ function drawPlot() {
   }
   add("text", { x: (L + W - R) / 2, y: H - 10, class: "axis", "text-anchor": "middle" }, across.logs ? `${x}, log scale` : x);
   add("text", { x: 16, y: (T + H - Bm) / 2, class: "axis", "text-anchor": "middle", transform: `rotate(-90 16 ${(T + H - Bm) / 2})` }, B.axisTitle(y));
-  const typed = new Map(shown().map((r) => [r.model.split("/").pop(), B.typeOf(r)]));
   const places = pts.map((p) => ({ x: sx(p.x), y: sy(p.y), width: 6.2 * p.model.length }));
   const sides = B.labelSides(places, { left: L, right: W - R, top: T, bottom: H - Bm });
   pts.forEach((p, i) => {
     const { x: cx, y: cy } = places[i];
-    const dot = add("circle", { cx, cy, r: 6, class: `dot ${typeClass(typed.get(p.model))}` });
+    const dot = add("circle", { cx, cy, r: 6, class: `dot ${typeClass(p.type)}` });
     dot.appendChild(document.createElementNS("http://www.w3.org/2000/svg", "title")).textContent = `${p.model}: ${p.y} (${x} ${p.x})`;
     // next to its point in the drawing: the style shows a hidden name while the pointer is on it
     const left = sides[i] === "left" || (!sides[i] && cx > (L + W - R) / 2);
@@ -674,6 +674,7 @@ function clearBoard() {
     const body = document.getElementById(id);
     if (body) body.hidden = true;
   }
+  for (const note of document.querySelectorAll("[data-mark]")) note.hidden = true;
   drawSamples();  // hides the views of the earlier board
 }
 
