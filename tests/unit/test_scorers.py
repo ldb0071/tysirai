@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
 
 from tysirai.catalog.cards import Cluster
 from tysirai.eval.metrics.card import FAMILIES, in_family
+from tysirai.eval.metrics.multiclass import score_multiclass
+from tysirai.eval.metrics.multilabel import score_multilabel
 from tysirai.eval.protocol import Protocol, load_protocol
-from tysirai.eval.scorers import SCORERS, score_records
+from tysirai.eval.scorers import SCORERS, RecordFile, score_records
 
 PROTOCOLS = sorted((Path(__file__).parents[2] / "catalog" / "protocols").rglob("*.yaml"))
 
@@ -96,3 +100,36 @@ def test_the_interval_draws_the_clusters_of_the_card(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr("tysirai.catalog.tiers.find_card", missing)
     with pytest.raises(ValueError, match="is in no catalog"):
         width()
+
+
+@pytest.mark.parametrize("ref", ["brain/figshare@v1", "cxr/nih14@v1"])
+def test_the_scores_of_a_file_are_kept_as_arrays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ref: str
+) -> None:
+    protocol = load_protocol(ref)
+    family = protocol.family
+    metric: Any = {"multiclass": score_multiclass, "multilabel": score_multilabel}[family]
+    monkeypatch.setitem(metric.__kwdefaults__, "resamples", 20)
+    k = len((protocol.multiclass or protocol.multilabel).classes)  # type: ignore[union-attr]
+    rng = np.random.default_rng(0)
+    given: list[list[float] | None] = rng.dirichlet(np.ones(k), 30).tolist()
+    given[3], given[4] = None, [float("nan")] * k  # both are missing answers
+    single = family == "multiclass"
+    labels = (rng.integers(0, k, 30) if single else rng.integers(0, 2, (30, k))).tolist()
+    want = getattr(protocol, f"score_{family}")(given, labels)
+
+    file = tmp_path / "p.jsonl"
+    rows = zip(given, labels, strict=True)
+    lines = [json.dumps({"sample_id": str(i), "prediction": p, "label": y})
+             for i, (p, y) in enumerate(rows)]  # fmt: skip
+    file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    kinds, score = set(), getattr(Protocol, f"score_{family}")
+
+    def seen(self: Protocol, predictions: list[object], *rest: object) -> object:
+        kinds.update(type(p) for p in predictions)
+        return score(self, predictions, *rest)
+
+    monkeypatch.setattr(Protocol, f"score_{family}", seen)
+    found = score_records(protocol, protocol.datasets[0], RecordFile(file), cluster=None)[0]
+    assert kinds == {np.ndarray, type(None)}  # no list of numbers, which takes four times as much
+    assert found.scores == want

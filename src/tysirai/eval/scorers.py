@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -104,6 +104,17 @@ def _column(records: Records, key: str) -> list[Any]:
     return [r[key] for r in records]
 
 
+def _scores_and_labels(records: Iterable[dict[str, Any]]) -> tuple[list[Any], list[Any]]:
+    """The scores of each sample and its label, in one pass over the records. The scores are kept
+    as an array: a list of numbers takes four times the memory (#1223)."""
+    scores, labels = [], []
+    for r in records:
+        given = r["prediction"]
+        scores.append(None if given is None else np.asarray(given, dtype=np.float64))
+        labels.append(r["label"])
+    return scores, labels
+
+
 def _text(p: Protocol, e: DatasetEntry, r: Records) -> Any:
     return p.score(e, _column(r, "prediction"), _column(r, "label"))
 
@@ -124,17 +135,17 @@ def _binary(p: Protocol, e: DatasetEntry, r: Records, clusters: Clusters = None)
 
 
 def _multilabel(p: Protocol, e: DatasetEntry, r: Records, clusters: Clusters = None) -> Any:
-    return p.score_multilabel(_column(r, "prediction"), _column(r, "label"), clusters)
+    return p.score_multilabel(*_scores_and_labels(r), clusters)
 
 
 def _multiclass(p: Protocol, e: DatasetEntry, r: Records, clusters: Clusters = None) -> Any:
     if not p.prefix_found:
-        return p.score_multiclass(_column(r, "prediction"), _column(r, "label"), clusters)
+        return p.score_multiclass(*_scores_and_labels(r), clusters)
     kept = np.array([x.get("found", True) for x in r], dtype=bool)
-    rows = [x for x, keep in zip(r, kept, strict=True) if keep]
+    rows = (x for x in r if x.get("found", True))
     if clusters is not None:  # numbered again: the interval counts the clusters that are left
         clusters = np.unique(clusters[kept], return_inverse=True)[1]
-    scores = p.score_multiclass(_column(rows, "prediction"), _column(rows, "label"), clusters)
+    scores = p.score_multiclass(*_scores_and_labels(rows), clusters)
     scores.total, scores.no_face = len(kept), int((~kept).sum())
     return scores
 
