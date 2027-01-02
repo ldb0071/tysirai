@@ -292,6 +292,15 @@ first trials (`tysirai.eval.metrics.verification`):
 | `eer` | Over every score as a threshold, the point where the false acceptance rate (negatives at or above it) and the false rejection rate (positives below it) are closest; their mean there. Each positive counts once, the negatives are pooled. Reported with `eer_interval`, the 95% percentile bootstrap interval (2,000 resamples, positives and negatives resampled independently, NumPy `RandomState(0)`). |
 | `eer_roc` | The same over the operating points of scikit-learn `roc_curve` (`drop_intermediate=True`), which can differ from `eer` in the third decimal. |
 | `tar@far<x>` | The share of positives at or above the negative of rank `floor(x% * n)` from the top, counted from 0, as in the evaluation code it is ported from; `tar@far1` is TAR at FAR 1%. Without ties, `floor(x% * n) + 1` negatives are at or above the threshold, slightly more than `x%` (10 of 901 at 1%). |
+| `tar@far0.1`, `tar@far0.01`, `tar@far0.001` | TAR at a FAR of 0.1%, 0.01% and 0.001% (1e-3, 1e-4 and 1e-5 in papers): the highest share of accepted positives while at most `floor(rate * n)` negatives are accepted. This rule is stricter than that of `tar@far1`, which accepts one more. |
+| `min_dcf@0.01`, `min_dcf@0.05` | The lowest detection cost over all thresholds, for the prior of a target trial in the name and a cost of 1 for each error, divided by the prior. Lower is better; a model that refuses every trial has 1, and no model has more. |
+
+**Low rates need long lists.** With fewer than 1,000, 10,000 and 100,000 negatives, a FAR of 0.1%,
+0.01% and 0.001% cannot be measured: the value is `null`, and `undefined` in `metrics.json` gives the
+number of negatives. Use ten times more for a stable value: in a simulation with a TAR of 0.72 at
+0.01%, the standard deviation was 0.070 with 10,000 negatives and 0.027 with 100,000. When one of
+these metrics or `min_dcf` is the primary metric, the run has its interval (`<metric>_interval`) in
+place of that of the EER.
 
 **Lists with many trials per speaker.** This interval takes the trials as independent. When a speaker
 or a face is in many trials, as in the usual lists of all pairs or of 40 speakers with thousands of

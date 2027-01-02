@@ -125,7 +125,7 @@ CORE_METRIC = re.compile(
     r"|class_accuracy|one_off|ap(@[a-z][a-z0-9_]*)?|coco_ap(50|75)?|coco_ar100"
     r"|dice|iou|accuracy|precision|recall|specificity|pooled_dice|pooled_iou|hd95"
     r"|f1|f1_macro_by|balanced_accuracy|f1_macro|auroc|quadratic_kappa"
-    r"|eer|eer_roc|tar@far[1-9][0-9]?"
+    r"|eer|eer_roc|tar@far([1-9][0-9]?|0\.1|0\.01|0\.001)|min_dcf@0\.0[15]"
     r"|auroc_[a-z0-9_]+|ece|brier|(ece|brier)_[a-z0-9_]+"
     r"|aurc|augrc|accuracy@cov([1-9][0-9]?|100)|coverage@err[1-9][0-9]?"
     r"|(exact_match|token_recall)(_closed|_open)?|frechet|mmd)"
@@ -689,7 +689,9 @@ class Protocol(_Strict):
             if any(d.trials is None for d in self.datasets):
                 problems.append("datasets: each dataset of a verification protocol has `trials`")
         elif self.verification is not None or any(d.trials for d in self.datasets):
-            problems.append("verification: only for the verification metrics (eer, tar@far)")
+            problems.append(
+                "verification: only for the verification metrics (eer, tar@far, min_dcf)"
+            )
         by_auroc = {bool(MULTILABEL_METRIC.match(m)) for m in self.core_metrics}
         if len(by_auroc) > 1:
             problems.append("metrics: multi-label metrics are not mixed with other metrics")
@@ -867,7 +869,7 @@ class Protocol(_Strict):
 
     @property
     def is_verification(self) -> bool:
-        """Verification metrics (`eer`, `tar@far<x>`)."""
+        """Verification metrics (`eer`, `tar@far<x>`, `min_dcf@<p>`)."""
         return in_family("verification", self.core_metrics[0])
 
     @property
@@ -1107,7 +1109,9 @@ class Protocol(_Strict):
         """Scores of one dataset with verification metrics (see `score_trials`)."""
         from tysirai.eval.metrics.verification import score_trials
 
-        return score_trials(scores, labels, metrics=self.core_metrics, clusters=clusters)
+        return score_trials(
+            scores, labels, metrics=self.core_metrics, clusters=clusters, primary=self.primary
+        )
 
     def score_sets(self, records: Collection[dict[str, Any]]) -> SetScores:
         """Scores of one dataset with the metrics of generated sets, from the records of the
