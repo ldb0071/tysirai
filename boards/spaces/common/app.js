@@ -281,7 +281,7 @@ function drawDataset() {
   link.hidden = !card || Boolean(set);  // the name in the facts below links to the card already
   if (card) link.setAttribute("href", card);
   $("dataset-facts").replaceChildren(...(set ? [setCard(set, "h3")] : []));
-  drawTable($("dataset-table"), B.datasetTable(shown(), current, state.rows));
+  drawTable($("dataset-table"), B.datasetTable(shown(), current, state.rows, set && set.Samples.value));
   drawGroups(current);
   drawCurves(current);
 }
@@ -416,13 +416,19 @@ function drawSamples() {
   select.value = current;
   drawDistribution(samples, current);
   drawTable(part("read-by"), B.readByTable(samples, current));
-  drawTable(part("hardest"), B.hardestTable(samples, current));
   const pick = part("sample");
   const ids = samples.datasets[current].hardest.map((h) => h.sample_id);
   const id = ids.includes(pick.value) ? pick.value : ids[0];
   pick.replaceChildren(...ids.map((i) => el("option", { value: i }, i)));
   pick.value = id;
-  drawTable(part("sample-table"), B.sampleTable(samples, current, id, shown()));
+  pick.disabled = !ids.length;
+  if (ids.length) {
+    drawTable(part("hardest"), B.hardestTable(samples, current));
+    drawTable(part("sample-table"), B.sampleTable(samples, current, id, shown()));
+  } else {  // none that could be listed without giving its label away
+    part("hardest").replaceChildren(el("p", { class: "empty" }, "No sample is listed for this test set."));
+    part("sample-table").replaceChildren(el("p", { class: "empty" }, "No sample to choose."));
+  }
   drawTable(part("errors"), B.errorsTable(samples, shown()));
   // the confusion of a single-label board, on the pages that have its part
   const model = document.getElementById("samples-model");

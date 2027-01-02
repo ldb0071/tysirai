@@ -114,6 +114,8 @@ th[aria-sort="ascending"] button.sort::after { content: " \2191"; }
 .num { text-align: right; }
 tbody tr:hover td { background: var(--card); }
 .name { position: sticky; left: 0; z-index: 1; }
+thead th { z-index: 2; }  /* over the names that scroll below it */
+thead th.name { z-index: 3; }
 td.name { background: var(--bg); }
 .score { font-weight: 700; }
 /* the groups of the rank: a line before each, and the first one, the models that lead, marked */
@@ -161,8 +163,8 @@ td.name { background: var(--bg); }
 /* The cards of the models */
 .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 290px), 1fr)); gap: 16px; align-items: start; }
 .model-card { position: relative; padding: 16px; border: 1px solid var(--line); border-top: 3px solid var(--type); border-radius: 10px; background: var(--bg); overflow: hidden; }
-.model-card h3 { margin: 0 56px 8px 0; font-size: 16px; line-height: 1.3; overflow-wrap: anywhere; }
-.card-rank { position: absolute; top: 0; right: 0; padding: 4px 12px; border-bottom-left-radius: 10px; font-weight: 700; background: var(--code); }
+.model-card h3 { margin: 0 0 8px; font-size: 16px; line-height: 1.3; overflow-wrap: anywhere; }
+.card-rank { float: right; margin: -16px -16px 4px 10px; padding: 4px 12px; border-bottom-left-radius: 10px; font-weight: 700; background: var(--code); }
 .leads .card-rank { background: var(--accent); color: var(--accent-fg); }
 .card-score { display: flex; align-items: baseline; gap: 8px; margin: 14px 0 8px; color: var(--quiet); font-size: 14px; }
 .card-score strong { font-size: 28px; line-height: 1.1; color: var(--fg); font-variant-numeric: tabular-nums; }
@@ -204,9 +206,9 @@ td.name { background: var(--bg); }
 .panel > :first-child, #groups-body > :first-child, #curves-body > :first-child { margin-top: 0; }
 .panel > :last-child { margin-bottom: 0; }
 .panel .controls { margin-top: 0; }
-[role="tabpanel"] h2, [role="tabpanel"] h3 { margin: 0 0 8px; letter-spacing: -0.01em; }
-[role="tabpanel"] h2 { font-size: 20px; }
-[role="tabpanel"] h3 { font-size: 16px; }
+/* :where, so that the title of a card keeps its own style */
+:where([role="tabpanel"]) h2, :where([role="tabpanel"]) h3 { margin: 0 0 8px; letter-spacing: -0.01em; }
+:where([role="tabpanel"]) h3 { font-size: 16px; }
 .hint { margin: 0 0 8px; color: var(--quiet); font-size: 14px; }
 .controls label:has(select) { font-weight: 600; font-size: 14px; color: var(--quiet); }
 .controls select { height: 36px; padding: 4px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg); font: inherit; font-weight: 400; }

@@ -466,7 +466,7 @@ function modelCards(board, all, rows, everyDataset) {
 }
 
 /** The models ranked on one dataset (lowest first for an error, `lowerIsBetter`). */
-function datasetTable(rows, dataset, all = rows) {
+function datasetTable(rows, dataset, all = rows, total = undefined) {
   const { metric, datasetColumns, samplesTitle } = space();
   const sign = space().lowerIsBetter ? -1 : 1;
   const missing = (v) => v === null || v === undefined;
@@ -496,8 +496,9 @@ function datasetTable(rows, dataset, all = rows) {
       rankCell(r),
     ];
   });
-  // the number of samples is the same for every row as a rule: then it is no column
-  const same = new Set(ranked.map((r) => r.datasets[dataset].n)).size < 2;
+  // as a rule every row has all the samples of the test set (`total`): then it is no column. A row
+  // with fewer (an image without a prediction is not scored) keeps it
+  const same = ranked.every((r) => r.datasets[dataset].n === total);
   return { headers, rows: cells, score: main && main.title, hide: same ? samplesTitle : undefined };
 }
 

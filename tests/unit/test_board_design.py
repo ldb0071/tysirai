@@ -109,16 +109,19 @@ const protocols = { ...board, protocols: [{ ref: "a@v1" }, { ref: "b@v1" }] };
 assert.strictEqual(B.headline(protocols, three)[1].value, "2");
 
 // a test set: a bar for the ranking value, on the scale of all rows. The number of samples is a
-// column only when it differs between the rows
+// column unless every row has the one that the facts of the test set give
 globalThis.SPACE.datasetColumns = [{ key: "accuracy", title: "Accuracy" }];
 globalThis.SPACE.samplesTitle = "Samples";
 const on = (i, accuracy, n) => ({ ...row(i, accuracy), datasets: { X: { accuracy, n } } });
 const both = [on(1, 0.5, 100), on(2, 0.25, 100)];
-const set = B.datasetTable(both, "X");
+const set = B.datasetTable(both, "X", both, 100);
 assert.deepStrictEqual([set.score, set.hide], ["Accuracy", "Samples"]);
 assert.deepStrictEqual(set.rows.map((r) => r[2].bar.at), [1, 0.5]);
 assert.strictEqual(B.datasetTable([both[1]], "X", both).rows[0][2].bar.at, 0.5);
-assert.strictEqual(B.datasetTable([both[0], on(2, 0.25, 99)], "X").hide, undefined);
+const hidden = (rows, total) => B.datasetTable(rows, "X", both, total).hide;
+assert.strictEqual(hidden([both[0], on(2, 0.25, 99)], 100), undefined);
+assert.strictEqual(hidden([on(1, 0.5, 98)], 100), undefined);  // one model, fewer images scored
+assert.strictEqual(hidden(both, undefined), undefined);  // an edition without the facts
 
 // the unit is written once on the y axis, also when the title has it
 assert.strictEqual(B.axisTitle("Classic"), "Classic (%)");
@@ -287,6 +290,11 @@ const sort = (name) => table().children[0].children[0].children
   const tip = "2 of 2 models: 3 samples (75.00%)";
   assert.ok(within("samples-distribution").some((c) => c.textContent === tip));
   assert.ok(within("samples-summary").some((c) => c.tag === "dd" && c.textContent === "75.00%"));
+  // a test set without listed samples says so, and does not speak of filters
+  const said = (id) => within(id).map((c) => c.textContent).join(" ");
+  for (const id of ["samples-hardest", "samples-sample-table"]) {
+    assert.ok(/No sample/.test(said(id)) && !/filters/.test(said(id)), said(id));
+  }
   // a board that does not load leaves nothing of the last one, its notes neither
   assert.strictEqual(dagger.hidden, false);
   globalThis.fetch = async () => { throw new Error("offline"); };
