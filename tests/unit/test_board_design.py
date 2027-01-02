@@ -141,7 +141,8 @@ assert.deepStrictEqual(B.axis([20, 400], true).ticks, [20, 50, 100, 200, 500]);
 assert.ok(B.axis([86, 90], true).ticks.length >= 2);  // a short range has ticks too
 assert.deepStrictEqual(B.axis([2017, 2019]).ticks, [2017, 2018, 2019]);  // no half years
 assert.ok(B.axis([0, 33000]).lo >= 0);  // no negative size
-assert.ok(B.axis([0, 5], true).ticks.every(Number.isFinite));  // zero has no logarithm
+const { ticks } = B.axis([0, 5], true);  // zero has no logarithm
+assert.ok(ticks.length > 1 && ticks.every(Number.isFinite), String(ticks));
 assert.ok(B.axis([7]).ticks.length >= 1);
 assert.deepStrictEqual([0.5, 20, 10000].map((v) => B.tickText(v)), ["0.5", "20", "10,000"]);
 assert.strictEqual(B.tickText(2019, true), "2019");  // a year
@@ -226,12 +227,14 @@ const sort = (name) => table().children[0].children[0].children
   assert.ok(headers().includes("Parameters (M)") && !headers().includes("License"));
   // a search narrows the table, says how many are left, and can be cleared
   const shownRows = () => table().children[1].children.length;
+  const shownNames = () => table().children[1].children
+    .map((tr) => tr.children.find((td) => td.dataset.header === "Model").children[0].textContent);
   const search = (text) => { els.search.value = text; els.search.oninput(); };
   search("m2");
   // typing does not draw the bars and cards from zero again
   const still = ["board-table", "board-cards"].map((id) => els[id].dataset.sorted);
   assert.deepStrictEqual(still, ["1", "1"]);
-  assert.deepStrictEqual([shownRows(), els.count.textContent], [1, "1 of 4 models"]);
+  assert.deepStrictEqual([shownNames(), els.count.textContent], [["m2"], "1 of 4 models"]);
   assert.strictEqual(els.reset.hidden, false);
   search("nothing like this");
   assert.deepStrictEqual([shownRows(), els.count.textContent], [0, "0 of 4 models"]);
@@ -240,7 +243,7 @@ const sort = (name) => table().children[0].children[0].children
   assert.deepStrictEqual([shownRows(), els.search.value, els.reset.hidden], [4, "", true]);
   // the other choices are behind "More filters", with the number of those in use
   els.params.onchange({ target: { value: "10000000" } });
-  assert.deepStrictEqual([shownRows(), els["active-count"].textContent], [2, "(1)"]);
+  assert.deepStrictEqual([shownNames(), els["active-count"].textContent], [["m1", "m2"], "(1)"]);
   els.leaders.onchange({ target: { checked: true } });
   assert.strictEqual(els["active-count"].textContent, "(2)");
   els.reset.onclick();
@@ -262,6 +265,9 @@ const sort = (name) => table().children[0].children[0].children
   const names = svg.children.filter((c) => /^label/.test(c.class));
   assert.strictEqual(svg.children.filter((c) => /^dot /.test(c.class)).length, 4);
   assert.strictEqual(names.length, 4);  // every name is there: a hidden one is shown on its point
+  // right after its point, which the style needs to show it
+  const before = (n) => svg.children[svg.children.indexOf(n) - 1];
+  for (const name of names) assert.match(before(name).class, /^dot /);
   // two models of the same name have the color of their own type
   const [one, two] = state.rows;
   Object.assign(two, { model: "other/m1", type: "vlm" });
@@ -312,6 +318,12 @@ def test_the_table_and_the_axes(tmp_path: Path) -> None:
 @pytest.mark.skipif(NODE is None, reason="node is not installed")
 def test_the_page_marks_the_groups_and_shows_the_notes_in_use(tmp_path: Path) -> None:
     _node(tmp_path, PAGE, COMMON / "board.js", SPACES / "brain" / "config.js", COMMON / "app.js")
+
+
+def test_a_hidden_name_of_the_chart_is_shown_on_its_point() -> None:
+    style = (COMMON / "style.css").read_text(encoding="utf-8")
+    assert re.search(r"#plot \.label-hidden \{[^}]*visibility: hidden", style)
+    assert re.search(r"#plot \.dot:hover \+ \.label \{[^}]*visibility: visible", style)
 
 
 @pytest.mark.parametrize("space", PAGES)
