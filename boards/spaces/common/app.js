@@ -119,7 +119,12 @@ function drawTable(container, data) {
 function drawLeaderboard() {
   if (!state.board) return;  // no board loaded: the controls change nothing
   $("caption").textContent = B.summary(state.board, shown(), state.edition);
-  drawTable($("board-table"), B.table(state.board, shown(), state.every));
+  const data = B.table(state.board, shown(), state.every);
+  drawTable($("board-table"), data);
+  // the note of a mark (dagger, double dagger) is shown when a row has the mark
+  for (const note of document.querySelectorAll("[data-mark]")) {
+    note.hidden = !data.rows.some((r) => r.some((c) => c.text.includes(note.dataset.mark)));
+  }
 }
 
 function drawDataset() {
@@ -516,6 +521,7 @@ async function start() {
         t.setAttribute("aria-selected", String(on));
         $(t.getAttribute("aria-controls")).hidden = !on;
       }
+      tab.scrollIntoView({ block: "nearest", inline: "nearest" });  // the row of tabs scrolls on a phone
     });
   }
   await loadEditions();

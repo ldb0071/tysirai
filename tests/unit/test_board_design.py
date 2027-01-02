@@ -1,0 +1,87 @@
+"""How the board pages start, and the notes below the table."""
+
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+SPACES = Path(__file__).parents[2] / "boards" / "spaces"
+COMMON = SPACES / "common"
+NODE = shutil.which("node")
+PAGES = sorted(p.parent.name for p in SPACES.glob("*/index.html"))
+
+PAGE = r"""
+const assert = require("assert");
+require(process.argv[3]);
+globalThis.SPACES = [];
+globalThis.Board = require(process.argv[2]);
+const els = {};
+const node = (tag) => ({
+  tag, value: "", textContent: "", hidden: false, children: [], dataset: {},
+  pick() { this.value ||= this.children[0]?.value ?? ""; },
+  replaceChildren(...c) { this.children = c; this.pick(); },
+  appendChild(c) { this.children.push(c); this.pick(); return c; },
+  setAttribute(k, v) { this[k] = v; },
+  addEventListener(type, f) { this["on" + type] = f; },
+  querySelectorAll: () => [],
+});
+const notes = ["\u2020", "\u2021"].map((mark) => ({ dataset: { mark }, hidden: false }));
+globalThis.document = {
+  getElementById: (id) => (id === "tab-samples" ? null : (els[id] ||= node(id))),
+  createElement: node, createElementNS: (ns, tag) => node(tag),
+  querySelectorAll: (q) => (q === "[data-mark]" ? notes : []),
+};
+const row = (i, group, more) => ({
+  rank: i, rank_group: group, model: `lab/m${i}`, version: "v1", primary: 1 - i / 10,
+  ci: [0.9 - i / 10, 1 - i / 10], average: {}, groups: {}, datasets: { X: { n: 4 } },
+  complexity: { parameters: 10 ** (5 + i) }, ...more,
+});
+const rows = [row(1, 1), row(2, 1), row(3, 2, { test_overlap: true }), row(4, 3)];
+globalThis.fetch = async (url) => {
+  const body = url.includes("/refs") ? { tags: [] } : url.includes("/revision/") ? { sha: "s" }
+    : { protocol: { ref: "p@v1" }, averaged: ["X"], datasets: [],
+      statistics: { confidence: 0.95 } };
+  const lines = rows.map((r) => JSON.stringify(r)).join("\n");
+  return { ok: true, json: async () => body, text: async () => lines };
+};
+const { start } = require(process.argv[4]);
+(async () => {
+  await start();
+  assert.strictEqual(els.status.textContent, "");
+  const [dagger, double] = notes;
+  assert.deepStrictEqual([dagger.hidden, double.hidden], [false, true]);  // only the marks in use
+  console.log("ok");
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+
+
+def _node(tmp_path: Path, script: str, *args: Path) -> None:
+    file = tmp_path / "checks.js"
+    file.write_text(script, encoding="utf-8")
+    result = subprocess.run(
+        [str(NODE), str(file), *map(str, args)], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_the_page_shows_the_notes_in_use(tmp_path: Path) -> None:
+    _node(tmp_path, PAGE, COMMON / "board.js", SPACES / "brain" / "config.js", COMMON / "app.js")
+
+
+@pytest.mark.parametrize("space", PAGES)
+def test_every_page_starts_with_a_short_text(space: str) -> None:
+    """The table comes soon on a phone: the details of the boards are in a part that opens."""
+    page = (SPACES / space / "index.html").read_text(encoding="utf-8")
+    intro = re.search(r'<p class="intro">(.*?)</p>', page, re.S)
+    assert intro and len(re.sub(r"<[^>]+>", "", intro[1]).split()) <= 40
+    assert '<details class="more">' in page
+    if "not medical devices" in page:
+        assert "not medical devices" in intro[1]  # a warning is not hidden
+    for mark in re.findall(r"<p[^>]*>\s*&([dD]agger);", page):
+        assert f'<p data-mark="&{mark};">' in page
