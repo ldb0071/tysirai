@@ -102,6 +102,18 @@ assert.deepStrictEqual(B.headline(board, three).map((s) => [s.title, s.value, s.
 const protocols = { ...board, protocols: [{ ref: "a@v1" }, { ref: "b@v1" }] };
 assert.strictEqual(B.headline(protocols, three)[1].value, "2");
 
+// a test set: a bar for the ranking value, on the scale of all rows. The number of samples is a
+// column only when it differs between the rows
+globalThis.SPACE.datasetColumns = [{ key: "accuracy", title: "Accuracy" }];
+globalThis.SPACE.samplesTitle = "Samples";
+const on = (i, accuracy, n) => ({ ...row(i, accuracy), datasets: { X: { accuracy, n } } });
+const both = [on(1, 0.5, 100), on(2, 0.25, 100)];
+const set = B.datasetTable(both, "X");
+assert.deepStrictEqual([set.score, set.hide], ["Accuracy", "Samples"]);
+assert.deepStrictEqual(set.rows.map((r) => r[2].bar.at), [1, 0.5]);
+assert.strictEqual(B.datasetTable([both[1]], "X", both).rows[0][2].bar.at, 0.5);
+assert.strictEqual(B.datasetTable([both[0], on(2, 0.25, 99)], "X").hide, undefined);
+
 const a = B.axis([2, 33000], true);  // four orders of magnitude: a tick for each
 assert.deepStrictEqual(a.ticks, [1, 10, 100, 1000, 10000]);
 assert.ok(a.at(2) > 0 && a.at(33000) < 1);
@@ -151,11 +163,14 @@ const row = (i, group, more) => ({
   rank: i, rank_group: group, model: `lab/m${i}`, version: "v1", primary: 1 - i / 10,
   ci: [0.9 - i / 10, 1 - i / 10], average: {}, groups: {}, datasets: { X: { n: 4 } },
   complexity: { parameters: 10 ** (5 + i) }, ...more,
+  datasets: { X: { n: 4, [globalThis.SPACE.metric]: 1 - i / 10 } },
 });
 const rows = [row(1, 1), row(2, 1), row(3, 2, { test_overlap: true }), row(4, 3)];
 globalThis.fetch = async (url) => {
   const body = url.includes("/refs") ? { tags: [] } : url.includes("/revision/") ? { sha: "s" }
-    : { protocol: { ref: "p@v1" }, averaged: ["X"], datasets: [],
+    : { protocol: { ref: "p@v1" }, averaged: ["X"], datasets: [{ name: "X", card: "lab/X@v1",
+      title: "Set X", split: "test", samples: 4, averaged: true, paper: "P", license: "MIT",
+      redistribution: "allowed", commercial: "forbidden", source: "https://x.org/a" }],
       statistics: { confidence: 0.95 } };
   const lines = rows.map((r) => JSON.stringify(r)).join("\n");
   return { ok: true, json: async () => body, text: async () => lines };
@@ -210,6 +225,18 @@ const sort = (name) => table().children[0].children[0].children
   assert.strictEqual(els["active-count"].textContent, "(2)");
   els.reset.onclick();
   assert.deepStrictEqual([shownRows(), els["active-count"].textContent], [4, ""]);
+  const inside = (n) => [n, ...n.children.flatMap(inside)];
+  const within = (id) => inside(els[id]);
+  // the test set chosen: its facts above the table, a bar in it and no column of equal counts
+  assert.ok(within("dataset-facts").some((c) => c.tag === "dd" && c.textContent === "4"));
+  assert.ok(within("dataset-table").some((c) => c.class === "bar"));
+  const sorts = within("dataset-table").filter((c) => c.class === "sort");
+  const setHeads = sorts.map((c) => c.textContent);
+  assert.ok(setHeads.includes("Model") && !setHeads.some((h) => /^(Samples|Images)$/.test(h)));
+  // a card per test set
+  const sets = within("datasets-table").filter((c) => c.class === "set-card");
+  assert.strictEqual(sets.length, 1);
+  assert.ok(inside(sets[0]).some((c) => c.textContent === "Set X"));
   const [svg] = els.plot.children.filter((c) => c.tag === "svg");
   const names = svg.children.filter((c) => /^label/.test(c.class));
   assert.strictEqual(svg.children.filter((c) => /^dot /.test(c.class)).length, 4);
@@ -249,6 +276,14 @@ def test_every_page_starts_with_a_short_text(space: str) -> None:
     assert '<details class="more">' in page
     assert '<header class="hero">' in page and 'id="stats"' in page
     assert 'role="search"' in page and '<details id="more-filters"' in page
+    for part in ('id="dataset-facts"',):
+        assert part in page, part
+    assert '<div id="datasets-table" class="datasets">' in page
+    # every tab but the ranking starts with a title and a line that says what it shows
+    for tab in re.findall(r'<section id="tab-(\w+)".*?</section>', page, re.S):
+        part = page[page.index(f'<section id="tab-{tab}"') :].split("</section>")[0]
+        if tab in ("dataset", "datasets"):
+            assert re.search(r'<div class="section-head">\s*<div>\s*<h2>[^<]+</h2>\s*<p', part), tab
     assert page.count('type="radio" name="view"') == 2 and 'id="board-cards"' in page
     if "not medical devices" in page:
         assert "not medical devices" in intro[1]  # a warning is not hidden

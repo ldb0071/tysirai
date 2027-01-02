@@ -85,20 +85,36 @@
   </section>
 
   <section id="tab-dataset" role="tabpanel" hidden>
-    <div class="controls">
-      <label>Test set <select id="dataset"></select></label>
-      <a id="dataset-card" target="_blank" rel="noopener" hidden>Dataset card</a>
+    <div class="section-head">
+      <div>
+        <h2>Results per test set</h2>
+        <p>Pick a test set to see what it holds, its terms and the score of each model on it.</p>
+      </div>
+      <div class="controls">
+        <label>Test set <select id="dataset"></select></label>
+        <a id="dataset-card" target="_blank" rel="noopener" hidden>Dataset card</a>
+      </div>
     </div>
-    <div id="dataset-table" class="table-wrap"></div>
+    <div class="panel">
+      <div id="dataset-facts"></div>
+    </div>
+    <div class="panel">
+      <div id="dataset-table" class="table-wrap"></div>
+    </div>
   </section>
 
   <section id="tab-datasets" role="tabpanel" hidden>
-    <p>
-      The test sets of <code>str/benchmark@v1</code>, as their dataset cards describe them: source,
-      paper and the terms of the data. Each name links to its card on Hugging Face. The board
-      publishes no images and no labels: the data stays with its authors.
-    </p>
-    <div id="datasets-table" class="table-wrap"></div>
+    <div class="section-head">
+      <div>
+        <h2>The test sets</h2>
+        <p>
+          The test sets of <code>str/benchmark@v1</code>, as their dataset cards describe them: source,
+          paper and the terms of the data. Each name links to its card on Hugging Face. The board
+          publishes no images and no labels: the data stays with its authors.
+        </p>
+      </div>
+    </div>
+    <div id="datasets-table" class="datasets"></div>
   </section>
 
   <section id="tab-analysis" role="tabpanel" hidden>

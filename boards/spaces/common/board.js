@@ -354,19 +354,24 @@ function ciCell(row) {
   return { text: `${low.toFixed(2)} to ${high.toFixed(2)}`, value: low };
 }
 
-/** The bar of a score: where the score (`at`) and the ends of its interval are, from 0 to 1.
- * A full bar is the best end of an interval on the whole board (`all`), so a board where the best
- * model scores 55% still shows the differences. The bar starts at zero; where lower is better (an
- * error in years), its length is the best value divided by the value, so longer is better too. */
+/** A scale for bars, from 0 to 1: full at the best of `values`, so a column whose best value is
+ * 55% still shows the differences. The bar starts at zero; where lower is better (an error in
+ * years), its length is the best value divided by the value, so longer is better too. */
+function barScale(values, lower = space().lowerIsBetter) {
+  const known = values.filter((v) => v !== null && v !== undefined);
+  const best = lower ? Math.min(...known) : Math.max(...known);
+  return (v) => Math.min(1, Math.max(0, (lower ? best / v : v / best) || 0));
+}
+const valueBar = (at) => ({ low: at, high: at, at });
+
+/** The bar of a score: where the score (`at`) and the ends of its interval are on the scale of
+ * the whole board (`all`). */
 function barOf(row, all) {
   if (row.primary === null || row.primary === undefined) return undefined;
-  const lower = space().lowerIsBetter;
   const ends = (r) => (Array.isArray(r.ci) ? [...r.ci, r.primary] : [r.primary]);
-  const values = all.filter((r) => r.primary !== null && r.primary !== undefined).flatMap(ends);
-  const best = lower ? Math.min(...values) : Math.max(...values);
-  const part = (v) => Math.min(1, Math.max(0, (lower ? best / v : v / best) || 0));
+  const part = barScale(all.flatMap(ends));
   const [least, most] = Array.isArray(row.ci) ? row.ci : [row.primary, row.primary];
-  const [low, high] = lower ? [part(most), part(least)] : [part(least), part(most)];
+  const [low, high] = space().lowerIsBetter ? [part(most), part(least)] : [part(least), part(most)];
   return { low, high, at: part(row.primary) };
 }
 
@@ -456,7 +461,7 @@ function modelCards(board, all, rows, everyDataset) {
 }
 
 /** The models ranked on one dataset (lowest first for an error, `lowerIsBetter`). */
-function datasetTable(rows, dataset) {
+function datasetTable(rows, dataset, all = rows) {
   const { metric, datasetColumns, samplesTitle } = space();
   const sign = space().lowerIsBetter ? -1 : 1;
   const missing = (v) => v === null || v === undefined;
@@ -469,17 +474,26 @@ function datasetTable(rows, dataset) {
     return sign * (y - x) || a.model.localeCompare(b.model);
   });
   const headers = ["Rank", "Model", ...datasetColumns.map((c) => c.title), samplesTitle, "Board rank"];
+  // the column of the ranking value has a bar, on the scale of all rows
+  const main = datasetColumns.find((c) => c.key === metric);
+  const part = barScale(all.map((r) => (r.datasets[dataset] || {})[metric]));
+  const valueCell = (column, d) => {
+    const cell = num(asShown(d[column.key], percentOf(column)));
+    return column === main && Number.isFinite(cell.value) ? { ...cell, bar: valueBar(part(d[metric])) } : cell;
+  };
   const cells = ranked.map((r, i) => {
     const d = r.datasets[dataset];
     return [
       { text: String(i + 1), value: i + 1 },
       modelCell(r),
-      ...datasetColumns.map((c) => num(asShown(d[c.key], percentOf(c)))),
+      ...datasetColumns.map((c) => valueCell(c, d)),
       { text: String(d.n), value: d.n },
       rankCell(r),
     ];
   });
-  return { headers, rows: cells };
+  // the number of samples is the same for every row as a rule: then it is no column
+  const same = new Set(ranked.map((r) => r.datasets[dataset].n)).size < 2;
+  return { headers, rows: cells, score: main && main.title, hide: same ? samplesTitle : undefined };
 }
 
 /** The grouping of the age groups of the protocol (`mae_by_group`); a layer of

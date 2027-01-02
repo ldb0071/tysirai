@@ -132,7 +132,8 @@ function drawTable(container, data) {
     }
   }
   // a column without a value in any row takes no room
-  const used = data.headers.map((_, i) => !rows.length || rows.some((r) => r[i].text !== ""));
+  const used = data.headers.map((h, i) => h !== data.hide
+    && (!rows.length || rows.some((r) => r[i].text !== "")));
   const table = el("table");
   const head = el("tr");
   const active = sort && sort.container === container.id ? sort.header : null;
@@ -243,6 +244,26 @@ function drawLeaderboard() {
   }
 }
 
+/** The test sets of the board, each as {column title: cell} (B.datasetsTable). */
+function testSets() {
+  const { headers, rows } = B.datasetsTable(state.board);
+  return rows.map((cells) => Object.fromEntries(headers.map((h, i) => [h, cells[i]])));
+}
+
+const SET_FACTS = [
+  "Samples", "Split", "Year", "Averaged", "License", "Redistribution", "Commercial use", "Source", "Paper",
+];
+
+/** What the card of a test set says, the name first with a link to the card itself. */
+function setCard(set, heading) {
+  const node = el("article", { class: "set-card" });
+  const name = set["Test set"];
+  node.appendChild(el(heading)).appendChild(el("a", { href: name.href, target: "_blank", rel: "noopener" }, name.text));
+  if (set.Title.text) node.appendChild(el("p", { class: "set-title" }, set.Title.text));
+  node.appendChild(factsNode(SET_FACTS.filter((t) => set[t].text).map((t) => [t, set[t]])));
+  return node;
+}
+
 function drawDataset() {
   if (!state.board) return;  // no board loaded: the controls change nothing
   const select = $("dataset");
@@ -250,11 +271,13 @@ function drawDataset() {
   const current = names.includes(select.value) ? select.value : names[0];
   select.replaceChildren(...names.map((n) => el("option", { value: n }, n)));
   select.value = current;
+  const set = testSets().find((s) => s["Test set"].text === current);
   const card = B.datasetLinks(state.board)[current];
   const link = $("dataset-card");
-  link.hidden = !card;
+  link.hidden = !card || Boolean(set);  // the name in the facts below links to the card already
   if (card) link.setAttribute("href", card);
-  drawTable($("dataset-table"), B.datasetTable(shown(), current));
+  $("dataset-facts").replaceChildren(...(set ? [setCard(set, "h3")] : []));
+  drawTable($("dataset-table"), B.datasetTable(shown(), current, state.rows));
   drawGroups(current);
   drawCurves(current);
 }
@@ -370,12 +393,21 @@ function drawSamples() {
 
 function drawDatasets() {
   if (!state.board) return;  // no board loaded: the controls change nothing
-  const data = B.datasetsTable(state.board);
-  if (!data.rows.length) {
+  const sets = testSets();
+  if (!sets.length) {
     $("datasets-table").replaceChildren(el("p", {}, "This edition has no dataset details."));
     return;
   }
-  drawTable($("datasets-table"), data);
+  // a card per test set, under the name of its group when the board has several
+  const groups = [...new Set(sets.map((s) => s.Group.text))];
+  $("datasets-table").replaceChildren(...groups.map((group) => {
+    const own = sets.filter((s) => s.Group.text === group);
+    const node = el("div", { class: "set-group" });
+    if (groups.length > 1) node.appendChild(el("h3", {}, `${group || "Other"} (${own.length})`));
+    const grid = node.appendChild(el("div", { class: "sets" }));
+    for (const set of own) grid.appendChild(setCard(set, "h4"));
+    return node;
+  }));
 }
 
 /** The width of a chart: that of the window, up to 980, so its text has the same size on a phone. */
@@ -587,7 +619,7 @@ async function fetchOk(url, read) {
 function clearBoard() {
   Object.assign(state, { board: null, rows: [], space: null, samples: null });
   for (const id of ["caption", "reading", "count", "active-count"]) $(id).textContent = "";
-  for (const id of ["stats", "board-table", "board-cards", "dataset-table", "datasets-table", "plot", "dataset"]) $(id).replaceChildren();
+  for (const id of ["stats", "board-table", "board-cards", "dataset-facts", "dataset-table", "datasets-table", "plot", "dataset"]) $(id).replaceChildren();
   $("dataset-card").hidden = true;
   for (const id of ["groups-body", "curves-body"]) {
     const body = document.getElementById(id);

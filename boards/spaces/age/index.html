@@ -87,13 +87,24 @@
   </section>
 
   <section id="tab-dataset" role="tabpanel" hidden>
-    <div class="controls">
-      <label>Test set <select id="dataset"></select></label>
-      <a id="dataset-card" target="_blank" rel="noopener" hidden>Dataset card</a>
+    <div class="section-head">
+      <div>
+        <h2>Results per test set</h2>
+        <p>Pick a test set to see what it holds, its terms and the score of each model on it.</p>
+      </div>
+      <div class="controls">
+        <label>Test set <select id="dataset"></select></label>
+        <a id="dataset-card" target="_blank" rel="noopener" hidden>Dataset card</a>
+      </div>
     </div>
-    <div id="dataset-table" class="table-wrap"></div>
+    <div class="panel">
+      <div id="dataset-facts"></div>
+    </div>
+    <div class="panel">
+      <div id="dataset-table" class="table-wrap"></div>
+    </div>
     <div id="groups-body" hidden>
-      <h2>MAE by group</h2>
+      <h3>MAE by group</h3>
       <p>
         The MAE of each model on each group of the test set: the age groups of the protocol,
         and the values of a layer of the dataset card (gender, race) where the runs record it.
@@ -107,20 +118,31 @@
   </section>
 
   <section id="tab-datasets" role="tabpanel" hidden>
-    <p>
-      The test sets of the four protocols, as their dataset cards describe them: source, paper
-      and the terms of the data. The name links to its card. The board publishes no images
-      and no label files: the data stays with its authors, and the runs read local copies of the
-      official releases. The file names of the releases hold labels: for UTKFace, FG-NET and CACD
-      the age, for UTKFace the gender and race codes (except four names of the release, which miss
-      a field) and for CACD the name of the person. So from snapshot 2026.2 on, the sample ids of
-      the predictions are the SHA-256 of the card name and the file name
-      (<code>UTKFace/part1/10_0_0_20170104013211746.jpg</code>), which anyone with the release
-      can compute (<code>python -m tysirai.packs.age.ids tysirai/UTKFace@v1 &lt;folder of the release&gt;</code>).
-      Snapshots 2026.2 and 2026.3 used the earlier card names (<code>UTKFace-Age</code>, ...), so
-      their ids are other ones; snapshot 2026.1 keeps the file names.
-    </p>
-    <div id="datasets-table" class="table-wrap"></div>
+    <div class="section-head">
+      <div>
+        <h2>The test sets</h2>
+        <p>
+          The test sets of the four protocols, as their dataset cards describe them: source, paper
+          and the terms of the data. The name links to its card.
+        </p>
+      </div>
+    </div>
+    <details class="more">
+      <summary>The data stays with its authors: how the sample ids are made</summary>
+      <p>
+        The board publishes no images
+        and no label files: the data stays with its authors, and the runs read local copies of the
+        official releases. The file names of the releases hold labels: for UTKFace, FG-NET and CACD
+        the age, for UTKFace the gender and race codes (except four names of the release, which miss
+        a field) and for CACD the name of the person. So from snapshot 2026.2 on, the sample ids of
+        the predictions are the SHA-256 of the card name and the file name
+        (<code>UTKFace/part1/10_0_0_20170104013211746.jpg</code>), which anyone with the release
+        can compute (<code>python -m tysirai.packs.age.ids tysirai/UTKFace@v1 &lt;folder of the release&gt;</code>).
+        Snapshots 2026.2 and 2026.3 used the earlier card names (<code>UTKFace-Age</code>, ...), so
+        their ids are other ones; snapshot 2026.1 keeps the file names.
+      </p>
+    </details>
+    <div id="datasets-table" class="datasets"></div>
   </section>
 
   <section id="tab-analysis" role="tabpanel" hidden>
