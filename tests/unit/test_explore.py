@@ -81,7 +81,7 @@ def test_age_groups_show_classes() -> None:
 
     from tysirai.runs.explore import Sample, _label, _score
 
-    protocol = SimpleNamespace(classes=[0, 3, 10, 20])
+    protocol = SimpleNamespace(classes=[0, 3, 10, 20], prefix_found=False)
     records = [{"prediction": 2, "label": 12.0}, {"prediction": 3, "label": 9.0}]
     out = [Sample("D", str(i), "x.png", r["label"], r["prediction"]) for i, r in enumerate(records)]
     _score(protocol, None, records, out, "groups")  # type: ignore[arg-type]
@@ -126,9 +126,23 @@ def test_numbers_are_scored_as_the_protocol_clips() -> None:
         {"prediction": None, "label": 20},
     ]
     out = [Sample("D", str(i), "x.png", r["label"], r["prediction"]) for i, r in enumerate(records)]
-    _score(SimpleNamespace(clip=(0, 100)), None, records, out, "number")  # type: ignore[arg-type]
+    protocol = SimpleNamespace(clip=(0, 100), prefix_found=True)
+    _score(protocol, None, records, out, "number")  # type: ignore[arg-type]
     assert [s.values["abs_error"] for s in out] == [10.0, None, None]
     assert [s.values["found"] for s in out] == [True, False, True]
+
+
+@pytest.mark.parametrize(("drops", "expected"), [(True, (None, None)), (False, (True, True))])
+def test_a_class_given_on_the_full_image_is_shown_as_scored(drops: bool, expected: Any) -> None:
+    from types import SimpleNamespace
+
+    from tysirai.runs.explore import Sample, _score
+
+    protocol = SimpleNamespace(classes=[0, 3, 10, 20], prefix_found=drops)
+    out = [Sample("D", "a", "x.png", 12.0, 2)]
+    _score(protocol, None, [{"prediction": 2, "label": 12.0, "found": False}], out, "groups")  # type: ignore[arg-type]
+    assert (out[0].values["correct"], out[0].values["one_off"]) == expected
+    assert out[0].values["found"] is False
 
 
 def test_boxes_are_given_relative_to_the_image() -> None:

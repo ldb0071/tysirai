@@ -30,7 +30,7 @@ from typing import Any, Literal, get_args
 
 from tysirai.eval.metrics.card import card_for
 from tysirai.eval.protocol import Protocol, load_protocol
-from tysirai.eval.scorers import pooled_scores, score_records
+from tysirai.eval.scorers import dropped, pooled_scores, score_records
 from tysirai.runs.compare import CompareError, _averaged, _check, _value, compare_runs, prefix_of
 from tysirai.runs.renamed import protocol_hashes
 from tysirai.runs.store import RUN_SCHEMA, Run, RunStore, canonical_hash, run_id, write_json
@@ -91,7 +91,7 @@ def combine_runs(
             problems += found
             continue
         tables = [own[r.id] for r in members]
-        records[entry.name], counts[entry.name] = _mean_records(tables, share, missing)
+        records[entry.name], counts[entry.name] = _mean_records(tables, share, missing, protocol)
     if problems:
         raise CombineError(problems)
     listed: list[dict[str, Any]] = [
@@ -303,7 +303,7 @@ def _different(
 
 
 def _mean_records(
-    tables: list[Records], weights: Sequence[float], missing: str
+    tables: list[Records], weights: Sequence[float], missing: str, protocol: Protocol
 ) -> tuple[Records, dict[str, int]]:
     """One record per sample, with the fields of the first run and the mean of the predictions;
     and the samples, those that a run did not answer, and those left without an answer."""
@@ -317,7 +317,7 @@ def _mean_records(
         answers = [
             (w, r["prediction"])
             for w, r in zip(weights, same, strict=True)
-            if r["prediction"] is not None and r.get("found", True)
+            if r["prediction"] is not None and not dropped(protocol, r)
         ]
         whole = len(answers) == len(same)
         incomplete += not whole

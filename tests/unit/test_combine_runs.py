@@ -46,6 +46,7 @@ KINDS: dict[str, dict[str, Any]] = {
             for n in ("fold0", "fold1")
         ],
     },
+    "full": {"metrics": ["mae"], "prefix": {**PREFIX, "not_found": "image"}},
 }  # fmt: skip
 
 
@@ -281,6 +282,24 @@ def test_a_face_that_one_run_did_not_find(
     assert row["found"] is found and row["prediction"] == value
 
 
+@pytest.mark.parametrize("missing", ["none", "others"])
+def test_an_answer_on_the_full_image_counts(store: RunStore, missing: Any) -> None:
+    """With `not_found: image` a model answers on the full image, and the sample is scored."""
+    found = [False, False] + [True] * (N - 2)
+    runs = [
+        _made(store, "full", name, _rows([value] * N, [5.0] * N, found=found))
+        for name, value in (("x", 2.0), ("y", 10.0))
+    ]
+    run = combine_runs(runs, missing=missing, store=store)
+    assert [r["prediction"] for r in run.predictions("T")] == [6.0] * N
+    assert [r["found"] for r in run.predictions("T")] == found  # still says what the prefix gave
+    assert run.record["combined"]["datasets"]["T"] == {"samples": N, "incomplete": 0, "missing": 0}
+    assert run.metrics["datasets"]["T"]["mae"] == pytest.approx(1)  # better than 3 and 5
+    assert run.metrics["datasets"]["T"]["failures"] == 0
+    (pair,) = compare_runs([run, runs[0]], resamples=100)["pairs"]
+    assert pair["difference"] == pytest.approx(-2)  # of 1 and 3 years
+
+
 def test_runs_that_have_no_mean_are_refused(store: RunStore) -> None:
     labels = [i % 2 for i in range(N)]
     for kind, word in {"yesno": "binary", "classes": "class numbers"}.items():
@@ -377,12 +396,12 @@ def test_the_command(scored: Any, store: RunStore) -> None:
     assert wrong.exit_code != 0 and "numbers" in wrong.output
 
 
-def test_what_belongs_to_one_model_is_not_in_the_mean() -> None:
+def test_what_belongs_to_one_model_is_not_in_the_mean(store: RunStore) -> None:
     from tysirai.runs.combine import _mean_records
 
     own = {"sample_id": "a", "label": 1, "cut": True, "mass": 0.9, "first": "A"}
     tables = [[{**own, "prediction": [0.2, 0.8]}], [{**own, "prediction": [0.4, 0.6]}]]
-    (made,), _ = _mean_records(tables, [1, 1], "refuse")
+    (made,), _ = _mean_records(tables, [1, 1], "none", load_protocol("toy/single@v1"))
     assert made == {"sample_id": "a", "label": 1, "prediction": pytest.approx([0.3, 0.7])}
 
 

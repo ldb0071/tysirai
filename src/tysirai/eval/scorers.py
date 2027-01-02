@@ -100,6 +100,12 @@ class Scorer:
     """The scores hold a bootstrap interval: `score` also takes `clusters`."""
 
 
+def dropped(protocol: Protocol, record: dict[str, Any]) -> bool:
+    """The prefix found nothing in the sample of the record, which is then not scored. With
+    `not_found: image` the model answers on the full image, and every sample is scored."""
+    return protocol.prefix_found and record.get("found", True) is False
+
+
 def _column(records: Records, key: str) -> list[Any]:
     return [r[key] for r in records]
 

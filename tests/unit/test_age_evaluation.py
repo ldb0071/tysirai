@@ -593,6 +593,68 @@ def test_a_board_does_not_count_the_images_without_a_face(
     assert row["coverage"] == {"all": [4, 4]} and row["ranked"] and row["rank"] == 1
 
 
+def test_an_answer_on_the_full_image_is_scored_again(
+    env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With `not_found: image` the image without a face has an answer, which the run scores: so
+    does everything that reads the run."""
+    from tysirai.models.cards import ModelCard
+    from tysirai.runs import compare
+    from tysirai.runs.explore import Sample, _score
+    from tysirai.runs.leaderboard import BoardSpec, PublishedModel, build, build_board
+
+    protocol = env["protocol"].model_copy(deep=True)
+    protocol.prefix.not_found = "image"
+    files = {"config.json": "a" * 64}
+    model = GraphModel(MODEL)
+    model.loaded_from = "lab/age@v1"
+    model.provenance = {"name": "lab/age@v1", "host": "fs", "revision": "r1", "files": files}
+    run = evaluate(model, protocol, device="cpu", store=env["store"], catalogs=env["catalogs"])
+    records = run.predictions("both")
+    assert [r["found"] for r in records].count(False) == 1
+
+    def mae(run: Any) -> float:
+        values = [run.metrics["datasets"][name]["mae"] for name in ("both", "second")]
+        return float(sum(values) / 2)
+
+    assert build._unanswered(run, protocol) == []
+    out = [Sample("both", r["sample_id"], "x.png", r["label"], r["prediction"]) for r in records]
+    _score(protocol, None, records, out, "number")
+    errors = [s.values["abs_error"] for s in out]
+    assert sum(errors) / len(errors) == pytest.approx(run.metrics["datasets"]["both"]["mae"])
+    monkeypatch.setattr(compare, "load_protocol", lambda ref: protocol)
+    monkeypatch.setattr(build, "dataset_card", lambda ref: find_card(ref, env["catalogs"]).card)
+    other = GraphModel(MODEL)
+    with torch.no_grad():
+        next(other.parameters()).fill_(0.5)
+    half = evaluate(other, protocol, device="cpu", store=env["store"], catalogs=env["catalogs"])
+    (pair,) = compare.compare_runs([run, half], resamples=100)["pairs"]
+    assert pair["difference"] == pytest.approx(mae(run) - mae(half))
+
+    card = {
+        "name": "lab/age", "version": "v1", "kind": "hosted", "task": "toy/age",
+        "interface": {"inputs": {"images": "face"}},
+        "licenses": {"code": "MIT", "weights": "MIT", "training_data": "unknown"},
+    }  # fmt: skip
+    board = {
+        "name": "toy-age", "title": "Toy", "protocol": protocol.ref,
+        "primary": {"metric": "mae"}, "models": ["lab/age@v1"],
+        "statistics": {"resamples": 100},
+    }  # fmt: skip
+    (row,) = build_board(
+        BoardSpec.parse(board),
+        [env["store"]],
+        tmp_path / "board",
+        models=lambda name: PublishedModel(ModelCard.parse(card), files, "r1"),
+        protocol=protocol,
+        cards=lambda ref: find_card(ref, env["catalogs"]).card,
+    ).rows
+    assert row["primary"] == pytest.approx(mae(run)) and row["coverage"]["both"] == [5, 5]
+    text = (tmp_path / "board/predictions/lab/age/v1/both.jsonl").read_text(encoding="utf-8")
+    published = {r["sample_id"]: r["prediction"] for r in map(json.loads, text.splitlines())}
+    assert published == {r["sample_id"]: r["prediction"] for r in records}
+
+
 def test_a_board_spec_names_protocol_or_protocols() -> None:
     from tysirai.runs.leaderboard import BoardError, BoardSpec
 

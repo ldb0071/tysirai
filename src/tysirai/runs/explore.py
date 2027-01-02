@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from tysirai.eval.protocol import Protocol, load_protocol
+from tysirai.eval.scorers import dropped
 from tysirai.hosts.config import home
 from tysirai.runs.renamed import protocol_hashes
 from tysirai.runs.store import Run
@@ -214,9 +215,8 @@ def _score(
     elif how == "number":
         for s, r in zip(out, records, strict=True):
             p = r["prediction"]
-            found = r.get("found", True) is not False
-            s.values["found"] = found
-            if not found or p is None or not math.isfinite(p):
+            s.values["found"] = r.get("found", True) is not False
+            if dropped(protocol, r) or p is None or not math.isfinite(p):
                 s.values["abs_error"] = None
                 continue
             if protocol.clip is not None:
@@ -226,9 +226,8 @@ def _score(
         from tysirai.eval.metrics.regression import class_of
 
         for s, r in zip(out, records, strict=True):
-            found = r.get("found", True) is not False
-            s.values["found"] = found
-            if not found or s.prediction is None:
+            s.values["found"] = r.get("found", True) is not False
+            if dropped(protocol, r) or s.prediction is None:
                 s.values.update(correct=None, one_off=None)
                 continue
             truth = int(class_of(np.asarray([float(s.label)]), protocol.classes)[0])

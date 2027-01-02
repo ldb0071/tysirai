@@ -722,7 +722,11 @@ def test_copies_of_one_run_in_two_stores(env: dict[str, Any]) -> None:  # noqa: 
         assert json.loads(first)["prediction"].endswith("!")  # the later copy, in both orders
 
 
-def test_a_sample_without_a_face_has_no_published_prediction(env: dict[str, Any]) -> None:  # noqa: F811
+def test_a_sample_without_a_face_has_no_published_prediction(
+    env: dict[str, Any],  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(Protocol, "prefix_found", True)  # the protocol drops such a sample
     as_published(env)
     made = run(env)
     path = made.path / "predictions/B.jsonl"

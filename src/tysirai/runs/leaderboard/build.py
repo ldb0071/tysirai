@@ -95,6 +95,7 @@ from tysirai.eval.metrics.multilabel import class_aurocs, metric_name
 from tysirai.eval.metrics.multilabel import fill_missing as fill_multilabel
 from tysirai.eval.metrics.selective import SELECTIVE, selective
 from tysirai.eval.protocol import Protocol, load_protocol, pack_card
+from tysirai.eval.scorers import dropped
 from tysirai.eval.stats import (
     NoCommonSamples,
     Shared,
@@ -801,13 +802,13 @@ def _merged_training(found: list[dict[str, Any]]) -> dict[str, Any]:
 
 def _errors(protocol: Protocol, records: list[dict[str, Any]]) -> list[float]:
     """The absolute error of each sample, as the protocol scores it (clipped prediction); NaN
-    for a sample without a prediction or where the prefix found no face."""
+    for a sample without a prediction or that the prefix dropped."""
     import math
 
     out = []
     for r in records:
         prediction = r["prediction"]
-        if r.get("found", True) is False or prediction is None or not math.isfinite(prediction):
+        if dropped(protocol, r) or prediction is None or not math.isfinite(prediction):
             out.append(math.nan)
             continue
         if protocol.clip is not None:
@@ -1045,7 +1046,7 @@ def _multiclass_scores(
             ]
         )
         probs = np.array([p if ok else [0.0] * k for p, ok in zip(given, scored, strict=True)])
-        lost = [_dropped(protocol, r) for r in records]
+        lost = [dropped(protocol, r) for r in records]
         # nothing scores a dropped sample, and its label may be empty: class 0 in its place
         labels = np.array(
             [0 if gone else int(r["label"]) for r, gone in zip(records, lost, strict=True)]
@@ -1062,11 +1063,6 @@ def _multiclass_scores(
             [f"{name}: run {run.id} scores {again} from its predictions, not {primary}"]
         )
     return ids, parts
-
-
-def _dropped(protocol: Protocol, record: dict[str, Any]) -> bool:
-    """The prefix of the protocol found nothing in the sample, which is then not scored."""
-    return protocol.prefix_found and record.get("found", True) is False
 
 
 def without_dropped(
@@ -1358,7 +1354,7 @@ once per metric of the protocol."""
 
 def _unanswered(run: Run, protocol: Protocol) -> list[str]:
     """The datasets of `protocol` on which `run` left a sample without a usable answer (no
-    prediction, a value that is not finite, or a face that the prefix did not find)."""
+    prediction, a value that is not finite, or a sample that the prefix dropped)."""
     key = (run.id, tuple(entry.name for entry in protocol.datasets))
     if key not in _UNANSWERED:
         if len(_UNANSWERED) >= 4096:  # a long-lived process (the HTTP API) builds many boards
@@ -1367,7 +1363,7 @@ def _unanswered(run: Run, protocol: Protocol) -> list[str]:
             name
             for name in key[1]
             if not all(
-                r.get("found", True) is not False and _answer(r.get("prediction"))
+                not dropped(protocol, r) and _answer(r.get("prediction"))
                 for r in run.predictions(name)
             )
         ]
@@ -1533,7 +1529,7 @@ def _sample_views(
             confusion: dict[str, list[list[int]]] = {}
             for key, runs in models:
                 given = runs[part.ref].predictions(entry.name)
-                records = [r for r in given if not _dropped(protocol, r)]
+                records = [r for r in given if not dropped(protocol, r)]
                 found = _answers(protocol, records)
                 per[key] = {str(r["sample_id"]): a for r, a in zip(records, found, strict=True)}
                 if classes is not None:
@@ -1936,7 +1932,8 @@ def build_board(
             )
         for name, _, model_runs in chosen:
             folder = tmp / "predictions" / _prediction_folder(name)
-            for item, run in ((d, model_runs[p.ref]) for p in parts for d in p.protocol.datasets):
+            for part, item in ((p, d) for p in parts for d in p.protocol.datasets):
+                run = model_runs[part.ref]
                 records = run.predictions(item.name)
                 scores = run.metrics["datasets"][item.name]
                 if len(records) != scores.get("total", scores["n"]):  # total: age, all samples
@@ -1949,12 +1946,10 @@ def build_board(
                 _write_jsonl(
                     folder / f"{item.name}.jsonl",
                     [
-                        # no face found: the model saw no face, and the sample is not scored
+                        # dropped: the model saw no face, and the sample is not scored
                         {
                             "sample_id": i,
-                            "prediction": None
-                            if r.get("found", True) is False
-                            else r["prediction"],
+                            "prediction": None if dropped(part.protocol, r) else r["prediction"],
                         }
                         for i, r in zip(ids, records, strict=True)
                     ],
