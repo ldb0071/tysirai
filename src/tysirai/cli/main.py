@@ -1666,6 +1666,13 @@ def run_command(
             "Repeatable.",
         ),
     ] = None,
+    profile: Annotated[
+        bool,
+        typer.Option(
+            "--profile",
+            help="With --stream: print the time of each node at the end. A run on a GPU is slower.",
+        ),
+    ] = False,
 ) -> None:
     """Run a pipeline file: its source, its graph and its sinks. With --stream, type `pause`,
     `resume`, `set NODE.ARG VALUE` or a command of a pack and Enter while it runs."""
@@ -1677,7 +1684,7 @@ def run_command(
         counts = service.run(
             pipeline, stream=stream, device=device, overrides=_overrides(set_args),
             slots=slots, trust_code=trust_code, commands=sys.stdin if stream else None,
-            do=do or [], place=placement, backend=backend,
+            do=do or [], place=placement, backend=backend, profile=profile,
         )  # fmt: skip
     except ServiceError as exc:
         _fail(exc)
@@ -1685,6 +1692,23 @@ def run_command(
         f"read {counts['read']}, processed {counts['processed']}, skipped {counts['skipped']}, "
         f"paused {counts['paused']}; ended: {counts['ended']}"
     )
+    if profile:
+        _print_times(counts["profile"])
+
+
+def _print_times(rows: list[dict[str, Any]]) -> None:
+    """The time of each thread of a stream run, the slowest first."""
+    table = Table(Column("Nodes of a thread", overflow="fold"))
+    for name in ("Items", "Median ms", "95% ms", "Waited s", "Dropped"):
+        table.add_column(name, justify="right", no_wrap=True)
+    for row in sorted(rows, key=lambda r: -(r["median_ms"] or 0)):
+        times = [(row["median_ms"], 2), (row["p95_ms"], 2), (row["waited_s"], 1)]
+        table.add_row(
+            escape(", ".join(row["nodes"]) or "(graph outputs)"), str(row["items"]),
+            *("" if t is None else f"{t:.{digits}f}" for t, digits in times),
+            str(row["dropped"]),
+        )  # fmt: skip
+    errors.print(table)
 
 
 def _print_checks(checks: list[dict[str, Any]], as_json: bool) -> NoReturn:

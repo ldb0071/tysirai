@@ -72,7 +72,18 @@ Several sources (two cameras, for example) are read in lockstep: each item has o
 10. At the end, the command prints the number of frames read, processed, skipped and read while paused, and why the run ended: `end of file`, `limit`, `cancelled` (a command, a signal, `q` in the window), `file incomplete`, or `end of source` for a source of a pack that gives no reason. With several sources, it is the end of the source that stopped first. Two ends are not a normal success:
     1. **A lost camera.** A camera (or a stream URL) that stops giving frames before `limit` ends the run with an error and exit code 1. The sinks close first, so the video and the log written so far can be read. It is not opened again.
     2. **A cut file.** `file incomplete` means that a file gave fewer frames than its header announces (by more than 2 frames and 2 %) and stopped before the duration of the header, since some containers give the number as an estimate. The run ends with exit code 0 and a warning with both numbers. A container that announces no number of frames cannot be checked.
-11. Ctrl+C, SIGTERM (`kill`, a scheduler) and SIGHUP (a closed terminal) end a run with its sinks closed, so the video and the log written so far can be read. SIGKILL cannot be handled.
+11. `--profile`, with `--stream`, prints the time of each thread after these numbers, the slowest first. Use it when frames are skipped, to find the node that is too slow:
+
+    | Column | What it holds |
+    |---|---|
+    | Nodes of a thread | One node, or the nodes that share a thread (item 5) |
+    | Items | The items that it processed |
+    | Median ms, 95% ms | The time of one item; the items of a batch share its time equally |
+    | Waited s | How long it waited for its input, in all. The slowest node waits little, and the nodes after it wait for it |
+    | Dropped | The items that were skipped before it |
+
+    The time that a node waits to hand over its result is in no column. On a GPU, the time of an item ends when the GPU has finished its work. Each node then waits for the GPU, so a run with `--profile` is slower and can skip more frames than one without it, and the time of a node can hold the work of another node on the same GPU. Without the option nothing is measured. In Python, `StreamExecutor(..., profile=True)` gives the same numbers with `timings()`. A run that ends with an error prints no table.
+12. Ctrl+C, SIGTERM (`kill`, a scheduler) and SIGHUP (a closed terminal) end a run with its sinks closed, so the video and the log written so far can be read. SIGKILL cannot be handled.
 
 ## 5. Before a run: `tysirai doctor`
 

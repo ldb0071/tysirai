@@ -799,3 +799,100 @@ def test_failed_items_are_refused_with_a_constant_link() -> None:
     with pytest.raises(ValueError, match=r"`failed`.*CONSTANT links \['r:y'\]"):
         next(stream.run_indexed(items(3), failed=lambda seq, exc: None))
     assert len(list(stream.run_indexed(items(3)))) == 3
+
+
+def test_the_times_show_the_slow_node_and_what_waits_for_it() -> None:
+    """#1075: one node slowed down on purpose, behind a link that drops items."""
+    edges = {"x": EdgeSpec(policy="LIFO", max=1)}
+    stream = StreamExecutor(graph(), edges=edges, profile=True)
+    stream.eager.node("p").delay = 0.02
+    got = list(stream.run(items(40)))
+    times = stream.timings()
+    assert list(times) == ["p", "q", "r", "s"]  # in the order of the graph
+    assert all(t["items"] == len(got) for t in times.values())
+    assert max(times, key=lambda name: times[name]["median_ms"]) == "p"
+    assert 20 <= times["p"]["median_ms"] <= times["p"]["p95_ms"]
+    assert times["p"]["dropped"] == stream.dropped()["x"] == 40 - len(got) > 0
+    assert times["q"]["dropped"] == 0
+    # q waits while p works, and p hardly waits
+    assert times["q"]["waited_s"] > 0.01 * len(got) > times["p"]["waited_s"]
+    list(stream.run(items(1)))
+    assert stream.timings()["p"]["items"] == 1  # of the last run only
+
+
+def test_nothing_is_measured_without_the_option(monkeypatch: pytest.MonkeyPatch) -> None:
+    import tysirai.runtime.stream as module
+
+    def measured(*args: Any) -> float:
+        raise AssertionError("measured")
+
+    monkeypatch.setattr(module.time, "perf_counter", measured)
+    monkeypatch.setattr(module, "synchronize", measured)
+    stream = StreamExecutor(graph())
+    assert len(list(stream.run(items(5)))) == 5 and stream.timings() == {}
+
+
+def test_the_time_of_an_item_waits_for_its_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    import tysirai.runtime.stream as module
+
+    seen: list[torch.device] = []
+
+    def slow_device(device: torch.device) -> None:  # the work that a GPU still has to do
+        seen.append(device)
+        time.sleep(0.01)
+
+    monkeypatch.setattr(module, "synchronize", slow_device)
+    stream = StreamExecutor(graph(), profile=True)
+    list(stream.run(items(3)))
+    assert seen == [torch.device("cpu")] * 12  # once per node and item
+    assert all(t["median_ms"] >= 10 for t in stream.timings().values())
+
+
+def test_the_time_of_a_batch_is_shared_by_its_items() -> None:
+    edges = {"p:y": EdgeSpec(policy="BATCH", max=4, timeout_ms=1000)}
+    doc = graph().document.model_dump(by_alias=True, exclude_none=True)
+    doc["outputs"] = {"out": "s:y"}  # the outputs cannot read a BATCH key
+    stream = StreamExecutor(
+        Graph.build(doc), executors={"both": ["q", "r"]}, edges=edges, profile=True
+    )
+    stream.eager.node("q").delay = 0.08
+    list(stream.run(items(8)))
+    times = stream.timings()
+    assert times["both"]["nodes"] == ["q", "r"] and times["both"]["items"] == 8
+    assert 20 <= times["both"]["median_ms"] < 80  # a batch of 4 in 80 ms
+
+
+def test_an_item_that_fails_has_no_time() -> None:
+    failed: list[int] = []
+    stream = StreamExecutor(graph(), profile=True)
+    data = [*items(2), {"x": torch.full((2, 3), -1.0)}]
+    done = list(stream.run_indexed(data, failed=lambda seq, error: failed.append(seq)))
+    assert len(done) == 2 and failed == [2]
+    assert [t["items"] for t in stream.timings().values()] == [2, 2, 2, 2]
+
+
+def test_the_items_dropped_before_the_outputs_are_listed() -> None:
+    edges = {"s:y": EdgeSpec(policy="LIFO", max=1)}
+    stream = StreamExecutor(graph(), edges=edges, profile=True)
+    for _ in stream.run(items(30)):
+        time.sleep(0.02)
+    times = stream.timings()
+    assert times[""] == {
+        "nodes": [], "items": 0, "median_ms": None, "p95_ms": None, "waited_s": None,
+        "dropped": stream.dropped()["s:y"],
+    }  # fmt: skip
+    assert times[""]["dropped"] > 0
+
+
+def test_an_executor_of_constants_is_timed() -> None:
+    edges = {"p:y": EdgeSpec(policy="CONSTANT"), "x": EdgeSpec(policy="CONSTANT")}
+    doc = graph().document.model_dump(by_alias=True, exclude_none=True)
+    doc["inputs"]["z"] = "features"
+    doc["nodes"]["s"]["inputs"] = {"a": "p:y", "b": "z"}
+    doc["nodes"] = {name: doc["nodes"][name] for name in ("p", "s")}
+    doc["outputs"] = {"out": "s:y"}
+    stream = StreamExecutor(Graph.build(doc), edges=edges, profile=True)
+    x = torch.ones(2, 3)
+    assert len(list(stream.run([{"x": x, "z": x}] * 3))) == 3
+    times = stream.timings()
+    assert times["p"]["items"] == 1 and times["s"]["items"] == 3

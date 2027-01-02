@@ -1526,3 +1526,35 @@ def test_a_run_names_the_runtime_settings_without_an_effect_once(stream: bool) -
     with pytest.warns(UserWarning, match="settings deterministic of the graph") as caught:
         pipeline.run(d, stream=stream, device="cpu")
     assert sum("have no effect" in str(w.message) for w in caught) == 1
+
+
+def test_a_stream_run_gives_the_time_per_node() -> None:
+    """#1075"""
+    Collect.seen.clear()
+    counts = pipeline.run(slow(), stream=True, device="cpu", profile=True)
+    (row,) = counts["profile"]
+    assert row["nodes"] == ["value"] and row["items"] == counts["processed"]
+    assert row["median_ms"] >= 20 and row["dropped"] == counts["skipped"] > 0
+    assert "profile" not in pipeline.run(slow(), stream=True, device="cpu")
+    with pytest.raises(ValueError, match="the time per node needs a --stream run"):
+        pipeline.run(slow(), device="cpu", profile=True)
+
+
+def test_tysirai_run_prints_the_time_per_node(tmp_path: Path) -> None:
+    from typer.testing import CliRunner
+
+    from tysirai.cli.main import app
+
+    d = slow()
+    d["nodes"]["double"] = {"type": "pipetest.Double@1", "inputs": {"x": "value:y"}}
+    d["nodes"]["sink"]["inputs"]["y"] = "double:y"
+    file = tmp_path / "pipeline.json"
+    file.write_text(json.dumps(d), encoding="utf-8")
+    args = ["run", str(file), "--device", "cpu", "--stream"]
+    result = CliRunner().invoke(app, [*args, "--profile"])
+    assert result.exit_code == 0, result.output
+    rows = [line for line in result.output.splitlines() if "value" in line or "double" in line]
+    assert len(rows) == 2 and "value" in rows[0]  # the slowest first
+    assert "Dropped" in result.output and "Dropped" not in CliRunner().invoke(app, args).output
+    alone = CliRunner().invoke(app, ["run", str(file), "--device", "cpu", "--profile"])
+    assert alone.exit_code == 2 and "--stream" in alone.output

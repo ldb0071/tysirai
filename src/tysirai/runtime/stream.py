@@ -26,15 +26,19 @@ from __future__ import annotations
 import contextlib
 import queue
 import threading
+import time
 import warnings
+from array import array
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
-from typing import Any
+from typing import Any, TypeVar
 
+import numpy as np
 import torch
 
 from tysirai.core.executor import ExecutionError, Executor
 from tysirai.core.graph import Graph
 from tysirai.core.schema.runtime import EdgeSpec
+from tysirai.devices import synchronize
 from tysirai.runtime.control import SetParam
 from tysirai.runtime.links import END, Closed, Link, pin
 
@@ -49,6 +53,9 @@ class StreamExecutor:
 
     `executors` maps an executor name to its node names; nodes not listed get an executor of
     their own. An executor may read only from earlier executors.
+
+    With `profile`, the time of each executor is measured (`timings`). Every item then waits
+    for its device, so a run on a GPU is slower than without it.
     """
 
     def __init__(
@@ -58,7 +65,10 @@ class StreamExecutor:
         executors: dict[str, list[str]] | None = None,
         device: torch.device | str | None = None,
         edges: Mapping[str, EdgeSpec] | None = None,
+        profile: bool = False,
     ) -> None:
+        self.profile = profile
+        self._times: dict[str, _Times] = {}  # those of the last run
         if isinstance(graph, Executor):  # the nodes of a loaded model, with its weights
             self.eager, graph = graph, graph.graph
         else:
@@ -256,6 +266,30 @@ class StreamExecutor:
                     stats["waited_ms"] += 1000 * link.waited
         return out
 
+    def timings(self) -> dict[str, dict[str, Any]]:
+        """With `profile`, the time of each executor in the current run, in the order of the
+        graph: its `nodes`, the `items` it processed, the `median_ms` and `p95_ms` of one item
+        (None without an item), the seconds it `waited_s` for its input, and the items `dropped`
+        by its `LIFO` links. Empty without `profile`.
+
+        The items of a batch share its time equally. The time ends when the device has done
+        its work; on a GPU that several executors use, it can hold work of the others. An
+        item that fails has no time. `""` has the items dropped before the graph outputs, if any.
+        """
+        out: dict[str, dict[str, Any]] = {}
+        for group, times in self._times.items():
+            links = self.links[group].values()
+            out[group] = {
+                "nodes": list(self.groups[group]),
+                **times.summary(),
+                "dropped": sum(link.dropped for link in links if link.policy == "LIFO"),
+            }
+        last = self.links.get("", {}).values() if out else ()
+        if lost := sum(link.dropped for link in last if link.policy == "LIFO"):
+            none = dict.fromkeys(("median_ms", "p95_ms", "waited_s"))
+            out[""] = {"nodes": [], "items": 0, **none, "dropped": lost}
+        return out
+
     def run(self, inputs: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
         """Yield the public outputs of each input that reaches the end of the graph."""
         indexed = self.run_indexed(inputs)
@@ -296,7 +330,9 @@ class StreamExecutor:
                 for group, keys in self.reads.items()
             },
             going_on=failed is not None,
+            timed=self.groups if self.profile else (),
         )
+        self._times = run.times
         self.links = run.links  # for `dropped`; the threads of this run use `run` only
         self.active.set()
         self._owner = run  # a run closed later than a newer one does not end its swaps
@@ -398,7 +434,7 @@ class StreamExecutor:
         names = self.groups[group]
         outputs = self._outputs(group) & {key for keys in self.reads.values() for key in keys}
         control = self._control.setdefault(group, queue.SimpleQueue())
-        links = run.links[group]
+        links, times = run.links[group], run.times.get(group)
         batch = next((k for k, link in links.items() if link.policy == "BATCH"), None)
         if all(link.policy == "CONSTANT" for link in links.values()):
             self._constant_executor(run, group, outputs)
@@ -409,19 +445,21 @@ class StreamExecutor:
                 while True:
                     rows: list[_Row] = []
                     if batch is None:
-                        one = _gather(links)
+                        one = _waited(times, _gather, links)
                         if one is None:
                             break
                         seq, values = one
                     else:
-                        gathered = _gather_batch(links, batch, ahead)
+                        gathered = _waited(times, _gather_batch, links, batch, ahead)
                         constants: dict[str, Any] = {}  # one value for the whole batch
-                        if gathered is None or not _constants(links, constants):
+                        if gathered is None or not _waited(times, _constants, links, constants):
                             break
                         rows = gathered
                     while not control.empty():
                         message = control.get()
                         setattr(self.eager.node(message.node), message.name, message.value)
+                    if times is not None:
+                        times.begin()
                     if batch is None:
                         error = _failure(values)
                         try:
@@ -433,9 +471,13 @@ class StreamExecutor:
                             error = exc
                         if error is not None:
                             values = dict.fromkeys(outputs, _Failed(error))
+                        elif times is not None:
+                            times.end([values])
                         run.send(outputs, seq, values)
                         continue
                     done = self._run_batch(run, names, rows, batch, links, constants, outputs)
+                    if times is not None:
+                        times.end([v for v in done.values() if _failure(v) is None])
                     for seq in sorted(done):  # the groups mix the order of the items
                         run.send(outputs, seq, done[seq])
                 run.finish(outputs)
@@ -502,7 +544,7 @@ class StreamExecutor:
     def _constant_executor(self, run: _Run, group: str, outputs: set[str]) -> None:
         """An executor without a streaming input: its nodes run on the first values of its
         constants, then each time one of them is put again; without inputs, once."""
-        links = run.links[group]
+        links, times = run.links[group], run.times.get(group)
         control = self._control.setdefault(group, queue.SimpleQueue())
         changed = threading.Event()
         for link in links.values():
@@ -513,19 +555,23 @@ class StreamExecutor:
                 while True:
                     changed.clear()  # before the read: a put during it shows on the next wait
                     values: dict[str, Any] = {}
-                    if not _constants(links, values):
+                    if not _waited(times, _constants, links, values):
                         break
                     if last is None or any(values[k] is not last[k] for k in values):
                         while not control.empty():
                             message = control.get()
                             setattr(self.eager.node(message.node), message.name, message.value)
+                        if times is not None:
+                            times.begin()
                         for name in self.groups[group]:
                             self.eager.step(name, values)
+                        if times is not None:
+                            times.end([values])
                         run.send(outputs, seq, values)
                         seq, last = seq + 1, values
                     if not links:
                         break
-                    changed.wait()
+                    _waited(times, changed.wait)
             run.finish(outputs)
         except Closed:
             pass
@@ -537,8 +583,14 @@ class _Run:
     """The links, errors and autograd modes of one call of `run`, shared by its threads only,
     so a thread of a stopped run never writes into a later run."""
 
-    def __init__(self, links: dict[str, dict[str, Link]], going_on: bool = False) -> None:
+    def __init__(
+        self,
+        links: dict[str, dict[str, Link]],
+        going_on: bool = False,
+        timed: Iterable[str] = (),
+    ) -> None:
         self.links = links
+        self.times = {group: _Times() for group in timed}
         self.going_on = going_on  # a failed item ends alone (`failed` of `run_indexed`)
         self.errors: list[BaseException] = []
         self.grad = torch.is_grad_enabled()  # thread-local in torch: the workers copy them
@@ -571,6 +623,49 @@ class _Run:
         for key in keys:
             for link in self.consumers(key):
                 link.put(END)
+
+
+class _Times:
+    """The time that one executor works on its items, and that it waits for them."""
+
+    def __init__(self) -> None:
+        self.items = array("d")  # the seconds of each item: 20 MB a day at 30 per second
+        self.waited = 0.0
+        self.start = 0.0
+
+    def begin(self) -> None:
+        self.start = time.perf_counter()
+
+    def end(self, done: list[dict[str, Any]]) -> None:
+        """The items `done` (their values by key) are ready once their devices are."""
+        if not done:
+            return
+        tensors = (v for values in done for v in values.values() if isinstance(v, torch.Tensor))
+        for device in {t.device for t in tensors}:
+            synchronize(device)
+        each = (time.perf_counter() - self.start) / len(done)
+        self.items.extend([each] * len(done))
+
+    def summary(self) -> dict[str, Any]:
+        found = 1000 * np.array(self.items)  # a copy: the executor may still add to it
+        median, high = np.percentile(found, [50, 95]).tolist() if len(found) else (None, None)
+        return {
+            "items": len(found), "median_ms": median, "p95_ms": high, "waited_s": self.waited,
+        }  # fmt: skip
+
+
+_T = TypeVar("_T")
+
+
+def _waited(times: _Times | None, read: Callable[..., _T], *args: Any) -> _T:
+    """`read(*args)`, whose time is a wait for the input; also when the stream stops in it."""
+    if times is None:
+        return read(*args)
+    start = time.perf_counter()
+    try:
+        return read(*args)
+    finally:
+        times.waited += time.perf_counter() - start
 
 
 class _Failed:

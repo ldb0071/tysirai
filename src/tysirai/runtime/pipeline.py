@@ -325,7 +325,7 @@ def _closure(order: list[str], nodes: Mapping[str, Any], members: Collection[str
     return [n for n in order[first:] if n in need]
 
 
-def _stream_executor(model: Any, inputs: Mapping[str, str]) -> Any:
+def _stream_executor(model: Any, inputs: Mapping[str, str], profile: bool = False) -> Any:
     from tysirai.runtime.stream import StreamExecutor
 
     # by default images keep the newest only; small values (an index) are queued, so the source
@@ -350,7 +350,7 @@ def _stream_executor(model: Any, inputs: Mapping[str, str]) -> Any:
         if group:
             merged.append(group)
     groups = {f"frame_{i}": g for i, g in enumerate(merged)}
-    return StreamExecutor(model.executor, executors=groups or None, edges=edges)
+    return StreamExecutor(model.executor, executors=groups or None, edges=edges, profile=profile)
 
 
 def command(context: RunContext, line: str) -> str:
@@ -502,17 +502,23 @@ def run(
     place: Mapping[str, str] | None = None,
     stop: threading.Event | None = None,
     backend: str | None = None,
+    profile: bool = False,
 ) -> dict[str, Any]:
     """Run a pipeline file; give the numbers of items read, processed, skipped and paused, and why
     the run `ended`: `end of file`, `file incomplete`, `limit`, `cancelled` (also by a sink), or
     `end of source`. A camera that stops giving frames raises `SourceLostError`. `do` are
     commands run once before any sink opens (for example `gallery DIR`); one that fails stops
     the run. `place` (node or component to device) adds to and overrides `runtime.placement`
-    of the file; the other nodes run on `device`. `backend` is the build of every component."""
+    of the file; the other nodes run on `device`. `backend` is the build of every component.
+
+    With `profile`, for a `stream` run, the result has `profile`: the time of each executor
+    (`StreamExecutor.timings`), as a list with its name in `executor`."""
     from tysirai.api import build
     from tysirai.core.schema import read_raw
     from tysirai.devices import as_device, default_device
 
+    if profile and not stream:
+        raise ValueError("the time per node needs a --stream run")
     raw = read_raw(path) if not isinstance(path, Mapping) else dict(path)
     overrides = dict(overrides or {})
     pipeline = split(apply_sets(raw, overrides))
@@ -527,7 +533,8 @@ def run(
     parts = {n: SOURCES[kind](**args) for n, (kind, args) in pipeline.sources.items()}
     source = parts[pipeline.source] if len(parts) == 1 else Zip(parts)
     kinds = pipeline.graph["inputs"]
-    runner = _stream_executor(model, kinds) if stream else None  # checked before any sink opens
+    # checked before any sink opens
+    runner = _stream_executor(model, kinds, profile) if stream else None
     context = RunContext(model, device)  # no stream yet: a `--do` command is applied at once
     for line in do:  # before any sink opens: a refused command truncates no log
         print(command(context, line), file=sys.stderr)
@@ -601,6 +608,8 @@ def run(
         raise SourceLostError(f"{note} ({numbers})")
     if note and counts["ended"] != "cancelled":
         print(f"warning: {note}", file=sys.stderr)
+    if profile and runner is not None:
+        counts["profile"] = [{"executor": k, **v} for k, v in runner.timings().items()]
     return counts
 
 

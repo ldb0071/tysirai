@@ -1848,12 +1848,14 @@ def run(
     place: dict[str, str] | None = None,
     stop: threading.Event | None = None,
     backend: str | None = None,
+    profile: bool = False,
 ) -> dict[str, Any]:
     """Run a pipeline file: its source, its graph and its sinks. In `stream` mode, `commands`
     gives the live commands (`pause`, `resume`, `set NODE.ARG VALUE`, pack commands). Returns the
     counts of items read, processed, skipped and paused, and why the run `ended`; a camera that
     stops giving frames is an error. `stop`, when set, ends the run.
-    `backend` is the build of every model of the graph."""
+    `backend` is the build of every model of the graph. `profile` adds the time of each
+    executor of a `stream` run, as the list `profile`."""
     _check_device(device)
     from pydantic import ValidationError
 
@@ -1870,7 +1872,7 @@ def run(
         counts: dict[str, Any] = run_pipeline(
             pipeline, stream=stream, device=device, overrides=overrides or {},
             slots=slots or {}, trust_code=trust_code, commands=commands, do=list(do),
-            place=place or {}, stop=stop, backend=backend,
+            place=place or {}, stop=stop, backend=backend, profile=profile,
         )  # fmt: skip
     return counts
 
