@@ -131,6 +131,7 @@ def test_the_loss_goes_down_and_the_model_reads_the_text(tmp_path: Path) -> None
     ]  # fmt: skip
     record = json.loads((out / "train.json").read_text(encoding="utf-8"))
     assert record["steps"] == 200
+    assert record["loss"] == {"type": "str.CTC@1"}
     assert not (folder / "training.json").exists()  # the data was given in code: no name
     assert record["graph_blob"] == git_blob((tmp_path / "graph.json").read_bytes())
 
@@ -388,7 +389,8 @@ def test_a_loss_that_is_not_finite_stops_before_the_step(tmp_path: Path) -> None
 
     def nan_loss(*args: Any, **kwargs: Any) -> Any:
         loss = real(*args, **kwargs)
-        return lambda *a: loss(*a) * float("nan")
+        loss.register_forward_hook(lambda _, given, found: found * float("nan"))
+        return loss
 
     def no_step(*a: Any, **k: Any) -> None:
         raise AssertionError("the optimizer stepped on a NaN loss")
@@ -581,7 +583,8 @@ def test_a_resume_may_add_the_flag_of_a_scored_validation_split(tmp_path: Path) 
 
 
 def test_filter_targets_keeps_what_the_decoder_reads(tmp_path: Path) -> None:
-    from tysirai.train.losses import LossError, target_filter
+    from tysirai.train.losses import LossError
+    from tysirai.train.trainer import _filter_targets
 
     texts = ["ab", "a-b", "AB", "abababababa", "aaaaa"]  # aaaaa needs 9 frames, the model has 8
     rows = _data(5).map(lambda r, i: {"text": texts[i]}, with_indices=True)
@@ -595,7 +598,9 @@ def test_filter_targets_keeps_what_the_decoder_reads(tmp_path: Path) -> None:
     assert "filter_targets: kept 2 of 5 samples" in messages  # a-b, 11 > 8 characters, aaaaa
     model = GraphModel(GRAPH)
     with pytest.raises(LossError, match="ctc loss only"):
-        target_filter("cross_entropy", model, "cols:logits")
+        _filter_targets(
+            rows, model, _recipe(tmp_path, loss={"type": "l1", "logits": "cols:logits"}), "images"
+        )
 
 
 def test_filter_targets_counts_the_frames_of_each_image(tmp_path: Path) -> None:

@@ -100,13 +100,7 @@ from tysirai.sampling import GENERATION
 from tysirai.signals import kept as kept_signals
 from tysirai.train import attempts, checkpoint
 from tysirai.train.balance import balanced_draws, class_weights, count_classes, empty_classes
-from tysirai.train.losses import (
-    counted,
-    lost_characters,
-    make_loss,
-    target_fault,
-    target_filter,
-)
+from tysirai.train.losses import CTC, Loss, LossError, find_loss, make_loss
 from tysirai.train.objectives import make_objective
 from tysirai.train.recipe import (
     Adapter,
@@ -465,11 +459,7 @@ def _train(
     total = recipe.steps or batches_per_epoch * (recipe.epochs or 0)
     validated = validation_steps(recipe, batches_per_epoch, total)
     kind = recipe.kind
-    uncertain = None if recipe.loss is None else recipe.loss.uncertain
-    smoothing = 0.0 if recipe.loss is None else recipe.loss.label_smoothing
-    loss_fn = (
-        None if recipe.loss is None else make_loss(kind, model, recipe.scored, uncertain, smoothing)
-    )
+    loss_fn = None if recipe.loss is None else _loss(recipe, model)
     if fsdp and recipe.objective is not None:
         # shortcut: not tested with sharded weights; add it when a pack needs both
         raise TrainingError("objective: not with FSDP2 yet; train with DDP")
@@ -595,12 +585,13 @@ def _train(
     model.train()
     share = device_batch * micro  # rows of a step for one process
     # bce counts some labels of a row and not others, and class weights give the rows other
-    # shares, so the parts are weighted by what they count (losses.counted). Torch averages mixed
+    # shares, so the parts are weighted by what they count (Loss.count). Torch averages mixed
     # rows over their number, also with class weights: equal parts. The column is read alone,
     # without the images, unless a transform of the dataset (with_transform) may need the others
     custom = getattr(rows, "format", {}).get("type") == "custom"
     rule = None if recipe.loss is None else recipe.loss.class_weight
-    uneven = kind == "bce" or (rule is not None and not recipe.mixes)
+    counts = loss_fn is not None and loss_fn.average == "counted"
+    uneven = counts or (rule is not None and not recipe.mixes)
     sampled = recipe.data.sample is not None
     labels: Any = None
     if sampled:  # read once, for the draws of every epoch
@@ -782,20 +773,23 @@ def _train(
                                 class_weight = _balance(
                                     recipe, rows, scores.shape[-1], out, restoring, main
                                 )
-                                loss_fn = make_loss(
-                                    kind, inner, recipe.scored, uncertain, smoothing, class_weight
-                                )
+                                if loss_fn is not None:
+                                    loss_fn = _loss(recipe, inner, class_weight)
                             if parents is not None:  # a probability for each class
                                 classes = torch.eye(scores.shape[-1], device=scores.device)
                                 targets = parents @ classes[torch.as_tensor(targets).long()]
-                            loss = scores if loss_fn is None else loss_fn(scores, targets)
-                            if not uneven:  # every sample counts: equal parts
+                            loss = (
+                                scores
+                                if loss_fn is None
+                                else loss_fn({"scores": scores}, {"target": targets})
+                            )
+                            if loss_fn is None or not uneven:  # every sample counts: equal parts
                                 loss = loss / micro
                             else:  # weighted by its share of what the step counts, times the
                                 # processes, since DDP averages the gradients
                                 if start == 0:
-                                    weight = counted(kind, step_labels, uncertain, class_weight)
-                                here = counted(kind, targets, uncertain, class_weight)
+                                    weight = loss_fn.count({"target": step_labels})
+                                here = loss_fn.count({"target": targets})
                                 loss = loss * (here * world / weight if weight else 0.0)
                         # the second forward pass updates the statistics of a batch norm again
                         buffers = [b.clone() for node in recomputed for b in node.buffers()]
@@ -1183,19 +1177,19 @@ def check_targets(
     row_shape: Callable[[int], Sequence[int]] | None = None,
     what: str = "training",
 ) -> str | None:
-    """Refuse a target that does not fit the loss (`losses.target_fault`): the error has the
+    """Refuse a target that does not fit the loss (`Loss.fault`): the error has the
     first row, by its sample id or its number, and the count of the rows. `shape` is that of the
     loss scores of a batch. Without `data.resize` the frames of a `ctc` model may differ between
     images: `row_shape` then gives the shape for the image of one row. Returns a warning."""
     kind, column = recipe.kind, rows[recipe.data.target]
-    fault = target_fault(kind, model, recipe.scored, shape)
-    bad = [(i, v, why) for i, v in enumerate(column) if (why := fault(v)) is not None]
-    if kind == "ctc" and row_shape is not None:
-        bad = [
-            (i, v, why)
-            for i, v, _ in bad
-            if (why := target_fault(kind, model, recipe.scored, row_shape(i))(v)) is not None
-        ]
+    loss = _loss(recipe, model)
+
+    def fault(value: Any, shape: Sequence[int]) -> str | None:
+        return loss.fault("target", value, {"scores": shape})
+
+    bad = [(i, v, why) for i, v in enumerate(column) if (why := fault(v, shape)) is not None]
+    if isinstance(loss, CTC) and row_shape is not None:
+        bad = [(i, v, why) for i, v, _ in bad if (why := fault(v, row_shape(i))) is not None]
     if bad:
         i, value, why = bad[0]
         names = getattr(rows, "column_names", ())
@@ -1205,7 +1199,7 @@ def check_targets(
             f"{where}: {recipe.data.target} {value!r} does not fit the {kind} loss: {why}; "
             f"{len(bad)} of the {len(rows[recipe.data.target])} {what} rows do not fit"
         )
-    if kind == "ctc" and (lost := lost_characters(model, recipe.scored, column)):
+    if isinstance(loss, CTC) and (lost := loss.lost(column)):
         return (
             f"{lost} of the {len(column)} targets have characters that are not in the alphabet "
             "of the model; the loss leaves them out"
@@ -1264,6 +1258,19 @@ def _balance(
         part.write_text(json.dumps(found) + "\n", encoding="utf-8")
         replace(part, saved)
     return found.get("weights")
+
+
+def _loss(recipe: Recipe, model: GraphModel, class_weight: list[float] | None = None) -> Loss:
+    """The loss of the recipe. `class_weight`: the weights that its rule gave."""
+    made = recipe.loss
+    assert made is not None  # the callers have a target
+    settings = {
+        "uncertain": made.uncertain,
+        "label_smoothing": made.label_smoothing,
+        "class_weight": class_weight,
+    }
+    given = {k: v for k, v in settings.items() if v}  # the recipe refuses those of other losses
+    return make_loss(made.type, model, {"scores": made.logits}, **given)
 
 
 def class_balance(recipe: Recipe, rows: Any, classes: int) -> dict[str, Any]:
@@ -2054,12 +2061,10 @@ def _filter_targets(
     """The rows whose target fits the frames of the loss scores of their own image. With
     `data.resize` every image gives the same count, measured on the first one; without it the
     count is measured once per input size, so each image is decoded."""
-    checks: dict[int, Callable[[str], bool]] = {}
-
-    def fits(target: str, frames: int) -> bool:
-        if frames not in checks:
-            checks[frames] = target_filter(recipe.kind, model, recipe.scored, frames)
-        return checks[frames](target)
+    loss = _loss(recipe, model)
+    if not isinstance(loss, CTC):
+        raise LossError("data.filter_targets applies to the ctc loss only")
+    fits = loss.reads_text
 
     seen: dict[tuple[int, ...], int] = {}
 
@@ -3114,6 +3119,8 @@ def _finish(
         "init": recipe.init
         if isinstance(recipe.init, str)
         else recipe.init.model_dump(by_alias=True),
+        # the name with its version: a changed formula is a new one
+        **({} if recipe.loss is None else {"loss": {"type": find_loss(recipe.loss.type).name}}),
         "steps": steps,
         **({} if early is None else {"stopped_early": early}),
         "tysirai": __version__,
