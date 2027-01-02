@@ -791,3 +791,11 @@ def test_a_failed_item_is_given_to_the_caller_and_the_stream_goes_on() -> None:
     assert [seq for seq, _ in failed] == [2] and "node 'p'" in failed[0][1]
     with pytest.raises(ExecutionError, match="node 'p'"):  # without it, the run fails as before
         list(stream.run_indexed(bad))
+
+
+def test_failed_items_are_refused_with_a_constant_link() -> None:
+    """The link would give the error of one item to every item after it."""
+    stream = StreamExecutor(graph({"edges": {"r:y": {"policy": "CONSTANT"}}}))
+    with pytest.raises(ValueError, match=r"`failed`.*CONSTANT links \['r:y'\]"):
+        next(stream.run_indexed(items(3), failed=lambda seq, exc: None))
+    assert len(list(stream.run_indexed(items(3)))) == 3

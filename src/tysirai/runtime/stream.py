@@ -239,7 +239,8 @@ class StreamExecutor:
     def batched(self) -> dict[str, dict[str, float]]:
         """The `BATCH` links of the current run, per producer key: the number of batches, the
         items in them, the largest batch, the groups of items of one size that ran (as many as
-        the batches when all sizes are equal) and the milliseconds the batches waited in all."""
+        the batches when all sizes are equal) and the milliseconds the batches waited in all.
+        With `failed`, each item of a failed batch that runs again is a group too."""
         out: dict[str, dict[str, float]] = {}
         for links in self.links.values():
             for key, link in links.items():
@@ -282,9 +283,13 @@ class StreamExecutor:
         With `failed`, an error of a node does not stop the run: `failed(number, error)` is
         called in place of the outputs of that input, and the nodes after it skip it. The items
         of a failed batch run again one by one, to find those that fail; this is safe, since
-        the nodes of a batch are rowwise. An error of `inputs`, or of an executor that reads
-        only constants, stops the run as before.
+        the nodes of a batch are rowwise. An error of `inputs` stops the run as before. A graph
+        with a `CONSTANT` link is refused: the link would give the error to every later input.
         """
+        if failed is not None:
+            read = sorted({key for keys in self.reads.values() for key in keys})
+            if constant := [key for key in read if self._policy(key) == "CONSTANT"]:
+                raise ValueError(f"`failed` cannot be used with the CONSTANT links {constant}")
         run = _Run(
             {
                 group: {key: self._link(key, group) for key in keys}
@@ -561,10 +566,12 @@ class _Run:
 
 
 class _Failed:
-    """In place of the values of an item that failed, on its way to the caller."""
+    """In place of the values of an item that failed, on its way to the caller. The error comes
+    without its traceback and its cause: their frames hold the tensors of the failed call."""
 
     def __init__(self, error: Exception) -> None:
-        self.error = error
+        error.__cause__ = error.__context__ = None
+        self.error = error.with_traceback(None)
 
 
 def _failure(values: dict[str, Any]) -> Exception | None:

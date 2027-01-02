@@ -11,6 +11,7 @@ from typing import Any, ClassVar
 import pytest
 import torch
 
+from tysirai.core.executor import ExecutionError
 from tysirai.core.model import GraphModel
 from tysirai.core.node import Node
 from tysirai.core.registry import register_node
@@ -565,7 +566,7 @@ def test_a_request_that_fails_after_its_timeout_gets_the_timeout() -> None:
 
 @register_node("servetest.Full@1")
 class Full(Node):
-    """Has room for one row only."""
+    """Has room for one row, of values up to `most`."""
 
     inputs: ClassVar[dict[str, Port]] = {"x": Tensor("B", "D")}
     outputs: ClassVar[dict[str, Port]] = {"y": Tensor("B", "D", semantic="features")}
@@ -573,12 +574,13 @@ class Full(Node):
 
     def __init__(self) -> None:
         super().__init__()
+        self.most = 100.0
         self.held: list[weakref.ref[torch.Tensor]] = []
         self.free: list[bool] = []
 
     def forward(self, **inputs: Any) -> dict[str, Any]:
         y = 2 * inputs["x"]
-        if len(y) > 1:
+        if len(y) > 1 or y.max() > self.most:
             self.held = [weakref.ref(y), weakref.ref(inputs["x"])]
             raise torch.OutOfMemoryError("no room")
         self.free.append(all(ref() is None for ref in self.held))
@@ -597,4 +599,9 @@ def test_the_memory_of_a_failed_batch_is_free_when_its_requests_run_alone() -> N
     with Server(m) as server:
         futures = [server.submit({"x": torch.full((1, 2), float(i))}) for i in range(3)]
         assert [f.result(30)["y"][0, 0].item() for f in futures] == [0.0, 2.0, 4.0]
-    assert m.executor.node("f").free == [True, True, True]
+        assert m.executor.node("f").free == [True, True, True]
+        # also that of a request that fails alone, when the ones after it run
+        futures = [server.submit({"x": torch.full((1, 2), x)}) for x in (0.0, 60.0, 1.0, 2.0)]
+        assert isinstance(futures[1].exception(30), ExecutionError)
+        assert [futures[i].result(30)["y"][0, 0].item() for i in (0, 2, 3)] == [0.0, 2.0, 4.0]
+    assert m.executor.node("f").free == [True] * 6
