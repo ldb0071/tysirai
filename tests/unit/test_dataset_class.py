@@ -886,3 +886,17 @@ def test_a_protocol_with_several_labels(toy: Dataset, mine: Dataset, tmp_path: P
         mine.new_protocol("x@v1", **make | {"target": {"age": age}})
     assert mine.new_protocol("y@v1", **make | {"target": {"age": age}}).save() == "me/pets/y@v1"
     assert mine.protocol("y-age@v1").check() == []
+
+
+def test_a_dataset_of_texts_is_refused_by_the_check(catalog: Path) -> None:  # noqa: F811
+    def rows(good: str, bad: str) -> datasets.Dataset:
+        texts = [f"{word} film number {i}" for word in (good, bad) for i in range(8)]
+        return datasets.Dataset.from_dict({"text": texts, "mood": ["pos"] * 8 + ["neg"] * 8})
+
+    parts = datasets.DatasetDict({"train": rows("good", "bad"), "test": rows("fine", "poor")})
+    made = Dataset.from_hf(parts, name="me/reviews").new_protocol(
+        "mood@v1", split="test", inputs={"texts": "text"}, target="mood",
+        prediction="mood:probs", metrics=["accuracy"],
+    )  # fmt: skip
+    (problem,) = made.check()
+    assert "the input 'texts' reads 'text' of me/reviews, which is text" in problem

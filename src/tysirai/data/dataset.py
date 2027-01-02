@@ -607,19 +607,21 @@ class DatasetProtocol:
         return protocol_of(self.source)
 
     def check(self) -> list[str]:
-        """What stops an evaluation: a wrong field or metric, or files that are not here."""
+        """What stops an evaluation: a wrong field, input or metric, or files that are not
+        here."""
         from tysirai.eval.evaluator import EvaluationError, resolve_sources
         from tysirai.eval.protocol import ProtocolError
 
         if isinstance(self.target, dict):
             return list(dict.fromkeys(p for one in self.labels for p in one.check()))
+        catalogs = [self.source.found.catalog]
         try:
-            resolve_sources(self.protocol, self.dataset.registry, [self.source.found.catalog])
+            resolve_sources(self.protocol, self.dataset.registry, catalogs)
+            return self.protocol.check_datasets(catalogs)
         except ProtocolError as exc:
             return exc.errors
         except (CatalogError, DataNotFoundError, EvaluationError, ProtocolFileError) as exc:
             return [str(exc)]
-        return []
 
     def scan(self, folder: str | Path) -> dict[str, Any]:
         """Check only the files that this protocol needs; nothing is recorded. The protocol is

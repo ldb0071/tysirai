@@ -1626,3 +1626,57 @@ def test_cut_answers_are_recorded_and_counted(
         run(env)
     monkeypatch.setattr(evaluator, "_predict", real)
     assert run(env).metrics == whole.metrics
+
+
+@pytest.mark.parametrize("kind", ["text", "audio"])
+def test_an_input_that_is_no_image_or_video_is_refused_before_the_model(
+    env: dict[str, Any], kind: str
+) -> None:
+    (file,) = (env["catalogs"][0] / "Toy-STR").glob("*.yaml")
+    card = yaml.safe_load(file.read_text(encoding="utf-8"))
+    card["samples"]["media"]["image"] = kind
+    file.write_text(yaml.safe_dump(card), encoding="utf-8")
+    problems = env["protocol"].check_datasets(env["catalogs"])
+    assert len(problems) == 2 and problems[0].startswith("A: ")
+    assert f"the input 'images' reads 'image' of lab/Toy-STR, which is {kind}" in problems[0]
+    with pytest.raises(EvaluationError, match=f"'images' .* which is {kind}"):
+        evaluate("lab/No-Such-Model", env["protocol"], catalogs=env["catalogs"])
+
+
+@pytest.mark.parametrize("given", [{"backend": "onnx"}, {"task": "toy/str"}])
+def test_a_named_build_is_not_loaded_for_a_protocol_that_does_not_fit(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch, given: dict[str, str]
+) -> None:
+    from tysirai import api, service
+
+    monkeypatch.setattr("tysirai.eval.protocol.load_protocol", lambda *a: env["protocol"])
+    monkeypatch.setattr(api, "load", lambda *a, **k: pytest.fail("the model was loaded"))
+    monkeypatch.setattr(
+        Protocol, "check_datasets", lambda self, catalogs=None: [d.name for d in self.datasets]
+    )
+    with pytest.raises(service.ServiceError, match=r"does not match its datasets: B$"):
+        service.evaluate("lab/Model", "toy/bench", datasets=["B"], **given)
+
+
+@pytest.mark.parametrize(
+    ("made", "way"),
+    [
+        ({"from": ["label"], "join": True}, "join"),
+        ({"from": "label", "map": {"a": "b"}}, "map"),
+        ({"from": "label", "bins": {"low": [0, 1]}}, "bins"),
+        ({"from": "image", "apply": "image.gray@1"}, None),  # it may give an image
+    ],
+)
+def test_an_input_made_of_labels_is_refused_before_the_model(
+    env: dict[str, Any], made: dict[str, Any], way: str | None
+) -> None:
+    data = env["protocol"].model_dump(mode="json", by_alias=True, exclude_none=True)
+    data["inputs"] = {"images": "made"}
+    for one in data["datasets"]:
+        one["fields"] = {"made": made}
+    problems = Protocol.model_validate(data).check_datasets(env["catalogs"])
+    if way is None:
+        assert problems == []
+        return
+    assert len(problems) == 2
+    assert f"reads 'made' of lab/Toy-STR, which is made by {way};" in problems[0]

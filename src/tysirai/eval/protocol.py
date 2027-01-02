@@ -772,6 +772,20 @@ class Protocol(_Strict):
         source = self.inputs if self.verification is None else self.verification.clips
         return set(source.values())
 
+    def _unread(self, kind: str | None, made: Derived | None) -> str | None:
+        """What an input is, when the evaluation cannot give it to the model; else None. `kind` is
+        its type in the card, `made` how it is made from other fields. A verification decodes the
+        audio of its clips, and a VQA protocol feeds images and texts of the card."""
+        if self.is_verification:
+            return None
+        if made is not None:
+            way = next(w for w in ("bins", "map", "join", "apply") if getattr(made, w) is not None)
+            # only a function can give an image
+            return f"made by {way}" if way != "apply" or self.is_vqa else None
+        if self.is_vqa:
+            return None if kind in (None, "image", "text") else kind
+        return kind if kind in ("text", "audio") else None
+
     @property
     def layers(self) -> set[str]:
         """The layers of the dataset that the scores read."""
@@ -942,6 +956,14 @@ class Protocol(_Strict):
             missing = sorted(self.media - set(card.samples.media) - others)
             if missing:
                 problems.append(f"{entry.name}: {card.name} has no media {missing}")
+            for name, media in self.inputs.items():
+                what = self._unread(card.samples.media.get(media), entry.fields.get(media))
+                if what is not None:
+                    reads = "images and texts" if self.is_vqa else "images, videos and arrays"
+                    problems.append(
+                        f"{entry.name}: the input {name!r} reads {media!r} of {card.name}, which "
+                        f"is {what}; an evaluation with {self.primary} reads {reads}"
+                    )
             read = sensitive_inputs(card, self.media, None, entry.fields, {})
             if refused := [n for n in read if n not in self.sensitive_inputs]:
                 problems.append(
