@@ -123,6 +123,10 @@ const errors = { headers: ["Model", "a", "b", "c"], rows: [[
 const shades = B.shaded(errors).rows[0].map((c) => c.heat);
 assert.deepStrictEqual(shades, [undefined, 0.5, 1, undefined]);
 
+// a handful of lines, also for the thousands of samples of a chart of counts
+for (const most of [3, 103, 1240, 33402]) assert.ok(most / B.countStep(most) <= 8, String(most));
+assert.deepStrictEqual([1, 9, 103, 1240].map(B.countStep), [1, 2, 20, 500]);
+
 const a = B.axis([2, 33000], true);  // four orders of magnitude: a tick for each
 assert.deepStrictEqual(a.ticks, [1, 10, 100, 1000, 10000]);
 assert.ok(a.at(2) > 0 && a.at(33000) < 1);
@@ -163,8 +167,9 @@ const node = (tag) => ({
 });
 const views = ["table", "cards"].map((value) => ({ ...node("input"), value }));
 const notes = ["\u2020", "\u2021"].map((mark) => ({ dataset: { mark }, hidden: false }));
+let samplesTab = null;
 globalThis.document = {
-  getElementById: (id) => (id === "tab-samples" ? null : (els[id] ||= node(id))),
+  getElementById: (id) => (id === "tab-samples" ? samplesTab : (els[id] ||= node(id))),
   createElement: node, createElementNS: (ns, tag) => node(tag),
   querySelectorAll: (q) => (q === "[data-mark]" ? notes : q === "[name=view]" ? views : []),
 };
@@ -184,7 +189,7 @@ globalThis.fetch = async (url) => {
   const lines = rows.map((r) => JSON.stringify(r)).join("\n");
   return { ok: true, json: async () => body, text: async () => lines };
 };
-const { start } = require(process.argv[4]);
+const { state, start } = require(process.argv[4]);
 const table = () => els["board-table"].children[0];
 const classes = () => table().children[1].children.map((tr) => tr.class || "");
 const sort = (name) => table().children[0].children[0].children
@@ -252,6 +257,16 @@ const sort = (name) => table().children[0].children[0].children
   assert.strictEqual(svg.children.filter((c) => /^dot /.test(c.class)).length, 4);
   assert.strictEqual(names.length, 4);  // every name is there: a hidden one is shown on its point
   assert.ok(svg.children.some((c) => /log scale/.test(c.textContent)));
+  // the samples by the number of models that are right: a column per number, and a summary
+  samplesTab = node("section");
+  state.samples = { models: ["lab/m1@v1", "lab/m2@v1"], errors: {}, classes: [], types: [],
+    datasets: { X: { n: 4, right: [1, 0, 3], hardest: [], confusion: {} } } };
+  els.reset.onclick();
+  const columns = within("samples-distribution").filter((c) => c.class === "column");
+  assert.strictEqual(columns.length, 2);  // no column for a number without samples
+  const tip = "2 of 2 models: 3 samples (75.00%)";
+  assert.ok(within("samples-distribution").some((c) => c.textContent === tip));
+  assert.ok(within("samples-summary").some((c) => c.tag === "dd" && c.textContent === "75.00%"));
   console.log("ok");
 })().catch((e) => { console.error(e); process.exit(1); });
 """
@@ -292,8 +307,10 @@ def test_every_page_starts_with_a_short_text(space: str) -> None:
     # every tab but the ranking starts with a title and a line that says what it shows
     for tab in re.findall(r'<section id="tab-(\w+)".*?</section>', page, re.S):
         part = page[page.index(f'<section id="tab-{tab}"') :].split("</section>")[0]
-        if tab in ("dataset", "datasets", "analysis"):
+        if tab in ("dataset", "datasets", "analysis", "samples"):
             assert re.search(r'<div class="section-head">\s*<div>\s*<h2>[^<]+</h2>\s*<p', part), tab
+    if 'id="tab-samples"' in page:
+        assert 'id="samples-distribution"' in page and 'id="samples-summary"' in page
     assert page.count('type="radio" name="view"') == 2 and 'id="board-cards"' in page
     if "not medical devices" in page:
         assert "not medical devices" in intro[1]  # a warning is not hidden

@@ -141,30 +141,52 @@
   <section id="tab-samples" role="tabpanel" hidden>
     <p id="samples-none">This edition has no per-sample views, or they could not be loaded.</p>
     <div id="samples-body" hidden>
-      <p>
-        Every prediction of the ranked models, scored against the labels of the run records.
-        Only counts and the published predictions are shown: no label and no image. An answer is right when it equals
-        the label after the normalization of the protocol.
-      </p>
-      <div class="controls">
-        <label>Test set <select id="samples-dataset"></select></label>
+      <div class="section-head">
+        <div>
+          <h2>Sample by sample</h2>
+          <p>
+            Every prediction of the ranked models, scored against the labels of the run records.
+            Only counts and the published predictions are shown: no label and no image. An answer is right when it equals
+            the label after the normalization of the protocol.
+          </p>
+        </div>
+        <div class="controls">
+          <label>Test set <select id="samples-dataset"></select></label>
+        </div>
       </div>
-      <h3>How many models answer each sample right</h3>
-      <div id="samples-read-by" class="table-wrap"></div>
-      <h3>Samples that no model answers right</h3>
-      <p>
-        At most 50 per test set, by sample id. A sample is listed only when its answers cannot
-        give the label away: no model is right, and the question is
-        open. Closed questions (yes or no) are never listed.
-      </p>
-      <div id="samples-hardest" class="table-wrap"></div>
-      <div class="controls">
-        <label>Sample <select id="samples-sample"></select></label>
+      <div class="panel">
+        <h3>How many models answer each sample right</h3>
+        <dl id="samples-summary" class="stats"></dl>
+        <div id="samples-distribution"></div>
+        <details class="more compact">
+          <summary>Show the numbers as a table</summary>
+          <div id="samples-read-by" class="table-wrap"></div>
+        </details>
       </div>
-      <div id="samples-sample-table" class="table-wrap"></div>
-      <h3>Errors by type, over all test sets</h3>
-      <p>No answer; a wrong answer to a closed question; a wrong answer to an open question.</p>
-      <div id="samples-errors" class="table-wrap"></div>
+      <div class="panel">
+        <h3>Errors by type, over all test sets</h3>
+        <p>No answer; a wrong answer to a closed question; a wrong answer to an open question.</p>
+        <div id="samples-errors" class="table-wrap"></div>
+      </div>
+      <div class="panel">
+        <h3>Samples that no model answers right</h3>
+        <p>
+          At most 50 per test set, by sample id. A sample is listed only when its answers cannot
+          give the label away: no model is right, and the question is
+          open. Closed questions (yes or no) are never listed.
+        </p>
+        <div class="split">
+          <div>
+            <div id="samples-hardest" class="table-wrap"></div>
+          </div>
+          <div>
+            <div class="controls">
+              <label>Sample <select id="samples-sample"></select></label>
+            </div>
+            <div id="samples-sample-table" class="table-wrap"></div>
+          </div>
+        </div>
+      </div>
     </div>
   </section>
 

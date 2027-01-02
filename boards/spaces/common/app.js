@@ -358,6 +358,45 @@ function drawCurves(dataset) {
 // the parts of the Samples tab, only on pages that have one (#423): not looked up with $
 const part = (id) => document.getElementById(id === "tab" ? "tab-samples" : `samples-${id}`);
 
+/** How many samples each number of models is right on, as a chart of columns with a summary. */
+function drawDistribution(samples, dataset) {
+  const { models, bars, facts } = B.distribution(samples, dataset);
+  part("summary").replaceChildren(...facts.map(({ title, value, note }) => {
+    const fact = el("div");
+    fact.appendChild(el("dt", {}, title));
+    fact.appendChild(el("dd", {}, value));
+    fact.appendChild(el("dd", { class: "note" }, note));
+    return fact;
+  }));
+  const W = chartWidth(), H = 300, L = 56, R = 10, T = 24, Bm = 48;
+  const { svg, add } = drawing("Samples by the number of models that are right on them", W, H);
+  const most = Math.max(...bars.map((b) => b.count));
+  const step = B.countStep(most);
+  const top = Math.max(1, Math.ceil(most / step)) * step;
+  const sy = (v) => H - Bm - (v / top) * (H - T - Bm);
+  for (let v = 0; v <= top; v += step) {
+    add("line", { x1: L, x2: W - R, y1: sy(v), y2: sy(v), class: "grid" });
+    add("text", { x: L - 8, y: sy(v) + 4, class: "tick", "text-anchor": "end" }, String(v));
+  }
+  const slot = (W - L - R) / bars.length;
+  const wide = Math.min(72, slot * 0.78);
+  const every = Math.ceil(24 / slot);  // as many numbers below the axis as there is room for
+  for (const { right, count, share } of bars) {
+    const x = L + slot * (right + 0.5);
+    if (right % every === 0) add("text", { x, y: H - Bm + 18, class: "tick", "text-anchor": "middle" }, String(right));
+    if (!count) continue;
+    const text = `${right} of ${models} models: ${count} ${count === 1 ? "sample" : "samples"} (${share.toFixed(2)}%)`;
+    add("rect", { x: x - wide / 2, width: wide, y: sy(count), height: sy(0) - sy(count), rx: Math.min(4, wide / 4), class: "column" });
+    if (slot >= 34) add("text", { x, y: sy(count) - 6, class: "value", "text-anchor": "middle" }, String(count));
+    // the whole slot answers to the pointer: a short column is hard to hit
+    const hit = add("rect", { x: x - slot / 2, width: slot, y: T, height: H - Bm - T, class: "hit" });
+    hit.appendChild(document.createElementNS("http://www.w3.org/2000/svg", "title")).textContent = text;
+  }
+  add("text", { x: (L + W - R) / 2, y: H - 8, class: "axis", "text-anchor": "middle" }, `Models that are right (of ${models})`);
+  add("text", { x: 14, y: (T + H - Bm) / 2, class: "axis", "text-anchor": "middle", transform: `rotate(-90 14 ${(T + H - Bm) / 2})` }, "Samples");
+  part("distribution").replaceChildren(svg);
+}
+
 /** The Samples tab, on pages that have it and editions that publish samples.json. */
 function drawSamples() {
   if (!part("tab")) return;
@@ -375,6 +414,7 @@ function drawSamples() {
   const current = names.includes(select.value) ? select.value : names[0];
   select.replaceChildren(...names.map((n) => el("option", { value: n }, n)));
   select.value = current;
+  drawDistribution(samples, current);
   drawTable(part("read-by"), B.readByTable(samples, current));
   drawTable(part("hardest"), B.hardestTable(samples, current));
   const pick = part("sample");
@@ -792,6 +832,7 @@ async function start() {
     width = chartWidth();
     drawPlot();
     drawDataset();
+    drawSamples();
   });
   await loadEditions();
 }

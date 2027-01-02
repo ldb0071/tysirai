@@ -585,6 +585,13 @@ function tickStep(max) {
   return [1, 2, 5, 10].find((s) => max / s <= 5) || 20;
 }
 
+/** The step of an axis of counts from 0 to `max`: 1, 2 or 5 times a power of ten, about five. */
+function countStep(max) {
+  const rough = Math.max(1, max / 6);
+  const ten = 10 ** Math.floor(Math.log10(rough));
+  return [1, 2, 5, 10].find((m) => m * ten >= rough) * ten;
+}
+
 /** Round values from `low` to `high`, about five; no fractions between whole numbers. */
 function roundTicks(low, high, whole) {
   const rough = (high - low) / 5;
@@ -716,12 +723,29 @@ function readByTable(samples, dataset) {
   const d = samples.datasets[dataset];
   const m = samples.models.length;
   const headers = [titleOf(samples, "right", "Read right by"), "Samples", "Share"];
+  const part = barScale(d.right, false);  // the largest share has a full bar
   const rows = d.right.map((count, k) => [
     { text: `${k} of ${m}`, value: k },
     { text: String(count), value: count },
-    num(asShown(count / d.n, true)),
+    { ...num(asShown(count / d.n, true)), bar: valueBar(part(count)) },
   ]).reverse();
   return { headers, rows };
+}
+
+/** The samples of a dataset by the number of models that are right on them, for the chart:
+ * {models, bars: [{right, count, share}], facts: [{title, value, note}]}. */
+function distribution(samples, dataset) {
+  const { n, right } = samples.datasets[dataset];
+  const models = samples.models.length;
+  const bars = right.map((count, k) => ({ right: k, count, share: asShown(count / n, true) }));
+  const size = (count) => `${count} ${count === 1 ? "sample" : "samples"}`;
+  const fact = (title, bar) => ({ title, value: `${bar.share.toFixed(2)}%`, note: size(bar.count) });
+  let seen = 0;
+  const middle = bars.find((b) => (seen += b.count) >= n / 2);
+  return { models, bars, facts: [
+    fact("All models right", bars[models]), fact("No model right", bars[0]),
+    { title: "Typical sample", value: `${middle.right} of ${models}`, note: "models right (median)" },
+  ] };
 }
 
 /** The samples of a dataset that the fewest models read right, with the most common reading. */
@@ -760,12 +784,15 @@ function sampleTable(samples, dataset, sampleId, rows) {
 function errorsTable(samples, rows) {
   const types = samples.types || ERROR_TYPES;
   const headers = ["Board rank", "Model", "Errors", ...types.map(([, t]) => t)];
-  const cells = rows.filter((r) => keyOf(r) in samples.errors).map((r) => {
+  const known = rows.filter((r) => keyOf(r) in samples.errors);
+  // a shade says how the errors split between the types: nothing to say when there is one type
+  const split = types.filter(([k]) => known.some((r) => samples.errors[keyOf(r)][k])).length > 1;
+  const cells = known.map((r) => {
     const e = samples.errors[keyOf(r)];
     const total = types.reduce((n, [k]) => n + e[k], 0);
     return [
       rankCell(r), modelCell(r), { text: String(total), value: total },
-      ...types.map(([k]) => ({ text: String(e[k]), value: e[k] })),
+      ...types.map(([k]) => ({ text: String(e[k]), value: e[k], ...(split && { heat: total ? e[k] / total : 0 }) })),
     ];
   });
   return { headers, rows: cells };
@@ -778,9 +805,13 @@ function confusionTable(samples, dataset, key) {
   const headers = ["Label", ...classes, "No answer"];
   const matrix = ((samples.datasets[dataset] || {}).confusion || {})[key];
   if (!matrix) return { headers, rows: [] };
-  const cells = matrix.map((counts, i) => [
-    { text: classes[i] }, ...counts.map((n) => ({ text: String(n), value: n })),
-  ]);
+  const cells = matrix.map((counts, i) => {
+    const total = counts.reduce((a, b) => a + b, 0);  // the shade is the share of the label
+    return [
+      { text: classes[i] },
+      ...counts.map((n) => ({ text: String(n), value: n, heat: total ? n / total : 0 })),
+    ];
+  });
   return { headers, rows: cells };
 }
 
@@ -791,8 +822,8 @@ const Board = {
   space, LIVE, ALL, X_AXES, AGE_GROUPS, ASCENDING, editions, revision, fileUrl,
   revisionUrl, refsUrl, parseJsonl, groupOrder, datasetOrder, ciHeader, types, typeTitle,
   families, regimes, filterRows, choices, headline, lead, reading, table, datasetTable, groupings, groupTable, shaded, axisTitle,
-  errorCurves, curveTable, tickStep, axis, tickText, labelSides, modelCards, typeOf, yAxes, points, summary, datasetCards, cardUrl, datasetLinks,
-  datasetsTable, protocolRefs, asShown, readByTable, hardestTable, sampleTable, errorsTable, confusionTable,
+  errorCurves, curveTable, tickStep, countStep, axis, tickText, labelSides, modelCards, typeOf, yAxes, points, summary, datasetCards, cardUrl, datasetLinks,
+  datasetsTable, protocolRefs, asShown, readByTable, distribution, hardestTable, sampleTable, errorsTable, confusionTable,
 };
 
 if (typeof module !== "undefined") module.exports = Board;

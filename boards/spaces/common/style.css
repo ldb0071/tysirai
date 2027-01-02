@@ -230,13 +230,24 @@ td.name { background: var(--bg); }
 .panel > .table-wrap :is(th, td).name { width: 40%; }
 tbody td.heat, tbody tr:hover td.heat { background: color-mix(in srgb, var(--accent) calc(var(--heat) * 35%), var(--bg)); }  /* a share, behind its number */
 
+/* Samples: parts side by side, and the chart of the samples */
+#samples-none { max-width: none; margin: 20px 0; padding: 40px 18px; border: 1px dashed var(--line); border-radius: 12px; color: var(--quiet); text-align: center; }
+.split { display: flex; flex-wrap: wrap; gap: 0 16px; align-items: flex-start; }
+.split > div { flex: 1 1 auto; max-width: 100%; }  /* side by side when both tables fit */
+.split > .panel > .table-wrap :is(th, td).name { width: auto; }  /* a share would make the table ask for more room */
+.split p, .split h3 { width: 0; min-width: 100%; }
+#samples-hardest, #samples-sample-table { max-height: 440px; overflow-y: auto; }
+.compact td { padding-top: 2px; padding-bottom: 2px; }
+.compact .bar { height: 8px; }
+
 [data-mark] { color: var(--muted); font-size: 14px; }
 
 @media (max-width: 600px) {
   .panel, #groups-body, #curves-body { padding: 12px; }
   .section-head { margin: 12px 0; }
   .section-head h2 { font-size: 20px; }
-  table .bar { display: none; }  /* the score stays in view next to the name; the cards have the bar */
+  .compact .bar { width: 64px; }
+  td:not(.compact td) > .bar { display: none; }  /* the score stays in view next to the name; the cards have the bar */
   main { padding: 12px 16px 40px; }
   .hero { padding: 0 12px 10px; }
   .hero nav { padding: 6px 0; margin-bottom: 8px; }
@@ -267,7 +278,16 @@ tbody td.heat, tbody tr:hover td.heat { background: color-mix(in srgb, var(--acc
   td.name { min-width: 36vw; max-width: 36vw; white-space: normal; overflow-wrap: anywhere; }
 }
 
-#plot svg, #curves-plot svg { display: block; width: 100%; height: auto; }
+#plot svg, #curves-plot svg, #samples-distribution svg { display: block; width: 100%; height: auto; }
+#samples-distribution .grid { stroke: var(--line); }
+#samples-distribution .tick { fill: var(--muted); font-size: 12px; }
+#samples-distribution .value { fill: var(--fg); font-size: 12px; font-weight: 600; }
+#samples-distribution .axis { fill: var(--fg); font-size: 13px; }
+#samples-distribution .column { fill: var(--accent); }
+#samples-distribution .hit { fill: transparent; }
+#samples-distribution .hit:hover { fill: color-mix(in srgb, var(--accent) 12%, transparent); }
+#samples-summary { margin: 0 0 12px; }
+#samples-summary .note { color: var(--quiet); font-size: 13px; font-weight: 400; }
 #plot .grid, #curves-plot .grid { stroke: var(--line); }
 #plot .tick, #plot .label, #curves-plot .tick { fill: var(--muted); font-size: 11px; }
 #plot .axis, #curves-plot .axis { fill: var(--fg); font-size: 13px; }
