@@ -316,6 +316,7 @@ predictions (`tysirai.eval.stats`, built on `scipy.stats.bootstrap`):
    a model that was chosen on the scored split (`selected` in the leak check), and a model whose
    training data share samples with the test by a reviewed overlap report. `not_ranked` of a row
    gives the reasons: `test_overlap`, `coverage` (item 15), `selected_on_test`, `shared_samples`.
+   The line above the table of a Space says them in words.
    A ranked row does not have the field. Snapshots built before one of these rules ranked such rows; `statistics.method` of `board.json` says
    which rule a snapshot used.
 17. **Cards of the build.** The build scores the predictions again with the installed metric

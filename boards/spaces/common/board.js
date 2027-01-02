@@ -63,7 +63,7 @@ function parseJsonl(text) {
   return rows.sort((a, b) => (order(a) === order(b) ? 0 : order(a) < order(b) ? -1 : 1));
 }
 
-/** The rank of a row, or "unranked": too few samples answered, or trained on test images. */
+/** The rank of a row, or "unranked"; the line above the table says why (`notRankedNote`). */
 function rankCell(r) {
   return r.rank === null || r.rank === undefined
     ? { text: "unranked", value: undefined }
@@ -493,6 +493,21 @@ function protocolRefs(board) {
   return board.protocols ? board.protocols.map((p) => p.ref) : [board.protocol.ref];
 }
 
+/** Why a row has no rank (`not_ranked` of the build). */
+const NOT_RANKED = {
+  test_overlap: "may be trained on test images",
+  coverage: "too few samples answered",
+  selected_on_test: "chosen on the test split",
+  shared_samples: "its training data share samples with the test",
+};
+
+/** The rows without a rank, each with its reasons; empty for an edition that does not have them. */
+function notRankedNote(rows) {
+  const named = rows.filter((r) => (r.not_ranked || []).length).map((r) =>
+    `${r.model.split("/").pop()} (${r.not_ranked.map((w) => NOT_RANKED[w] || w).join("; ")})`);
+  return named.length ? ` Not ranked: ${named.join(", ")}.` : "";
+}
+
 function summary(board, rows, edition) {
   const where = edition === LIVE ? "live board" : `snapshot ${edition}`;
   const groups = ciHeader(board, rows)
@@ -500,7 +515,7 @@ function summary(board, rows, edition) {
     : "";
   return (
     `${rows.length} models on ${protocolRefs(board).join(", ")}, ranked by ` +
-    `${space().ranking.replace("{n}", String(board.averaged.length))} (${where}).${groups}${madeWithNote(board)}`
+    `${space().ranking.replace("{n}", String(board.averaged.length))} (${where}).${groups}${notRankedNote(rows)}${madeWithNote(board)}`
   );
 }
 

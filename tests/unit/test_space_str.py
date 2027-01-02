@@ -76,6 +76,12 @@ assert.strictEqual(noArxiv.rows[0][noArxiv.headers.indexOf("Paper")].text, "");
 const parsed = B.parseJsonl(rows.slice().reverse().map((r) => JSON.stringify(r)).join("\n") + "\n");
 assert.deepStrictEqual(parsed.map((r) => r.rank), [1, 2]);
 assert.ok(B.summary(board, rows, "2026.1").endsWith("(snapshot 2026.1)."));
+// why a row has no rank (#1180); a reason that the page does not know is shown as it is
+const off = (model, ...why) => ({ ...rows[0], model, rank: null, not_ranked: why });
+const some = [rows[0], off("lab/A", "selected_on_test", "coverage"), off("lab/B", "new_rule")];
+assert.ok(B.summary(board, some, "2026.1").endsWith(
+  "(snapshot 2026.1). Not ranked: A (chosen on the test split; too few samples answered), "
+  + "B (new_rule)."));
 assert.strictEqual(B.ciHeader(board, rows), null);  // board-results/1: no statistics
 
 const board2 = { ...board, statistics: { confidence: 0.95, resamples: 1000, seed: 0 } };
