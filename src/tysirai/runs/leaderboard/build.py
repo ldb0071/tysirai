@@ -294,7 +294,8 @@ class BoardReport:
     out: Path
     rows: list[dict[str, Any]]
     skipped: list[str] = field(default_factory=list)
-    """Run folders that could not be read or do not match their record."""
+    """Run folders that could not be read, and chosen runs whose files do not match their record.
+    The files of the other runs are not checked; `tysirai runs list` checks those of every run."""
 
 
 @dataclass(frozen=True)
@@ -561,8 +562,11 @@ def _choose(
     for r in sorted(usable, key=_order, reverse=True):
         try:
             whole = RunStore(r.path.parent).get(r.id)
-        except (RunError, OSError, ValueError) as exc:
+        except RunError as exc:  # it names the run
             damaged.append(str(exc))
+            continue
+        except (OSError, ValueError) as exc:
+            damaged.append(f"{r.id}: {exc}")
             continue
         if whole is None:
             damaged.append(f"{r.id}: removed during the build")

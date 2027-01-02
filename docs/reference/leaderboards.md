@@ -113,6 +113,8 @@ The runs are chosen by their `run.json`. Only the files of the chosen runs are t
 against their SHA-256, so the time of a build does not grow with the predictions of the other
 runs of the store. When a file of the chosen run was changed, that run is reported and the next
 usable one takes its place; without another one, the build fails and names the changed file.
+A changed file in a run that is not chosen is no longer noticed by a board or a report;
+`tysirai runs list` still finds it, since it checks the files of every run.
 
 ## 3. Output
 

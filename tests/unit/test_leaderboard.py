@@ -642,11 +642,33 @@ def test_the_next_run_replaces_one_with_a_changed_file(env: dict[str, Any]) -> N
     older = older_copy(env, made)
     changed = {**made.metrics, "datasets": {"A": {"word_accuracy": 0.0}}}
     (made.path / "metrics.json").write_text(json.dumps(changed), encoding="utf-8")
+    file = made.path / "predictions" / "A.jsonl"
+    wrong = [{**r, "prediction": "wrong"} for r in made.predictions("A")]
+    file.write_text("".join(json.dumps(r) + "\n" for r in wrong), encoding="utf-8")
     report = build_from(env, [older, env["store"]])
     assert report.rows[0]["run"] == made.id
     assert report.rows[0]["datasets"]["A"]["word_accuracy"] == 1.0  # of the older copy
+    shown = env["tmp"] / "board" / "predictions/lab/toy/v1/A.jsonl"
+    rows = [json.loads(line) for line in shown.read_text(encoding="utf-8").splitlines()]
+    kept = RunStore(older.root).get(made.id)
+    assert kept is not None
+    assert [r["prediction"] for r in rows] == [r["prediction"] for r in kept.predictions("A")]
+    assert "wrong" not in {r["prediction"] for r in rows}
     (why,) = report.skipped
-    assert why.startswith(f"{made.id}: files differ")
+    assert why.startswith(f"{made.id}: files differ") and "predictions/A.jsonl" in why
+
+
+def test_a_chosen_run_that_cannot_be_read_is_named(env: dict[str, Any]) -> None:  # noqa: F811
+    """Its files match the record, but the scores are no JSON."""
+    as_published(env)
+    made = run(env)
+    (made.path / "metrics.json").write_text("{no json", encoding="utf-8")
+    file = made.path / "run.json"
+    record = json.loads(file.read_text(encoding="utf-8"))
+    record["files"]["metrics.json"] = sha256_file(made.path / "metrics.json")
+    file.write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(BoardError, match=rf"no usable run of toy/bench@v1: {made.id}: Expecting"):
+        build(env, env["tmp"] / "board")
 
 
 def test_a_run_with_a_link_is_refused_before_it_is_read(
