@@ -486,6 +486,59 @@ def test_the_classes_of_nct_crc_are_numbers_in_v1_and_names_in_v2(tmp_path: Path
         }
 
 
+def test_the_names_of_afad_and_uagd_have_the_labels(tmp_path: Path) -> None:
+    with tarfile.open(tmp_path / "AFAD-Full.tar.xz", "w:xz") as tar:
+        for name in ("AFAD-Full/15/111/109-0.jpg", "AFAD-Full/20/112/Thumbs.db",
+                     "AFAD-Full/20/112/7-2.jpg"):  # fmt: skip
+            member = tarfile.TarInfo(name)
+            member.size = len(data := _png(PIXELS[0]))
+            tar.addfile(member, io.BytesIO(data))
+    faces = script.READERS["tysirai/AFAD@v1"].read(tmp_path).splits["all"]
+    assert faces.labels == {"age": [15, 20], "gender": ["male", "female"],
+                            "photo": ["109", "7"], "face_number": [0, 2]}  # fmt: skip
+    assert np.array_equal(faces.content(1)["image"], PIXELS[0])
+
+    with ZipFile(tmp_path / "uagd_dataset.zip", "w") as archive:
+        for part, age, gender in (("train", 30, 0), ("val", 4, 1)):
+            name = f"age_{age}_gender_{gender}_agedb_ab12_bbox_-3_5_60_70.jpg"
+            archive.writestr(f"uagd_dataset/{part}/{name}", b"")
+    made = script.READERS["tysirai/UAGD@v1"].read(tmp_path).splits
+    assert made["train"].labels == {"age": [30], "gender": ["female"], "source": ["AgeDB"],
+                                    "original": ["ab12"], "box": [[-3, 5, 60, 70]]}  # fmt: skip
+    assert made["val"].labels["gender"] == ["male"]
+
+
+def test_the_lists_of_megaage_are_read_side_by_side(tmp_path: Path) -> None:
+    with ZipFile(tmp_path / "megaage.zip", "w") as archive:
+        for part in ("train", "test"):
+            archive.writestr(f"megaage/list/{part}_name.txt", "2.jpg\n1.jpg\n")
+            archive.writestr(f"megaage/list/{part}_age.txt", "31\n4\n")
+            archive.writestr(f"megaage/list/{part}_dis.txt", "0.25 0.75\n1 0\n")
+            archive.writestr(f"megaage/{part}/1.jpg", _png(PIXELS[1]))
+    test = script.READERS["tysirai/MegaAge@v1"].read(tmp_path).splits["test"]
+    assert test.ids == ["megaage/test/2.jpg", "megaage/test/1.jpg"]
+    assert test.labels == {"age": [31, 4], "age_distribution": [[0.25, 0.75], [1, 0]]}
+    assert np.array_equal(test.content(1)["image"], PIXELS[1])
+
+
+def test_fairface_has_two_crops_of_a_photo(tmp_path: Path) -> None:
+    for k, margin in enumerate(("025", "125")):
+        with ZipFile(tmp_path / f"fairface-img-margin{margin}-trainval.zip", "w") as archive:
+            archive.writestr("val/1.jpg", _png(PIXELS[k]))
+    for part in ("train", "val"):
+        (tmp_path / f"fairface_label_{part}.csv").write_text(
+            f"file,age,gender,race,service_test\n{part}/1.jpg,3-9,Female,East Asian,True\n"
+        )
+    val = script.READERS["tysirai/FairFace@v1"].read(tmp_path).splits["val"]
+    assert val.ids == ["margin025/val/1.jpg"]
+    assert val.labels == {"age_group": ["3-9"], "gender": ["female"], "race": ["East Asian"],
+                          "service_test": ["yes"]}  # fmt: skip
+    both = val.content(0)
+    assert np.array_equal(both["image"], PIXELS[0]) and np.array_equal(
+        both["image_wide"], PIXELS[1]
+    )
+
+
 def test_the_masks_of_isic_are_compared_by_their_pixels(tmp_path: Path) -> None:
     photo, mask, other = PIXELS[0], PIXELS[1, :, :, 0], PIXELS[2, :, :, 0]
     with ZipFile(tmp_path / "ISBI2016_ISIC_Part1_Test_Data.zip", "w") as archive:
