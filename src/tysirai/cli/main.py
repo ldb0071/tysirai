@@ -1054,6 +1054,13 @@ def evaluate_command(
             "by `tysirai sample` with the settings of the protocol are scored."
         ),
     ] = None,
+    corruptions: Annotated[
+        str | None,
+        typer.Option(
+            help="Also score the model on changed images (noise, blur, JPEG, less contrast, less "
+            "light): a set, e.g. corruptions/basic@v1. One pass per change and level."
+        ),
+    ] = None,
     task: Annotated[
         str | None,
         typer.Option(
@@ -1087,6 +1094,7 @@ def evaluate_command(
                     name, one, device=device, batch_size=batch_size, limit=limit,
                     trust_code=trust_code, datasets=names, overrides=overrides or None,
                     allow_withdrawn=allow_withdrawn, backend=backend, task=task, classes=given,
+                    corruptions=corruptions,
                 )
             ]  # fmt: skip
             _print_checks(checks, as_json)
@@ -1096,6 +1104,7 @@ def evaluate_command(
                 trust_code=trust_code, progress=say,
                 datasets=names, overrides=overrides or None, shard=part,
                 allow_withdrawn=allow_withdrawn, samples=samples, backend=backend, task=task,
+                corruptions=corruptions,
                 classes=given,
             )
             for one in targets
@@ -1152,6 +1161,11 @@ def _show_scores(result: dict[str, Any]) -> None:
     for group, values in averages.items():
         table.add_row(escape(group), *(_score(m, values[m]) if m in values else "" for m in shown))
     console.print(table)
+    if "corruptions" in result["metrics"]:
+        from tysirai.eval.corruptions import table as corruption_table
+
+        for line in corruption_table(result["metrics"]):
+            console.print(escape(line), soft_wrap=True)
     reused = " (reused)" if result["reused"] else ""
     console.print(f"run {result['id']}{reused}: {escape(result['path'])}")
 

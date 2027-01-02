@@ -168,6 +168,11 @@ def score_file(
             [f"{protocol.ref} is a {protocol.family} protocol; a file is scored on "
              f"single-label classification and text protocols"]
         )  # fmt: skip
+    if protocol.corruptions is not None:
+        raise FileScoringError(
+            [f"{protocol.ref} scores changed images too (corruptions), and a file has one "
+             "prediction per sample"]
+        )  # fmt: skip
     listed = list(catalogs) if catalogs else None
     benchmark = [
         f"{entry.name}: {p}"

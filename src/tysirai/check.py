@@ -368,6 +368,7 @@ def check_evaluation(
     datasets: Sequence[str] | None = None,
     overrides: Mapping[str, Any] | None = None,
     backend: str | None = None,
+    corruptions: str | None = None,
     task: str | None = None,
     classes: Given | None = None,
 ) -> list[Check]:
@@ -384,7 +385,8 @@ def check_evaluation(
 
     def read() -> Any:
         found = load_protocol(protocol)
-        return found.subset(list(datasets)) if datasets else found
+        found = found.subset(list(datasets)) if datasets else found
+        return found if corruptions is None else found.corrupted(corruptions)
 
     with no_downloads(), trusting_code(trust_code):
         plan = checks.make("protocol", read)

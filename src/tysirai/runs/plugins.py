@@ -1,11 +1,11 @@
-"""The packages outside TysirAI that gave a node or a metric of a run (#734).
+"""The packages outside TysirAI that gave a node, a metric or a set of corruptions of a run (#734).
 
 A run id has the types of the nodes and not their code, so a node that is edited without a new
 version gives the stored scores. The record of a run therefore has the SHA-256 of the sources of
 each package that it used, and a reuse compares them. An entry has:
 
 1. `nodes` and `metrics`: the node types and metric cards of the package that the run used, and
-   `objectives`, only when the training used one of the package. A class
+   `objectives` and `corruptions`, only when the run used one of the package. A class
    named by its import path is listed by its class name only;
 2. `version`: the version of its distribution, `None` for a module without one;
 3. `sha256`: the hash of its Python files, by relative path and content.
@@ -66,12 +66,14 @@ def plugins(
     graphs: Iterable[Graph] = (),
     metrics: Iterable[tuple[str, str]] = (),
     objectives: Iterable[str] = (),
+    corruptions: Iterable[str] = (),
 ) -> list[Any]:
     """One entry per package outside TysirAI that gives a node of `graphs`, a metric of
-    `metrics` (each a protocol family and the name that the protocol uses), or one of the
-    training `objectives` (their names)."""
+    `metrics` (each a protocol family and the name that the protocol uses), one of the
+    training `objectives`, or a function of one of the sets `corruptions` (their names)."""
     from packaging.utils import canonicalize_name
 
+    from tysirai.eval.corruptions import corruption_set
     from tysirai.eval.metrics.card import card_for, package_of
 
     used: dict[str, dict[str, set[str]]] = {}  # module: its nodes and metrics
@@ -90,6 +92,11 @@ def plugins(
         if point.name in wanted:
             module = point.value.partition(":")[0]
             used.setdefault(module, {}).setdefault("objectives", set()).add(point.name)
+    for name in corruptions:
+        for function in corruption_set(name).values():
+            function = getattr(function, "func", function)  # of a `partial`
+            module = getattr(function, "__module__", None) or ""
+            used.setdefault(module, {}).setdefault("corruptions", set()).add(name)
 
     found: dict[str, dict[str, Any]] = {}
     for module, names in used.items():
@@ -112,17 +119,22 @@ def plugins(
     entries = [
         {k: sorted(v) if isinstance(v, set) else v for k, v in e.items()} for e in found.values()
     ]
-    return sorted(entries, key=lambda e: (e["nodes"], e["metrics"]))
+    return sorted(entries, key=_names)
+
+
+def _names(entry: dict[str, Any]) -> tuple[str, ...]:
+    return (*entry["nodes"], *entry["metrics"], *entry.get("corruptions", ()))
 
 
 def changed(record: dict[str, Any], now: list[Any]) -> list[str]:
-    """The nodes and metrics whose package had other sources when the run of `record` was made,
-    in one piece, in shards or in several attempts. An older record has no entry to compare."""
+    """The nodes, metrics and corruptions whose package had other sources when the run of `record`
+    was made, in one piece, in shards or in several attempts. An older record has no entry to
+    compare."""
     names: set[str] = set()
     for part in (record, *(record.get("shards") or []), *(record.get("attempts") or [])):
-        before = {(*e["nodes"], *e["metrics"]): e["sha256"] for e in part.get("plugins") or []}
+        before = {_names(e): e["sha256"] for e in part.get("plugins") or []}
         for e in now:
-            key = (*e["nodes"], *e["metrics"])
+            key = _names(e)
             if before.get(key, e["sha256"]) != e["sha256"]:
                 names.update(key)
     return sorted(names)
