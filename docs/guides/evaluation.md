@@ -382,7 +382,9 @@ tysirai compare 0f3a9c2b1d4e5f60 7b8c9d0e1f2a3b4c 5d6e7f8091a2b3c4 --latex compa
    prepared), the overrides and oracles of the model, the device, batch size, dtype and autocast,
    the commit and `dirty`, Python, the system, the GPU and its runtime, and the packages. The command also names them in a note on stderr.
    They refuse nothing and change no number: you decide whether a difference matters. A run
-   made in shards or in several attempts can have several values. A value that a record does not
+   made in shards or in several attempts can have several values. A prediction file is also
+   scored on the images in which the prefix of the other run found nothing, so the two values can
+   be over different images. A value that a record does not
    have is `unknown` and always listed; when a record has no full package list (older runs),
    only the short list `libraries` is compared.
 

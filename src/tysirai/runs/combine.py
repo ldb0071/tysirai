@@ -324,9 +324,8 @@ def _mean_records(
         # of the answer of one model
         made = {k: v for k, v in record.items() if k not in ("cut", "mass", "first")}
         made["prediction"] = _mean(answers) if whole or (answers and missing == "others") else None
-        if any("found" in r for r in same):  # a prediction file does not say it
+        if seen := [r["found"] for r in same if "found" in r]:  # a prediction file has none
             # not found by a run: no answer of a model is missing there, so it is no failure
-            seen = [r.get("found", True) for r in same]
             made["found"] = any(seen) if missing == "others" else all(seen)
         out.append(made)
     left = sum(r["prediction"] is None for r in out)

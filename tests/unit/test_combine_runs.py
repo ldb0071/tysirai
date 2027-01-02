@@ -449,3 +449,6 @@ def test_a_prediction_file_has_no_known_prefix(scored: Any, store: RunStore) -> 
         mean = combine_runs([lost, file], store=store).predictions("T")
         assert mean[0]["found"] is False and mean[0]["prediction"] is None
         assert all(r["found"] for r in mean[1:])
+        others = combine_runs([lost, file], store=store, missing="others")
+        assert [r["found"] for r in others.predictions("T")] == [r["found"] for r in mean]
+        assert others.metrics["datasets"]["T"]["n"] == len(rows) - 1
