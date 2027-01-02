@@ -32,6 +32,7 @@ Unknown fields are errors. Names of inputs and nodes use letters, digits and `_`
 | `tokens` | `Tensor(B, T)`, `int64` |
 | `text` | `Text(B)`, tag `text` |
 | `time` | `Tensor(B)`: one time per row, of a generative model |
+| `class` | `Tensor(B)`, `int64`: one class number per row, a condition of a generative model |
 
 Packages can add types with `tysirai.core.graph.register_input_type(name, port, unit=None)`. A name that is taken by another type is refused.
 
@@ -106,16 +107,21 @@ Node classes declare their ports; the document only binds them.
 ```json
 "runtime": {
   "edges": {"act:out": {"policy": "BATCH", "max": 64, "timeout_ms": 5}},
-  "taps": ["head:probs"],
-  "deterministic": false
+  "placement": {"head": "cpu"}
 }
 ```
 
 It describes how a graph is served (devices, placement, link policies `FIFO`, `LIFO`,
-`CONSTANT`, `BATCH`, `BROADCAST`, taps). It never changes what the graph computes. Of it, the
-executors apply `placement` (Section 7.2) and the stream executor the link policies; the rest
-is read by later modes. The names in `edges`, `taps`, `nodes` and `placement` are checked when
-the graph is built: an unknown node, component or port is an error.
+`CONSTANT`, `BATCH`, `BROADCAST`, taps). It never changes what the graph computes.
+
+| Setting | Today |
+|---|---|
+| `placement` | Works: `tysirai run` and the server put the nodes on these devices (Section 7.2). |
+| `edges` | Works in the stream mode and in the server (Sections 7.1 and 7.3). |
+| `taps`, `nodes`, `devices`, `deterministic` | No effect yet. They are checked and kept in the file, and a run that has one of them gives a warning with its name. |
+
+The names in `edges`, `taps`, `nodes` and `placement` are checked when the graph is built: an
+unknown node, component or port is an error.
 
 ### 7.1 The `stream` mode
 
@@ -358,8 +364,9 @@ A module is a part of a graph without weights, saved on this machine by the Desi
 ```
 
 1. The file is `<home>/modules/<name>/v<N>.json` (`TYSIRAI_HOME`, default `~/.tysirai`), schema `module/1`: `name`, `version`, `doc`, `settings` and `graph`, a `graph/1` document. A setting names one or more arguments (`"width": ["conv.out_channels", "norm.num_features"]`), and its default is their value in the graph.
-2. `tysirai validate`, `tysirai.build` and the Design tab inline the modules first: the nodes of `one` become `one__<node>`. Each use gets its own new weights. A saved model is the flat graph, so it does not need the module files.
+2. `tysirai validate`, `tysirai.build`, `tysirai train` and the Design tab inline the modules first: the nodes of `one` become `one__<node>`. Each use gets its own new weights. A saved model is the flat graph, so it does not need the module files.
 3. The outputs of a module may have no semantic tag; those of the whole graph need one.
 4. A module may use other modules and published components, but not itself.
 5. A version is never changed. A graph names the exact version; there is no `latest`.
-6. The trainer and the MCP server do not read modules. The Design tab gives the trainer the flat graph.
+6. A recipe names the nodes of a module by their new names: `loss.logits: one__conv:out`. `train.json` records the modules of the graph (`modules`), and the saved model is the flat graph.
+7. The MCP server and the linear probes do not read modules.

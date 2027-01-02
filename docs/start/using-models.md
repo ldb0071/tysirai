@@ -132,15 +132,36 @@ print(names[label] if names else label)
 3. `task` is needed only when the settings of the model do not say what you want. On the
    command line, `tysirai evaluate` has `--task`.
 4. Supported are the image classifiers and image encoders that the installed `transformers` or
-   `timm` knows, with weights in `safetensors`. Refused, with the reason: a model that needs the
-   code of its repository, a quantized model, a folder with an adapter, and a file without some of
-   the weights.
-5. Names of `tysirai`, and of an organization that one of your hosts serves, are only looked for
+   `timm` knows, and vision-language models with weights in `safetensors` (see
+   [Vision-language models](../guides/vlm.md), Section 1.1). Refused, with the reason: a model that
+   needs the code of its repository, a quantized model, a model that gives neither classes nor one
+   vector for an image (a detector, for example), a folder with an adapter, and a file without some
+   of the weights.
+5. An image model whose only weights are `pytorch_model.bin` loads too. This is a pickle file,
+   which can hold code. It is scanned and read without running it, as in
+   [Converting checkpoints](../guides/converting-checkpoints.md), and a file that does not pass is
+   refused; there is no option to load it anyway. Weights in several pickle files are refused.
+6. Names of `tysirai`, and of an organization that one of your hosts serves, are only looked for
    on those hosts, so a typing error never loads another model.
-6. Most repositories of `timm` name no classes, so `class_names` is None and you have the number of
+7. Most repositories of `timm` name no classes, so `class_names` is None and you have the number of
    the class.
 
 `tysirai models get NAME` downloads the files and prints the name with its commit.
+
+To keep such a model as a TysirAI folder, save it:
+
+```python
+model.save_pretrained("vit")  # the graph; the weights stay in their repository
+model.save_pretrained("vit-full", full=True)  # with the weights: loads without network
+again = tysirai.load("file://vit-full")
+```
+
+The command is `tysirai models save NAME FOLDER`, with `--full` and `--task`. Both forms check the
+SHA-256 of the weights when they load. A model from a local folder is always saved with its weights.
+The folder has a draft card, `tysirai_card.draft.yaml`, with the repository, the commit and the
+license, and `unknown` for the rest. A folder with a draft cannot be published: complete the card
+(the task is that of the graph, `model.document.task`, set before you save) and rename it to
+`tysirai_card.yaml`.
 
 ## Next
 

@@ -610,6 +610,25 @@ def models_get(name: str, *, backend: str | None = None) -> dict[str, Any]:
     return {**record, "warnings": caught}
 
 
+def models_save(
+    name: str, folder: Path, *, full: bool = False, task: str | None = None
+) -> dict[str, Any]:
+    """Save a model into the new or empty `folder` (`GraphModel.save_pretrained`): `folder`, `name`
+    (with its version or commit), `full` and `warnings`. `task` as for `tysirai.load`."""
+    from tysirai.api import load
+    from tysirai.hosts import HostError, IntegrityError
+    from tysirai.hosts.names import RefError
+
+    if folder.exists() and (not folder.is_dir() or any(folder.iterdir())):
+        raise UsageError(f"{folder} is not an empty folder")
+    caught: list[str] = []
+    failed = (HostError, IntegrityError, OSError, RuntimeError, ValueError)
+    with _raised(usage=(RefError,), failed=failed), _warnings(caught):
+        model = load(name, task=task)
+        model.save_pretrained(folder, full=full)
+    return {"folder": str(folder), "name": model.loaded_from, "full": full, "warnings": caught}
+
+
 def models_rebuild(name: str, originals: Sequence[Path], *, trust_code: bool = False) -> str:
     """Make the weights of a rebuild model from its original files, into the local cache;
     returns the folder."""
@@ -953,17 +972,21 @@ def data_init(
     inputs: Sequence[str] = (),
     task: str = "unknown",
     to: Path | None = None,
+    subset: str | None = None,
 ) -> dict[str, Any]:
     """Make a dataset of the user `name` (`org/name`) from the folder or file `path`, which stays
-    as it is, or from `hf://datasets/user/name`, which has its own name: the data in parquet files
-    and a draft card. Gives `dataset`, `card` (the file), `splits`, `inputs` and `labels`."""
+    as it is, or from `hf://datasets/user/name`, which has its own name (`subset` is
+    one of its configurations): the data in parquet files and a draft card.
+    Gives `dataset`, `card` (the file), `splits`, `inputs` and `labels`."""
     from tysirai.data import own
 
     with _dataset_errors():
         if path.startswith("hf://"):
             if name is not None or to is not None:
                 raise UsageError("a dataset of Hugging Face keeps its name: no name and folder")
-            made = own.from_hub(path, download=True, inputs=inputs)
+            made = own.from_hub(path, download=True, inputs=inputs, subset=subset)
+        elif subset is not None:
+            raise UsageError("subset: only a dataset of Hugging Face has subsets")
         elif name is None:
             raise UsageError("give the dataset a name, org/name, for example me/photos")
         else:
@@ -1391,14 +1414,16 @@ def evaluate(
     backend: str | None = None,
     corruptions: str | None = None,
     task: str | None = None,
+    classes: Mapping[str, str | int] | str | None = None,
     progress: Say = None,
 ) -> dict[str, Any]:
     """Evaluate a model on a protocol; the run is written to the run store (or reused). Gives
     `id`, `reused`, `path` and `metrics`, or `complete: false` for a shard of a run not complete
     yet. A withdrawn dataset is refused unless `allow_withdrawn`. `samples` is the folder of the
     samples of a generation protocol (`tysirai sample`), kept after the run. `backend` is the
-    build of the model, by default the one of its card; `task` is that of `tysirai.load`.
-    `corruptions` names a set of changes of the images, whose scores are added to the usual ones."""
+    build of the model, by default the one of its card; `task` is that of `tysirai.load`;
+    `classes` are those of a model of another library, as in `tysirai.evaluate`. `corruptions`
+    names a set of changes of the images, whose scores are added to the usual ones."""
     _check_device(device)
     _check_positive(batch_size=batch_size, limit=limit)
     from tysirai.api import load
@@ -1406,7 +1431,7 @@ def evaluate(
     from tysirai.catalog.scanner import ScanError
     from tysirai.catalog.tiers import CatalogError
     from tysirai.data.loaders import DataNotFoundError, allowing_withdrawn
-    from tysirai.eval.evaluator import EvaluationError
+    from tysirai.eval.evaluator import EvaluationError, refuse_problems
     from tysirai.eval.evaluator import evaluate as run_evaluation
     from tysirai.eval.protocol import ProtocolError, load_protocol
     from tysirai.hosts import HostError, IntegrityError
@@ -1424,7 +1449,9 @@ def evaluate(
     ):
         model: Any = name
         if backend is not None or task is not None:
-            load_protocol(protocol)  # refused before the model is downloaded
+            asked = load_protocol(protocol)  # refused before the model is downloaded
+            asked = asked.subset(list(datasets)) if datasets else asked
+            refuse_problems(asked.corrupted(corruptions) if corruptions else asked)
             model = load(
                 name, trust_code=trust_code, overrides=overrides, backend=backend, task=task
             )
@@ -1433,7 +1460,7 @@ def evaluate(
             model, protocol, device=device, batch_size=batch_size, limit=limit,
             trust_code=trust_code, progress=progress,
             datasets=list(datasets) if datasets else None, overrides=overrides or None,
-            shard=shard, samples=samples, corruptions=corruptions,
+            shard=shard, samples=samples, corruptions=corruptions, classes=classes,
         )  # fmt: skip
     if run is None:  # a shard, the run not complete yet
         return {"complete": False}
@@ -1456,6 +1483,8 @@ def check_evaluation(
     allow_withdrawn: bool = False,
     backend: str | None = None,
     corruptions: str | None = None,
+    task: str | None = None,
+    classes: Mapping[str, str | int] | str | None = None,
 ) -> list[dict[str, Any]]:
     """Check an evaluation before it runs: one entry per check, as `doctor`, with the status
     `not checked` too. Nothing is downloaded and no run is written."""
@@ -1467,7 +1496,7 @@ def check_evaluation(
         checks = check(
             name, protocol, device=device, batch_size=batch_size, limit=limit,
             trust_code=trust_code, datasets=datasets, overrides=overrides, backend=backend,
-            corruptions=corruptions,
+            corruptions=corruptions, task=task, classes=classes,
         )  # fmt: skip
     return [asdict(c) for c in checks]
 
@@ -1652,6 +1681,9 @@ def sample(
     trust_code: bool = False,
     progress: Say = None,
     precision: str = "no",
+    condition: Mapping[str, int | Sequence[int]] | None = None,
+    guidance: float = 1.0,
+    backend: str | None = None,
 ) -> dict[str, Any]:
     """Draw `n` samples of a generative model into the folder `out` (`tysirai.sampling`)."""
     _check_device(device)
@@ -1664,7 +1696,8 @@ def sample(
         return draw(
             name, out, n=n, first_seed=first_seed, solver=solver, steps=steps,
             batch_size=batch_size, device=device, resume=resume, shard=shard,
-            trust_code=trust_code, progress=progress, precision=precision,
+            trust_code=trust_code, progress=progress, precision=precision, backend=backend,
+            condition=condition, guidance=guidance,
         )  # fmt: skip
 
 

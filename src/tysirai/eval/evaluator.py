@@ -81,10 +81,12 @@ from tysirai.data.arrays import array_meaning, compare_meanings
 from tysirai.data.broken import SOMEWHERE, Place, broken
 from tysirai.data.loaders import SplitSource, read_split, removal, resolve_split, split_ids
 from tysirai.devices import as_device, default_device
+from tysirai.eval.classes import Given, Match, match_model, source_of
 from tysirai.eval.complexity import METHOD, complexity
 from tysirai.eval.corruptions import Corruption, corruption_set, summary
 from tysirai.eval.generated import draw_sets, encoder_of, score_generated
 from tysirai.eval.metrics.card import card_for
+from tysirai.eval.metrics.multiclass import whole_softmax
 from tysirai.eval.overlap_reports import Compared, Without, read_reports
 from tysirai.eval.prefix import (
     EvaluationError,
@@ -350,6 +352,7 @@ def _predict_scores(
     sample_ids: list[str] | None = None,
     cache: PrefixCache | None = None,
     asked: dict[int, dict[str, Any]] | None = None,
+    match: Match | None = None,
 ) -> tuple[list[list[float] | None], list[bool] | None, torch.Tensor | None]:
     """Multi-label or single-label predictions for a list of images, after the prefix: one score
     per class of the protocol (or `None` when one is not finite), the samples where the prefix
@@ -357,7 +360,7 @@ def _predict_scores(
     section = protocol.multilabel or protocol.multiclass
     assert section is not None
     (input_name,) = protocol.inputs
-    k = len(section.classes)
+    k = len(section.classes) if match is None else match.size
     groups, found = _model_batches(model, prefix, protocol, images, device, sample_ids, cache)
     out: list[list[float] | None] = [None] * len(images)
     sample = None
@@ -372,7 +375,12 @@ def _predict_scores(
             raise EvaluationError(
                 f"{protocol.prediction!r} is {shape}, not one score per class ({len(indices)}, {k})"
             )
-        for i, row in zip(indices, scores.detach().cpu().double().tolist(), strict=True):
+        scores = scores.detach().cpu().double()
+        if protocol.multiclass is not None:
+            whole_softmax(scores.tolist())
+        if match is not None:  # in the order of the protocol
+            scores = scores[:, list(match.order)]
+        for i, row in zip(indices, scores.tolist(), strict=True):
             out[i] = row if all(math.isfinite(v) for v in row) else None  # a failure, not scored
         _note_mass(result, indices, asked)
         if sample is None and isinstance(batch, torch.Tensor):
@@ -535,6 +543,8 @@ class _Batch:
     """The samples whose answer was cut by its token limit, filled by the predictions."""
     asked: dict[int, dict[str, Any]] = field(default_factory=dict)
     """Per sample, the mass and the first token of its answers, filled by the predictions."""
+    match: Match | None = None
+    """The classes of a model of another library."""
 
 
 _Made = tuple[list[dict[str, Any]], torch.Tensor | None]
@@ -561,7 +571,7 @@ def _records_detection(b: _Batch) -> _Made:
 def _records_scores(b: _Batch) -> _Made:
     ids, protocol = list(b.rows["sample_id"]), b.protocol
     scores, found, batch = _predict_scores(
-        b.model, protocol, b.media, b.device, b.prefix, ids, b.cache, b.asked
+        b.model, protocol, b.media, b.device, b.prefix, ids, b.cache, b.asked, b.match
     )
     labels = b.rows[protocol.target]
     if protocol.is_multiclass:  # a class number as given: the scorer refuses fractions
@@ -927,7 +937,10 @@ def _leak_check(
                 f"trained on a part of split {split['split']} chosen by an ids file: its "
                 "samples are not compared"
             )
-    if card is None and local is None:
+    if local is None and not isinstance(used, list) and (source := source_of(model)) is not None:
+        name = _public_name(model) or source.get("repository") or "the model"
+        reasons.append(f"{name} is a model of another library; its training data is not recorded")
+    elif card is None and local is None:
         reasons.append("the model has no card")
     elif card is not None and not isinstance(used, list):
         reasons.append("the card says its training data is undisclosed")
@@ -1198,6 +1211,7 @@ def evaluate(
     shard: None = ...,
     samples: str | Path | None = ...,
     corruptions: str | None = ...,
+    classes: Given | None = ...,
 ) -> Run: ...
 
 
@@ -1219,6 +1233,7 @@ def evaluate(
     shard: tuple[int, int] | None,
     samples: str | Path | None = ...,
     corruptions: str | None = ...,
+    classes: Given | None = ...,
 ) -> Run | None: ...
 
 
@@ -1239,6 +1254,7 @@ def evaluate(
     shard: tuple[int, int] | None = None,
     samples: str | Path | None = None,
     corruptions: str | None = None,
+    classes: Given | None = None,
 ) -> Run | None:
     """Evaluate a model (a name or a `GraphModel`) on a protocol; return the run.
 
@@ -1253,6 +1269,11 @@ def evaluate(
     run: those of `tysirai sample` with the settings of the protocol are scored, and the missing
     ones are drawn. `corruptions` also scores the model on changed images, with a set such as
     `corruptions/basic@v1` (`tysirai.eval.corruptions`); it is part of the run identity.
+
+    The classes of a model of another library are matched with those of the protocol by name.
+    `classes` gives those that differ, from the class of the protocol to the name or the number of
+    that of the model (`{"cat": "Felis catus", "dog": 1}`), or is `same-order` for a model without
+    names (`tysirai.eval.classes`).
     """
     with trusting_code(trust_code):  # the functions of a protocol file
         return _evaluate(
@@ -1271,6 +1292,7 @@ def evaluate(
             shard=shard,
             samples=samples,
             corruptions=corruptions,
+            classes=classes,
         )
 
 
@@ -1291,6 +1313,7 @@ def _evaluate(
     shard: tuple[int, int] | None = None,
     samples: str | Path | None = None,
     corruptions: str | None = None,
+    classes: Given | None = None,
 ) -> Run | None:
     say = progress or (lambda message: None)
     if isinstance(protocol, str):
@@ -1301,16 +1324,14 @@ def _evaluate(
         protocol = protocol.subset(datasets)
     if corruptions is not None:
         protocol = protocol.corrupted(corruptions)
-    problems = protocol.check_datasets(catalogs)  # before a model or a sample is read (#471)
-    if problems:
-        raise EvaluationError(
-            f"protocol {protocol.name} does not match its datasets: " + "; ".join(problems)
-        )
+    refuse_problems(protocol, catalogs)  # before a model or a sample is read (#471)
     if isinstance(model, str):
         model = load_model(model, trust_code=trust_code, overrides=overrides)
     elif overrides:
         raise ValueError("overrides apply to a model given by name; build the changed graph")
     _check_oracles(model)  # before a stored run is reused
+    match = match_model(model, protocol, classes, say)
+    section = _model_section(model, match, classes)
     if len(protocol.inputs) != 1 and not protocol.is_vqa:
         raise EvaluationError("the evaluation feeds exactly one model input (two for VQA)")
     if batch_size < 1 or (limit is not None and limit < 1):
@@ -1347,18 +1368,22 @@ def _evaluate(
     for _, srcs in sources:
         card = srcs[0].card
         names = names.with_versions(card.name, card.version, card.same_samples)
-    identity, before = run_identity(model, protocol, sources, limit, trust_code)
+    identity, before = run_identity(model, protocol, sources, limit, trust_code, match)
     model_id = identity["model"]
     rid = run_id(identity)
     # read now, near the import of the code, and not after the long part (#734)
     graphs = [model.graph, *([before.model.graph] if before is not None else [])]
-    outside = plugins(graphs, [(protocol.family, name) for name in protocol.metrics])
+    outside = plugins(
+        graphs,
+        [(protocol.family, name) for name in protocol.metrics],
+        corruptions=[protocol.corruptions.set] if protocol.corruptions else [],
+    )
     existing = store.get(rid)
     if existing is not None:
         for entry, srcs in sources:  # the samples the stored run scored
             scored = _scored_ids(existing.predictions(entry.name))
             _check_training_data(model, entry, srcs, scored, names)
-        store.add_model(existing, _model_section(model))
+        store.add_model(existing, section)
         say(f"run {rid} exists; reused")
         _reused(rid, existing, say, device, batch_size, outside)
         return existing
@@ -1376,12 +1401,12 @@ def _evaluate(
             with store.lock(f"{rid}.shard-{index}-of-{count}"):  # shards run side by side
                 _make_run(
                     rid, identity, model, protocol, sources, registry, store, device,
-                    batch_size, limit, model_id, say, before, outside, names, shard,
+                    batch_size, limit, model_id, say, before, outside, names, match, section, shard,
                 )  # fmt: skip
         with store.lock(rid):
             existing = store.get(rid)
             if existing is not None:  # completed by another shard, or made in one piece
-                store.add_model(existing, _model_section(model))
+                store.add_model(existing, section)
                 _reused(rid, existing, say, device, batch_size, outside)
                 return existing
             if not _combine_shards(store.partial(rid), protocol, sources, limit, count):
@@ -1390,7 +1415,7 @@ def _evaluate(
             say(f"all {count} shards are in; completing run {rid}")
             return _make_run(
                 rid, identity, model, protocol, sources, registry, store, device, batch_size,
-                limit, model_id, say, before, outside, names,
+                limit, model_id, say, before, outside, names, match, section,
             )  # fmt: skip
     with store.lock(rid):  # one writer per run id; a second one waits, then reuses the run
         existing = store.get(rid)
@@ -1398,7 +1423,7 @@ def _evaluate(
             for entry, srcs in sources:
                 scored = _scored_ids(existing.predictions(entry.name))
                 _check_training_data(model, entry, srcs, scored, names)
-            store.add_model(existing, _model_section(model))
+            store.add_model(existing, section)
             say(f"run {rid} was made meanwhile; reused")
             _reused(rid, existing, say, device, batch_size, outside)
             return existing
@@ -1411,7 +1436,7 @@ def _evaluate(
         if not oracle.oracles(model):
             return _make_run(
                 rid, identity, model, protocol, sources, registry, store, device, batch_size,
-                limit, model_id, say, before, outside, names,
+                limit, model_id, say, before, outside, names, match, section,
                 samples=None if samples is None else Path(samples),
             )  # fmt: skip
         if not _ORACLE_RUN.acquire(blocking=False):  # the oracles of a model hold one batch
@@ -1419,11 +1444,19 @@ def _evaluate(
         try:
             return _make_run(
                 rid, identity, model, protocol, sources, registry, store, device, batch_size,
-                limit, model_id, say, before, outside, names,
+                limit, model_id, say, before, outside, names, match, section,
             )  # fmt: skip
         finally:
             oracle.feed(model, None)  # no ground truth is left in the model, even on a failure
             _ORACLE_RUN.release()
+
+
+def refuse_problems(protocol: Protocol, catalogs: list[Path] | None = None) -> None:
+    """Raise `EvaluationError` if the protocol does not match the cards of its datasets."""
+    if problems := protocol.check_datasets(catalogs):
+        raise EvaluationError(
+            f"protocol {protocol.name} does not match its datasets: " + "; ".join(problems)
+        )
 
 
 def resolve_sources(
@@ -1479,6 +1512,7 @@ def run_identity(
     sources: list[tuple[Any, list[SplitSource]]],
     limit: int | None,
     trust_code: bool,
+    match: Match | None = None,
 ) -> tuple[dict[str, Any], PrefixGraph | None]:
     """What the id of the run is the hash of, and the prefix of the protocol, if any."""
     from tysirai import __version__
@@ -1510,6 +1544,8 @@ def run_identity(
         "limit": limit,
         "tysirai": __version__,
     }
+    if match is not None:  # the scores of the model are read in this order
+        identity["classes"] = canonical_hash(list(match.order))
     if protocol.generation is not None:
         if model.generation is None:
             from tysirai.sampling import not_generative
@@ -1522,8 +1558,11 @@ def run_identity(
 _ORACLE_RUN = threading.Lock()
 
 
-def _model_section(model: GraphModel) -> dict[str, Any]:
-    """The `model` section of a run record: the name, provenance and overrides of the model."""
+def _model_section(
+    model: GraphModel, match: Match | None = None, classes: Given | None = None
+) -> dict[str, Any]:
+    """The `model` section of a run record: the name, provenance and overrides of the model, and
+    the source and the classes of a model of another library."""
     # the engine of an export is in the settings: another version of it is not another model
     exported = {k: v for k, v in (model.export or {}).items() if k != "engine"}
     return {
@@ -1533,6 +1572,8 @@ def _model_section(model: GraphModel) -> dict[str, Any]:
         **({"export": exported} if exported else {}),
         **({"checkpoint": {k: v for k, v in model.checkpoint.items() if k != "training"}}
            if model.checkpoint else {}),
+        **({"source": source} if (source := source_of(model)) else {}),
+        **({"classes": match.record(classes)} if match else {}),
     }  # fmt: skip
 
 
@@ -1595,7 +1636,7 @@ def _warn_code(rid: str, existing: Run, say: Callable[[str], None]) -> None:
 
 
 def warn_plugins(rid: str, existing: Run, say: Callable[[str], None], outside: list[Any]) -> None:
-    """Say which nodes and metrics of packages outside TysirAI changed since the stored run."""
+    """Say which nodes, metrics or corruptions of packages changed since the stored run."""
     if names := changed(existing.record, outside):
         say(
             f"warning: run {rid} was made with other sources of the package of "
@@ -1631,6 +1672,8 @@ def _evaluate_into(
     prefix_graph: PrefixGraph | None,
     outside: list[Any],
     names: Names,
+    match: Match | None,
+    section: dict[str, Any],
     shard: tuple[int, int] | None = None,
     samples: Path | None = None,
 ) -> Run | None:
@@ -1844,7 +1887,15 @@ def _evaluate_into(
                     oracle.feed(model, rows)  # the fields the oracles give, if any
                     with torch.inference_mode():
                         b = _Batch(
-                            model, prefix, protocol, torch_device, rows, media, srcs[0].card, cache
+                            model,
+                            prefix,
+                            protocol,
+                            torch_device,
+                            rows,
+                            media,
+                            srcs[0].card,
+                            cache,
+                            match=match,
                         )
                         made, batch = _RECORDS[protocol.family](b)
                     for i in b.cut:
@@ -1934,7 +1985,7 @@ def _evaluate_into(
     record = {
         "run": RUN_SCHEMA,
         "identity": identity,
-        "model": _model_section(model),
+        "model": section,
         "taxonomy": place.model_dump(mode="json", exclude_none=True),
         "protocol": protocol.ref,
         **({"corruptions": protocol.corruptions.set} if protocol.corruptions else {}),

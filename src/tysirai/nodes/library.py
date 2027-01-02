@@ -19,6 +19,7 @@ import json
 import re
 import tempfile
 from collections.abc import Iterable, Mapping
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -27,6 +28,7 @@ import torch
 from tysirai.core.node import Node
 from tysirai.core.registry import register_node
 from tysirai.core.types import Port, Tensor
+from tysirai.hosts.outside import PICKLE
 from tysirai.nodes.heads import LinearHead
 from tysirai.nodes.hub import DTYPES
 from tysirai.nodes.images import _outputs
@@ -183,6 +185,11 @@ def image_processor(
         )
 
 
+def installed(library: str) -> str:
+    """The name and the version of the installed library."""
+    return f"{library} {version(library)}"
+
+
 def check_settings(library: str, settings: Mapping[str, Any]) -> None:
     """Refuse the settings of a network that the nodes cannot make."""
     if settings.get("quantization_config"):
@@ -275,8 +282,17 @@ class _Library(Node):
             if other:
                 raise ValueError(f"the files have weights that this network has not: {other[:4]}")
             return net.float().eval()
-        net, about = self._auto().from_pretrained(
-            str(folder),
+        kind = self._auto()
+        where: dict[str, Any] = {"pretrained_model_name_or_path": str(folder)}
+        if PICKLE in self.source["files"]:  # the library gets the tensors, never the file
+            with torch.device("meta"):  # its class, from the settings: no memory for weights
+                kind = type(self._network())
+            where = {
+                "pretrained_model_name_or_path": None,
+                "state_dict": _tensors(folder, self.source["files"]),
+            }
+        net, about = kind.from_pretrained(
+            **where,
             config=_config(self.settings),
             local_files_only=True,
             use_safetensors=True,
@@ -307,21 +323,27 @@ class _Library(Node):
         if self.net is not None:
             return self.net
         if self._loaded is None:
-            from tysirai.hosts.integrity import IntegrityError
-            from tysirai.hosts.outside import fetch_outside
+            from tysirai.hosts.outside import fetch_source
 
-            folder, found = fetch_outside(self.source["repository"], self.source["commit"])
-            for name, digest in self.source["files"].items():
-                if found.sha256.get(name) != digest:
-                    raise IntegrityError(
-                        f"{found.repo}@{found.commit}: {name} is not the file of this graph"
-                    )
-            self.take(folder)
+            self.take(fetch_source(self.source))
         loaded = self._loaded
         assert loaded is not None
         if next(loaded.parameters()).device != self.anchor.device:
             loaded.to(self.anchor.device)
         return loaded
+
+    def with_weights(self) -> tuple[dict[str, Any], dict[str, torch.Tensor]]:
+        source = {**self.source, "saved_with": installed(self.library)}
+        if self.net is not None:
+            return {"source": source}, self.state_dict()
+        state = {f"net.{k}": v for k, v in self.load().state_dict().items()}
+        return {"weights": "inside", "source": source}, state
+
+    @property
+    def version_hint(self) -> str | None:
+        """For an error of weights that do not fit: a library can rename them."""
+        wrote, here = self.source.get("saved_with"), installed(self.library)
+        return None if wrote in (None, here) else f"saved with {wrote}, and {here} is installed"
 
     def external_size(self) -> dict[str, int]:
         if self.net is not None:  # counted as every other weight
@@ -350,11 +372,11 @@ def _config(settings: Mapping[str, Any]) -> Any:
 
 def _tensors(folder: Path, files: Iterable[str]) -> dict[str, torch.Tensor]:
     """The tensors of the weight `files` of a folder."""
-    from safetensors.torch import load_file
+    from tysirai.models.safety import load_checkpoint  # a pickle file is scanned, and never run
 
     found: dict[str, torch.Tensor] = {}
     for name in files:
-        found.update(load_file(folder / name))
+        found.update(load_checkpoint(folder / name))
     return found
 
 

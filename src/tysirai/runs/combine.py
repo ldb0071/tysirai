@@ -130,6 +130,8 @@ def join_folds(
     first = runs[0]
     if other := [r.id for r in runs if r.record["protocol"] != first.record["protocol"]]:
         raise CombineError([f"{other} are of another protocol than {first.record['protocol']}"])
+    if any(r.record.get("corruptions") for r in runs):
+        raise CombineError(["runs on changed images (corruptions) are not joined"])
     protocol = load_protocol(first.record["protocol"])
     problems: list[str] = []
     by_fold: dict[str, Run] = {}

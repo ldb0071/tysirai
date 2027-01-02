@@ -127,7 +127,7 @@ CORE_METRIC = re.compile(
     r"|class_accuracy|one_off|ap(@[a-z][a-z0-9_]*)?|coco_ap(50|75)?|coco_ar100"
     r"|dice|iou|accuracy|precision|recall|specificity|pooled_dice|pooled_iou|hd95"
     r"|f1|f1_macro_by|balanced_accuracy|f1_macro|auroc|quadratic_kappa"
-    r"|eer|eer_roc|tar@far[1-9][0-9]?"
+    r"|eer|eer_roc|tar@far([1-9][0-9]?|0\.1|0\.01|0\.001)|min_dcf@0\.0[15]"
     r"|auroc_[a-z0-9_]+|ece|brier|(ece|brier)_[a-z0-9_]+"
     r"|aurc|augrc|accuracy@cov([1-9][0-9]?|100)|coverage@err[1-9][0-9]?"
     r"|(exact_match|token_recall)(_closed|_open)?|frechet|mmd)"
@@ -718,7 +718,9 @@ class Protocol(_Strict):
             if any(d.trials is None for d in self.datasets):
                 problems.append("datasets: each dataset of a verification protocol has `trials`")
         elif self.verification is not None or any(d.trials for d in self.datasets):
-            problems.append("verification: only for the verification metrics (eer, tar@far)")
+            problems.append(
+                "verification: only for the verification metrics (eer, tar@far, min_dcf)"
+            )
         by_auroc = {bool(MULTILABEL_METRIC.match(m)) for m in self.core_metrics}
         if len(by_auroc) > 1:
             problems.append("metrics: multi-label metrics are not mixed with other metrics")
@@ -801,6 +803,20 @@ class Protocol(_Strict):
         source = self.inputs if self.verification is None else self.verification.clips
         return set(source.values())
 
+    def _unread(self, kind: str | None, made: Derived | None) -> str | None:
+        """What an input is, when the evaluation cannot give it to the model; else None. `kind` is
+        its type in the card, `made` how it is made from other fields. A verification decodes the
+        audio of its clips, and a VQA protocol feeds images and texts of the card."""
+        if self.is_verification:
+            return None
+        if made is not None:
+            way = next(w for w in ("bins", "map", "join", "apply") if getattr(made, w) is not None)
+            # only a function can give an image
+            return f"made by {way}" if way != "apply" or self.is_vqa else None
+        if self.is_vqa:
+            return None if kind in (None, "image", "text") else kind
+        return kind if kind in ("text", "audio") else None
+
     @property
     def layers(self) -> set[str]:
         """The layers of the dataset that the scores read."""
@@ -882,7 +898,7 @@ class Protocol(_Strict):
 
     @property
     def is_verification(self) -> bool:
-        """Verification metrics (`eer`, `tar@far<x>`)."""
+        """Verification metrics (`eer`, `tar@far<x>`, `min_dcf@<p>`)."""
         return in_family("verification", self.core_metrics[0])
 
     @property
@@ -991,6 +1007,14 @@ class Protocol(_Strict):
                     for m, kind in kinds.items()
                     if kind != "image"
                 )
+            for name, media in self.inputs.items():
+                what = self._unread(card.samples.media.get(media), entry.fields.get(media))
+                if what is not None:
+                    reads = "images and texts" if self.is_vqa else "images, videos and arrays"
+                    problems.append(
+                        f"{entry.name}: the input {name!r} reads {media!r} of {card.name}, which "
+                        f"is {what}; an evaluation with {self.primary} reads {reads}"
+                    )
             read = sensitive_inputs(card, self.media, None, entry.fields, {})
             if refused := [n for n in read if n not in self.sensitive_inputs]:
                 problems.append(
@@ -1134,7 +1158,9 @@ class Protocol(_Strict):
         """Scores of one dataset with verification metrics (see `score_trials`)."""
         from tysirai.eval.metrics.verification import score_trials
 
-        return score_trials(scores, labels, metrics=self.core_metrics, clusters=clusters)
+        return score_trials(
+            scores, labels, metrics=self.core_metrics, clusters=clusters, primary=self.primary
+        )
 
     def score_sets(self, records: Collection[dict[str, Any]]) -> SetScores:
         """Scores of one dataset with the metrics of generated sets, from the records of the

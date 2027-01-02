@@ -1,0 +1,27 @@
+metric: metric/1
+name: min_dcf
+version: 1
+title: Minimum detection cost
+definition: Lowest cost of the misses and false acceptances over all thresholds, also the one that refuses
+  every trial, for the prior p of a target trial and a cost of 1 for each error, divided by the cost of the
+  better system that ignores the scores.
+formula: '\mathrm{minDCF}@p = \min_{t} \frac{p \, \mathrm{FRR}(t) + (1 - p) \, \mathrm{FAR}(t)}{\min(p, 1 - p)}'
+symbols:
+  'p': 'prior of a target trial'
+  't': 'threshold'
+  '\mathrm{FAR}(t)': 'share of the negative trials with a score of at least t'
+  '\mathrm{FRR}(t)': 'share of the positive trials with a score below t'
+families:
+- verification
+pattern: min_dcf@0\.0[15]
+direction: lower
+unit: score
+range:
+- 0
+- 1
+aggregate: curve
+missing: lowest
+built_on: numpy
+reference: the detection cost function of the NIST speaker recognition evaluations
+aliases:
+- minDCF

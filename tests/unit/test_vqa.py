@@ -157,7 +157,8 @@ ROWS = [
 ]
 
 
-def test_a_vqa_protocol_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def small_vqa(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The catalog of `lab/Vqa@v1` with the questions of `ROWS`, and its scanned copy."""
     datasets = pytest.importorskip("datasets")
     image = pytest.importorskip("PIL.Image")
     monkeypatch.setenv("TYSIRAI_HOME", str(tmp_path / "home"))
@@ -209,6 +210,12 @@ def test_a_vqa_protocol_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     core.mkdir()
     (core / "catalog.yaml").write_text("schema: catalog/1\n", encoding="utf-8")
     monkeypatch.setenv("TYSIRAI_CATALOG", "file://" + core.as_posix())
+    return catalog
+
+
+def test_a_vqa_protocol_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    catalog = small_vqa(tmp_path, monkeypatch)
+    card = DatasetCard.load(catalog / "Vqa")
     model = GraphModel(
         {
             "schema": "graph/1",
@@ -498,3 +505,48 @@ def test_a_fidelity_set_keeps_the_questions(tmp_path: Path) -> None:
         make_fidelity_set(model, {"images": ["a"] * 4, "questions": questions}, tmp_path / "g")
     with pytest.raises(FidelityError, match="the same for every input"):
         make_fidelity_set(model, {"images": images, "questions": questions[:3]}, tmp_path / "h")
+
+
+@pytest.mark.parametrize("kind", ["image", "text", "audio", "video", "made"])
+def test_a_vqa_input_that_is_no_image_or_text_is_refused_by_the_check(
+    tmp_path: Path, kind: str
+) -> None:
+    """The evaluation gives a VQA model images and texts of the card only."""
+    media = {"image": "image", "question": "text", "extra": "text" if kind == "made" else kind}
+    card = {
+        "name": "lab/Vqa",
+        "version": "v1",
+        "title": "Vqa",
+        "tasks": ["toy/vqa"],
+        "license": {
+            "name": "unknown",
+            "redistribution": "unstated",
+            "commercial": "unstated",
+            "checked": "2026-12-15",
+        },
+        "acquire": {"access": "open", "source": "https://example.org"},
+        "governance": {"access": "public", "allowed_uses": ["research"]},
+        "samples": {"id": "{split}/{row}", "media": media},
+        "layers": {"answer": {"type": "text.answer", "scheme": "a short answer"}},
+        "splits": {"test": {"size": 1}},
+        "variants": {
+            "parquet": {
+                "format": "parquet",
+                "columns": {name: name for name in [*media, "answer"]},
+                "splits": {"test": ["test.parquet"]},
+                "files": {"test.parquet": "0" * 64},
+            }
+        },
+    }
+    DatasetCard.parse(card).save(tmp_path / "Vqa")
+    data = protocol(vqa={}, inputs={"images": "image", "questions": "extra"})
+    if kind == "made":
+        data["inputs"]["questions"] = "asked"
+        data["datasets"][0]["fields"] = {"asked": {"from": ["question", "extra"], "join": True}}
+    problems = Protocol.parse(data).check_datasets([tmp_path])
+    if kind in ("image", "text"):
+        assert problems == []
+        return
+    (problem,) = problems
+    what = "made by join" if kind == "made" else kind
+    assert f"which is {what}; an evaluation with exact_match reads images and texts" in problem

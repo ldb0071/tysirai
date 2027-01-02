@@ -1,0 +1,28 @@
+metric: metric/1
+name: tar_at_low_far
+version: 1
+title: True acceptance rate at a false acceptance rate below 1%
+definition: Highest share of accepted positive trials while at most floor(x% * n) of the n negative trials
+  are accepted, x the false acceptance rate in percent; not defined with fewer than 100 / x negatives.
+formula: '\mathrm{TAR}@x = \max_{t} \frac{1}{P} \sum_{i=1}^{P} \mathbf{1}[s_i \ge t] \quad \text{with} \quad \sum_{j=1}^{Q} \mathbf{1}[n_j \ge t] \le \lfloor x Q / 100 \rfloor'
+symbols:
+  'x': 'false acceptance rate in percent'
+  'P': 'number of positive trials'
+  'Q': 'number of negative trials'
+  's_i': 'score of positive trial i'
+  'n_j': 'score of negative trial j'
+  't': 'threshold'
+families:
+- verification
+pattern: tar@far0\.(1|01|001)
+direction: higher
+unit: share
+range:
+- 0
+- 1
+aggregate: curve
+missing: lowest
+built_on: numpy
+reference: the usual definition of the TAR at a FAR (no negative above the rate is accepted)
+aliases:
+- TAR@FAR

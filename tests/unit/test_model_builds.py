@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -206,7 +207,8 @@ def test_an_evaluation_and_a_stack_take_the_named_build(
 
     name = f"file://{folder.as_posix()}"
     seen: list[Any] = []
-    monkeypatch.setattr("tysirai.eval.protocol.load_protocol", lambda name: name)
+    fits = SimpleNamespace(check_datasets=lambda catalogs: [])
+    monkeypatch.setattr("tysirai.eval.protocol.load_protocol", lambda name: fits)
     monkeypatch.setattr(evaluator, "evaluate", lambda model, *a, **k: seen.append(model))
     service.evaluate(name, "toy")
     service.evaluate(name, "toy", backend="onnx")

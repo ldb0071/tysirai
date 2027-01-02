@@ -340,6 +340,35 @@ def models_get(
     console.print(f"folder: {escape(result['folder'])}")
 
 
+@models_app.command("save")
+def models_save(
+    name: Annotated[
+        str, typer.Argument(help="Model name, also of transformers or timm, or an address.")
+    ],
+    folder: Annotated[Path, typer.Argument(help="New or empty folder.")],
+    full: Annotated[
+        bool,
+        typer.Option(
+            "--full",
+            help="Put the weights into the folder, so it loads without network (default: a model "
+            "of another library keeps them in its repository).",
+        ),
+    ] = False,
+    task: Annotated[
+        str | None,
+        typer.Option(help="For a model of another library: classification or features."),
+    ] = None,
+) -> None:
+    """Save a model as a TysirAI folder. A model of another library also gets a draft card."""
+    try:
+        result = service.models_save(name, folder, full=full, task=task)
+    except ServiceError as exc:
+        _fail(exc)
+    _warn(result["warnings"])
+    console.print(f"saved: {escape(result['name'])}")
+    console.print(f"folder: {escape(result['folder'])}")
+
+
 @models_app.command("rebuild")
 def models_rebuild(
     name: Annotated[str, typer.Argument(help="Rebuild model name, e.g. tysirai/X-STR@v1.")],
@@ -660,13 +689,16 @@ def data_init(
     ] = None,
     task: Annotated[str, typer.Option(help="Its task, e.g. facial-age-estimation.")] = "unknown",
     to: Annotated[Path | None, typer.Option(help="Folder for the parquet files.")] = None,
+    subset: Annotated[
+        str | None, typer.Option(help="One subset (configuration) of a dataset of Hugging Face.")
+    ] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Machine-readable output.")] = False,
 ) -> None:
     """Make a dataset from your images, audio or tables: parquet files and a draft card. Your files
     stay as they are, and nothing is sent anywhere."""
     try:
         made = service.data_init(
-            path, name, version=version, inputs=_listed(inputs), task=task, to=to
+            path, name, version=version, inputs=_listed(inputs), task=task, to=to, subset=subset
         )
     except ServiceError as exc:
         _fail(exc)
@@ -942,6 +974,31 @@ def _shard(shard: str | None) -> tuple[int, int] | None:
     return int(given[1]), int(given[2])
 
 
+def _classes(given: str | None) -> dict[str, str | int] | str | None:
+    """`--classes FILE.yaml|same-order`: the mapping in the file, or the word."""
+    from tysirai.eval.classes import SAME_ORDER
+
+    if given is None or given == SAME_ORDER:
+        return given
+    import yaml
+
+    try:
+        found = load_yaml(Path(given).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        errors.print(f"[bold red]error[/]: --classes {escape(given)}: {escape(str(exc))}")
+        raise typer.Exit(2) from None
+    if not isinstance(found, dict) or not all(
+        isinstance(k, str) and isinstance(v, str | int) and not isinstance(v, bool)
+        for k, v in found.items()
+    ):
+        errors.print(
+            f"[bold red]error[/]: --classes {escape(given)}: expected `class of the protocol: "
+            "name or number of the class of the model` lines"
+        )
+        raise typer.Exit(2)
+    return found
+
+
 @app.command("evaluate")
 def evaluate_command(
     name: Annotated[str, typer.Argument(help="Model name, e.g. tysirai/CRNN-STR@v1.")],
@@ -1011,12 +1068,22 @@ def evaluate_command(
             "or features (default: what its settings say)."
         ),
     ] = None,
+    classes: Annotated[
+        str | None,
+        typer.Option(
+            metavar="FILE.yaml|same-order",
+            help="For a model of another library: a file with the class of the model (its name or "
+            "number) for each class of the protocol whose name differs, or same-order for a model "
+            "without names whose classes have the order of the protocol.",
+        ),
+    ] = None,
 ) -> None:
     """Evaluate a model on a protocol; the run is written to the run store (or reused)."""
     say = None if as_json else (lambda message: console.print(escape(message)))
     overrides = _overrides(set_args)
     part = _shard(shard)
     names = [d.strip() for d in datasets.split(",") if d.strip()] if datasets else None
+    given = _classes(classes)
     try:
         targets = service.protocol_names(protocol)  # one for each label of a protocol file
         if check:  # the same for every shard
@@ -1026,7 +1093,8 @@ def evaluate_command(
                 for found in service.check_evaluation(
                     name, one, device=device, batch_size=batch_size, limit=limit,
                     trust_code=trust_code, datasets=names, overrides=overrides or None,
-                    allow_withdrawn=allow_withdrawn, backend=backend, corruptions=corruptions,
+                    allow_withdrawn=allow_withdrawn, backend=backend, task=task, classes=given,
+                    corruptions=corruptions,
                 )
             ]  # fmt: skip
             _print_checks(checks, as_json)
@@ -1037,6 +1105,7 @@ def evaluate_command(
                 datasets=names, overrides=overrides or None, shard=part,
                 allow_withdrawn=allow_withdrawn, samples=samples, backend=backend, task=task,
                 corruptions=corruptions,
+                classes=given,
             )
             for one in targets
         ]  # fmt: skip
@@ -1195,6 +1264,17 @@ def sample_command(
     precision: Annotated[
         str, typer.Option(help="Precision of the network: no (as the weights), fp16 or bf16.")
     ] = "no",
+    condition: Annotated[
+        list[str] | None,
+        typer.Option(
+            help="Class of the samples, by the graph input that takes it, e.g. y=7; with y=0,1,2 "
+            "the samples take them in turn. Repeatable."
+        ),
+    ] = None,
+    guidance: Annotated[
+        float,
+        typer.Option(help="How strongly the samples follow the class; 1 is without guidance."),
+    ] = 1.0,
     device: Annotated[str | None, typer.Option(help="cpu, cuda, cuda:1, ...")] = None,
     resume: Annotated[bool, typer.Option("--resume", help="Keep the finished parts.")] = False,
     shard: Annotated[
@@ -1204,15 +1284,28 @@ def sample_command(
     trust_code: Annotated[
         bool, typer.Option("--trust-code", help="Allow code named by the graph.")
     ] = False,
+    backend: Annotated[
+        str | None,
+        typer.Option(help="Build of the model: torch, onnx, ... (default: the one of its card)."),
+    ] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Machine-readable output.")] = False,
 ) -> None:
     """Draw samples from a generative model, one seed per sample."""
     say = None if as_json else (lambda message: console.print(escape(message)))
+    form = "NAME=CLASS, with whole numbers, e.g. y=7 or y=0,1,2"
+    classes = {}
+    for key, text in _pairs(condition, "--condition", form).items():
+        if re.fullmatch(r"-?[0-9]+(,-?[0-9]+)*", text) is None:
+            errors.print(f"[bold red]error[/]: --condition {escape(key)}={escape(text)}: "
+                         f"expected {form}", soft_wrap=True)  # fmt: skip
+            raise typer.Exit(2)
+        classes[key] = [int(v) for v in text.split(",")]
     try:
         result = service.sample(
             name, out, n=n, first_seed=first_seed, solver=solver, steps=steps,
             batch_size=batch_size, device=device, resume=resume, shard=_shard(shard),
-            trust_code=trust_code, progress=say, precision=precision,
+            trust_code=trust_code, progress=say, precision=precision, backend=backend,
+            condition=classes, guidance=guidance,
         )  # fmt: skip
     except ServiceError as exc:
         _fail(exc)

@@ -94,7 +94,8 @@ tysirai evaluate file://runs/fold0/model --protocol my/faces/my-age@v1 --dataset
 tysirai runs folds RUN0 RUN1 RUN2 RUN3 RUN4
 ```
 
-Every fold is needed. A board does not take such a joined run yet.
+Every fold is needed, and runs on changed images (`corruptions`) are refused. A board does not take
+such a joined run yet.
 
 When a dataset has an official training split, name it beside the one that is scored:
 `data={"split": "val", "train": "train"}`. Then `p.folds[0].train` gives it.
@@ -151,7 +152,10 @@ tysirai data init points.csv --name me/points --inputs x,y
 ```
 
 The folder can have a folder per class, `train` and `test` folders, a `metadata.csv`, audio, or CSV,
-JSON and parquet files: everything that `datasets` reads. Your files stay as they are; the data is
+JSON and parquet files: everything that `datasets` reads. A folder is a split only when its whole
+name is `train`, `test`, `validation` or one of their short forms, so a class can be named
+`crash test`. When the `README.md` of the folder, or its `.huggingface.yaml`, names the files of the
+splits (`configs`, as on Hugging Face), these are taken. Your files stay as they are; the data is
 copied to parquet files in `<TYSIRAI_HOME>/data/`, or in the folder `--to`. In Python:
 
 ```python
@@ -166,10 +170,20 @@ license: it is `unknown` until you do.
 ## 5. Hugging Face
 
 ```python
-d = tysirai.open_dataset("hf://datasets/user/name", download=True)
+d = tysirai.open_dataset("user/name", download=True)
+d = tysirai.open_dataset("openai/gsm8k", subset="main", inputs=["question"], download=True)
 ```
 
-The dataset is fixed to the commit of today and gets a draft card. Without `download=True` nothing
+The catalogs are searched first, and `hf://datasets/user/name` skips them. A name of TysirAI, or of
+an organization of one of your hosts, is never looked for elsewhere.
+
+A dataset with several subsets (configurations) needs `subset`; without it, the error lists them.
+Each one is a dataset of its own: `openai/gsm8k--main@v1`. No code of a repository is run, so a
+dataset that needs its own script is refused.
+
+The dataset is fixed to the commit of today, or to that of `user/name@<commit>`, and gets a draft
+card with the license that the page names: read its terms before you share the files. A column such
+as `id` that counts the rows is no label. Without `download=True` nothing
 is downloaded; the message says how large it is. For a dataset behind terms, accept them on its page
 and run `hf auth login`.
 

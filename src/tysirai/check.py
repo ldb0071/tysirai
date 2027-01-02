@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from tysirai.doctor import Check, _extra, diagnose
+from tysirai.eval.classes import Given, match_model
 
 __all__ = ["check_evaluation", "check_training"]
 
@@ -155,7 +156,7 @@ def check_training(
         if model is not None:
             checks.ok("model", f"{read.model}, loss on {read.scored}")
         splits = [(s.dataset, s.split) for s in (*read.data.train, *read.data.val)]
-        there = _data(checks, splits, needs=[n for n in (read.data.media, read.data.target) if n])
+        there = _data(checks, splits, needs=read.data_fields)
         lists = checks.make("data", lambda: trainer._read_ids(read, None, None))
         if checks.failed("machine") or model is None or not there or lists is None or not each:
             checks.skip("one batch", "it needs the device, the model, the data and the batch size")
@@ -232,6 +233,8 @@ def _one_step(
         )
     if recipe.objective is not None and recipe.objective.restore is not None:
         checks.make("restore", lambda: _restored(checks, recipe, rows, model))
+    if recipe.objective is not None and recipe.objective.condition:
+        checks.make("conditions", lambda: _conditions(checks, recipe, rows, val))
     # the step read a few rows: now every target; filter_targets leaves out those that do not fit
     if recipe.loss is not None and not recipe.data.filter_targets:
         said = checks.make("targets", lambda: _targets(recipe, rows, val, model))
@@ -288,6 +291,17 @@ def _restored(checks: _Checks, recipe: Any, rows: Any, model: Any) -> None:
     error = trainer.restore_error(model.eval(), recipe, images)
     said = f"prepare, then restore, changes the first row by {error:.2%} of its deviation"
     checks.append(Check("restore", "ok" if error <= 0.1 else "fail", said))
+
+
+def _conditions(checks: _Checks, recipe: Any, rows: Any, val: Any) -> None:
+    """Every class of the conditions of an objective, in the training and validation rows."""
+    from tysirai.train import trainer
+
+    trainer.read_conditions(rows, recipe, range(len(rows)))
+    if val is not None:
+        trainer.read_conditions(val, recipe, range(len(val)), "validation")
+    names = ", ".join(recipe.objective.condition)
+    checks.ok("conditions", f"every class of the {len(rows)} training rows fits: {names}")
 
 
 def _classes(checks: _Checks, recipe: Any, rows: Any, model: Any) -> None:
@@ -355,6 +369,8 @@ def check_evaluation(
     overrides: Mapping[str, Any] | None = None,
     backend: str | None = None,
     corruptions: str | None = None,
+    task: str | None = None,
+    classes: Given | None = None,
 ) -> list[Check]:
     """The checks of `tysirai evaluate NAME --protocol PROTOCOL`."""
     from tysirai.api import load
@@ -391,8 +407,10 @@ def check_evaluation(
             "model",
             lambda: (
                 evaluator.load_model(name, trust_code=trust_code, overrides=overrides)
-                if backend is None
-                else load(name, trust_code=trust_code, overrides=overrides, backend=backend)
+                if backend is None and task is None
+                else load(
+                    name, trust_code=trust_code, overrides=overrides, backend=backend, task=task
+                )
             ),
         )
         if model is not None:
@@ -403,9 +421,21 @@ def check_evaluation(
             checks.skip("one batch", "it needs the model, the protocol and the data")
             return checks
 
+        said: list[str] = []
+        matched = checks.make("classes", lambda: [match_model(model, plan, classes, said.append)])
+        if matched is None:
+            checks.skip("training data", "it needs the classes of the model")
+            checks.skip("run", "it needs the classes of the model")
+            checks.skip("one batch", "it needs the classes of the model")
+            return checks
+        (match,) = matched
+        if match is not None:
+            kept = f"the {len(match.order)} classes of {plan.ref} are classes of the model"
+            checks.ok("classes", "; ".join([kept, *said]))
+
         def stored() -> str:
             sources = evaluator.resolve_sources(plan, Registry(), None)
-            identity, _ = evaluator.run_identity(model, plan, sources, limit, trust_code)
+            identity, _ = evaluator.run_identity(model, plan, sources, limit, trust_code, match)
             rid = evaluator.run_id(identity)
             if RunStore().get(rid) is not None:
                 return f"run {rid} is in the store: evaluate gives it without running the model"
@@ -457,7 +487,7 @@ def check_evaluation(
             ) as tmp:
                 evaluator.evaluate(
                     model, plan, device=device, batch_size=batch_size, limit=int(few),
-                    store=RunStore(Path(tmp)), trust_code=trust_code,
+                    store=RunStore(Path(tmp)), trust_code=trust_code, classes=classes,
                 )  # fmt: skip
             return True
 

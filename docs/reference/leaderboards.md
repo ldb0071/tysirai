@@ -39,6 +39,7 @@ models:
 | `sample_ids` | Optional: `sha256` publishes each prediction with the SHA-256 (hex) of `<card name>/<sample id>` in place of the sample id, for datasets whose file names hold labels (`UTKFace/part1/10_0_0_20170104013211746.jpg`). The run store keeps the file names; anyone with the release computes the same ids (`python -m tysirai.packs.age.ids <card> <root>` for the age cards, which prints each path as a JSON string). |
 | `statistics` | The bootstrap of the intervals and rank groups (Section 4): confidence level (above 0.5, below 1), number of resamples (100 to 100,000) and seed. |
 | `models` | Published models, each pinned to a version tag (`org/name@v1`), without repeats (ignoring case). On a board with `protocols`, an entry can also be a mapping from each protocol to a model: a row of several models (below). |
+| `outside` | Optional: models of `transformers` or `timm`, each pinned to its full commit (`org/name@<commit>`), one row per model. Such a row has `outside: true` and its `source` (repository, commit, files, library and version), the board page marks it, and its training data and test overlap are unknown. A copy of such a model in `models` is refused, unless it has a training record of TysirAI. A model in a local folder is on no board, since nobody else can load it. |
 | `regimes` | Optional: what the rows were trained on, as `synthetic`, `real` (real data, alone or with synthetic data) and `zero-shot` (not trained for the task of the board), each with the names of its rows. A row that no list names is `unknown`. Each row of `results.jsonl` has the value in `regime` (`null` when unknown), and the board page has a filter for it. The rank does not change. |
 
 The STR board is [catalog/boards/str.yaml](https://github.com/tysirai/catalog/blob/main/boards/str.yaml): the 22 STR models (3 of them trained by TysirAI, see [Training](../guides/training.md)) and the 8 VLMs on
@@ -130,7 +131,9 @@ version that made the run), `made_with` (what the runs were made with, below), `
 FLOPs and the counter that measured them), and from the model card: `task`, `type` (the model
 type facet of the card, for example `specialized` or `vlm`), `paper`, `arxiv`,
 `year`, `code` and `licenses`. `arxiv` and `year` are read from the free-text `paper` of the
-card (`null` when absent). `training` lists the training datasets of the card (`null` when the
+card (`null` when absent). A row of a model of another library (`outside`) has no card: its
+`version` is the commit, `task` is that of the protocol, and the license of the weights is the one that its
+repository states. `training` lists the training datasets of the card (`null` when the
 card says `undisclosed`), and `test_overlap` is `true` when one of them is a test dataset of
 the board and the card names no benchmark part of that version for it: the model may have been
 trained on test images (for example on a random split of all the images). It is `false` only
@@ -238,7 +241,9 @@ predictions (`tysirai.eval.stats`, built on `scipy.stats.bootstrap`):
    and the AUROCs are computed again on each resample (a drawn image counts as many times as it
    is drawn). An image without a prediction from a model takes the worst scores for its labels (item 15), so
    every row is resampled on the same images. With several protocols the metric is computed
-   again on each dataset, and the means are weighted as the primary value.
+   again on each dataset, and the means are weighted as the primary value. The ECE and the Brier
+   score (`ece_mean`, `brier_<class>`) take the same path; they leave an image without a
+   prediction out.
 10. **VQA metrics.** `exact_match` and `token_recall` are means over the questions: the
    per-sample value is the score of each question (1 or 0 for `exact_match`). For the `_closed`
    and `_open` parts, a question of the other part has no value and is left out, as a sample
@@ -249,11 +254,12 @@ predictions (`tysirai.eval.stats`, built on `scipy.stats.bootstrap`):
    so the rows pair the same questions; set `data_variant` when copies of several variants
    exist.
 11. **Single-label metrics.** On a protocol with a `multiclass` section, a board ranks by
-   `accuracy`, `balanced_accuracy`, `auroc` or `quadratic_kappa`. Balanced accuracy, AUROC and
-   kappa are not means of per-sample values (kappa takes the draws as sample weights), so the samples are resampled as the images of item 9, with the same draws
-   for every row, and the metric is computed again on each resample; accuracy takes the same
-   path. A class without a drawn sample has no recall, as a class that is not a label of the
-   dataset. A sample without a prediction is filled as item 15 says (a wrong class, or the
+   `accuracy`, `balanced_accuracy`, `f1_macro`, `auroc`, `quadratic_kappa`, `ece`,
+   `brier`, `aurc`, `augrc`, `accuracy@cov<N>` or `coverage@err<N>`. Most of them are not means of per-sample values (kappa takes the draws as sample weights), so the samples are resampled as the images of item 9, with the same draws
+   for every row, and the metric is computed again on each resample; accuracy and the Brier score
+   take the same path. A class without a drawn sample has no recall, as a class that is not a label of the
+   dataset, and a class that is neither a drawn label nor an answer has no F1. A sample that the
+   prefix dropped (`not_found: drop`) is not scored, drawn or counted in `coverage`, as in the run. A sample without a prediction is filled as item 15 says (a wrong class, or the
    worst answer for AUROC and kappa), so every row is resampled on the same samples. With more than
    two classes, the AUROC of a resample is the mean over the classes it can score (a class
    without a drawn sample, or with only its own samples, has none); with two classes it is the
@@ -261,8 +267,7 @@ predictions (`tysirai.eval.stats`, built on `scipy.stats.bootstrap`):
    AUROC with two classes) stops the build, as for AP and multi-label AUROC: the dataset is too
    small for the bootstrap. As for VQA, every run
    must have read the same data (card, variant and files), since the sample ids of a parquet
-   variant are row positions. `f1_macro` does not rank a board yet. A single-label board has one
-   protocol.
+   variant are row positions. A single-label board has one protocol.
 12. **Clusters.** When the card of an averaged dataset names a `cluster` (several images of one
    patient, several questions of one image), or a `clusters.tsv` beside it lists one
    ([dataset cards](dataset-cards.md), Section 8), the bootstrap draws whole clusters of that dataset

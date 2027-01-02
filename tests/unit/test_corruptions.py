@@ -3,7 +3,9 @@ on the images as they are and on the changed ones."""
 
 from __future__ import annotations
 
+import importlib
 import json
+import sys
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -18,6 +20,7 @@ from tysirai.core.node import Node
 from tysirai.core.registry import register_node
 from tysirai.core.types import Port, Tensor, register_tag
 from tysirai.data.loaders import register_labels
+from tysirai.eval import corruptions
 from tysirai.eval.corruptions import (
     Corruption,
     corrupt,
@@ -33,7 +36,7 @@ from tysirai.eval.metrics.regression import NumberScores
 from tysirai.eval.prefix import read_batch
 from tysirai.eval.protocol import Protocol, ProtocolError
 from tysirai.hosts.integrity import sha256_file
-from tysirai.runs.combine import CombineError, combine_runs
+from tysirai.runs.combine import CombineError, combine_runs, join_folds
 from tysirai.runs.renamed import protocol_hashes
 from tysirai.runs.store import RunStore, canonical_hash
 
@@ -575,6 +578,45 @@ def test_such_runs_are_not_combined(run_on: Any) -> None:
     runs = [run_on(CHANGED, limit=2), run_on(CHANGED, limit=2, flip=True)]
     with pytest.raises(CombineError, match="changed images"):
         combine_runs(runs)
+    with pytest.raises(CombineError, match="changed images"):
+        join_folds([run_on(PROTOCOL), runs[0]])
+
+
+def test_an_edited_package_of_a_set_gives_a_warning(
+    run_on: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its functions are code of the run, as a node or a metric of a package is."""
+    file = tmp_path / "site" / "acme_fog" / "__init__.py"
+    file.parent.mkdir(parents=True)
+    file.write_text(
+        "from functools import partial\n"
+        "from tysirai.eval.corruptions import register_corruptions\n"
+        "def fog(pixels, level, rng, more=0):\n"
+        "    return pixels // 2 + 20 * level + more\n"
+        "register_corruptions('fogtest/fog@v1', {'fog': partial(fog, more=1)})\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(file.parent.parent))
+    importlib.import_module("acme_fog")
+    try:
+        said: list[str] = []
+        fog = {"corruptions": "fogtest/fog@v1", "progress": said.append}
+        made = run_on(PROTOCOL, **fog)
+        (entry,) = [e for e in made.record["plugins"] if "corruptions" in e]
+        assert entry["corruptions"] == ["fogtest/fog@v1"] and len(entry["sha256"]) == 64
+        assert "acme" not in (made.path / "run.json").read_text(encoding="utf-8")
+        assert run_on(PROTOCOL, **fog).id == made.id
+        assert not any("other sources" in line for line in said)
+        file.write_text(file.read_text(encoding="utf-8") + "# edited\n", encoding="utf-8")
+        assert run_on(PROTOCOL, **fog).id == made.id
+        (warned,) = [line for line in said if "other sources" in line]
+        assert "fogtest/fog@v1" in warned
+        basic = run_on(PROTOCOL, corruptions=BASIC)  # a set of TysirAI is no plugin
+        assert not any("corruptions" in e for e in basic.record["plugins"])
+    finally:
+        corruptions._sets.pop("fogtest/fog@v1")
+        corruptions._moves.pop("fogtest/fog@v1")
+        sys.modules.pop("acme_fog")
 
 
 def test_a_prediction_file_has_no_changed_images(tmp_path: Path) -> None:

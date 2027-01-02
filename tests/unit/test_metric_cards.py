@@ -44,7 +44,7 @@ NAMES = {
         "brier_edema",
     ),
     "detection": ("ap", "ap@hard", *COCO_METRICS),
-    "verification": ("eer", "eer_roc", "tar@far1"),
+    "verification": ("eer", "eer_roc", "tar@far1", "tar@far0.01", "min_dcf@0.01"),
     "segmentation": SEGMENTATION_METRICS,
     "vqa": VQA_METRICS,
     "generation": ("frechet", "mmd"),

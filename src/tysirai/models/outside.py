@@ -10,9 +10,11 @@ Built on: transformers, timm, torch.
 
 from __future__ import annotations
 
+import inspect
 import json
 import math
-from collections.abc import Mapping
+import typing
+from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +22,7 @@ import torch
 
 from tysirai.core.model import CONFIG_NAME, META_NAME, GraphModel
 
-__all__ = ["TASKS", "OutsideModelError", "is_outside", "load_outside", "plan"]
+__all__ = ["TASKS", "OutsideModelError", "is_outside", "load_outside", "plan", "write_draft"]
 
 TASKS = ("classification", "features", "generation")
 IMAGES = "preprocessor_config.json"
@@ -38,9 +40,13 @@ def is_outside(folder: Path) -> bool:
     return "nodes" not in settings and ("model_type" in settings or "architecture" in settings)
 
 
-def plan(folder: Path, task: str | None = None) -> tuple[str, str, dict[str, Any], dict[str, Any]]:
+def plan(
+    folder: Path, task: str | None = None, weights: Collection[str] = ()
+) -> tuple[str, str, dict[str, Any], dict[str, Any]]:
     """The library, the task, the settings and the node that prepares the images, from the settings
-    files alone. A model that is not supported is an error here, before its weights are needed."""
+    files and the names of the files with the `weights`. A model that is not supported is an error
+    here, before its weights are needed."""
+    from tysirai.hosts.outside import PICKLE
     from tysirai.nodes.library import check_settings
 
     settings = _read(folder / CONFIG_NAME)
@@ -51,10 +57,16 @@ def plan(folder: Path, task: str | None = None) -> tuple[str, str, dict[str, Any
     library = "timm" if "architecture" in settings else "transformers"
     task = _task(library, settings, task)
     if task == "generation":
-        raise OutsideModelError(
-            "a vision-language model is not loaded by its name yet; write a graph with "
-            "vlm.External@2 (https://tysirai.com/docs/guides/vlm/)"
-        )
+        if PICKLE in weights:
+            raise OutsideModelError(
+                f"its weights are a pickle file ({PICKLE}), which is read for image models only"
+            )
+        if not _has_template(folder):
+            raise OutsideModelError(
+                "the repository has no chat template, so its prompt is not known: write a graph "
+                "with vlm.External@3 (https://tysirai.com/docs/guides/vlm/)"
+            )
+        return library, task, settings, {"type": "vlm.QuestionPrompt@1"}
     try:
         check_settings(library, settings)
     except ValueError as exc:
@@ -65,11 +77,19 @@ def plan(folder: Path, task: str | None = None) -> tuple[str, str, dict[str, Any
 
 
 def load_outside(
-    folder: Path, source: Mapping[str, Any], task: str | None = None, *, inside: bool = False
+    folder: Path,
+    source: Mapping[str, Any],
+    task: str | None = None,
+    *,
+    inside: bool = False,
+    texts: Mapping[str, str] | None = None,
 ) -> GraphModel:
     """The model in `folder`. `source` is what its network node records about where it comes from;
-    with `inside` the weights become weights of the graph."""
-    library, task, settings, images = plan(folder, task)
+    with `inside` the weights become weights of the graph. `texts` has the SHA-256 of the settings
+    files, which a vision-language model reads beside its weights."""
+    library, task, settings, images = plan(folder, task, source["files"])
+    if task == "generation":
+        return _generation(folder, source, settings, images, texts or {})
     args: dict[str, Any] = {"library": library, "settings": settings, "source": dict(source)}
     if task == "classification":
         return _built("cls.LibraryClassifier@1", args, images, folder, inside)
@@ -84,6 +104,89 @@ def load_outside(
     )
 
 
+def write_draft(folder: Path, about: Mapping[str, Any]) -> Path:
+    """Write the draft card of a saved model: its source, commit and license, and `unknown` for what
+    its repository does not say."""
+    from tysirai.hosts.integrity import DRAFT_NAME
+    from tysirai.models.cards import CARD_NAME, make_card
+
+    repo, license_ = about.get("repository"), about.get("license") or "unknown"
+    source = json.loads((folder / CONFIG_NAME).read_text(encoding="utf-8"))["nodes"]["model"]
+    light = repo is not None and source["args"].get("weights") != "inside"
+    external = {"repository": repo, "revision": about.get("commit"), "license": license_}
+    origin = f"{repo} at {about.get('commit')} ({about.get('host')})"
+    card = make_card(
+        folder,
+        name=f"unknown/{str(repo).partition('/')[2] or 'unknown'}",
+        version="v1",
+        task="unknown",
+        licenses={"code": "unknown", "weights": license_, "training_data": "unknown"},
+        lineage=None if repo is None else {"original_weights": origin},
+        external=[external] if light else None,
+    )
+    path = folder / DRAFT_NAME
+    head = f"# A draft: complete it, then rename it to {CARD_NAME}. A folder with it is refused\n"
+    head += "# by `publish`.\n"
+    path.write_text(head + card.to_yaml(), encoding="utf-8", newline="\n")
+    return path
+
+
+ANSWER = 128
+"""Tokens of an answer at most; the output `cut` marks one that reached them before it
+ended."""
+
+
+def _has_template(folder: Path) -> bool:
+    if any((folder / name).is_file() for name in ("chat_template.json", "chat_template.jinja")):
+        return True
+    return any(
+        (folder / name).is_file() and "chat_template" in _read(folder / name)
+        for name in ("processor_config.json", "tokenizer_config.json")
+    )
+
+
+def _generation(
+    folder: Path,
+    source: Mapping[str, Any],
+    settings: Mapping[str, Any],
+    prompt: dict[str, Any],
+    texts: Mapping[str, str],
+) -> GraphModel:
+    """A vision-language model: one question for each image, answered by greedy decoding."""
+    from tysirai.nodes.library import MissingWeightsError
+    from tysirai.vlm.generate import DTYPES
+
+    text = settings.get("text_config")
+    given = [
+        c.get("dtype") or c.get("torch_dtype") for c in (settings, text) if isinstance(c, dict)
+    ]
+    made = GraphModel(
+        {
+            "schema": "graph/1",
+            "inputs": {"images": "image", "questions": "text"},
+            "nodes": {
+                "prompt": {"inputs": {"images": "images", "questions": "questions"}, **prompt},
+                "model": {
+                    "type": "vlm.External@3",
+                    "args": {
+                        "source": {**source, "files": {**texts, **source["files"]}},
+                        "dtype": next((d for d in given if d in DTYPES), "float32"),
+                        "max_new_tokens": ANSWER,
+                    },
+                    "inputs": {"chat": "prompt:chat"},
+                },
+            },
+            "outputs": {"text": "model:text", "cut": "model:cut"},
+        }
+    )
+    node: Any = made.executor.node("model")
+    try:
+        node.take(folder)
+    except (MissingWeightsError, ValueError) as exc:
+        raise OutsideModelError(str(exc)) from exc
+    return made.eval()
+
+
 class _Pooler(Exception):
     """The network has no pooled output of its own."""
 
@@ -91,6 +194,7 @@ class _Pooler(Exception):
 def _built(
     kind: str, args: dict[str, Any], images: dict[str, Any], folder: Path, inside: bool
 ) -> GraphModel:
+    from tysirai.models.safety import UnsafeCheckpointError
     from tysirai.nodes.library import LibraryEncoder, MissingWeightsError
 
     outputs = {"features": "model:features"}
@@ -117,6 +221,8 @@ def _built(
     except MissingWeightsError as exc:
         if isinstance(node, LibraryEncoder) and all("pooler" in name for name in exc.names):
             raise _Pooler from exc
+        raise OutsideModelError(str(exc)) from exc
+    except UnsafeCheckpointError as exc:
         raise OutsideModelError(str(exc)) from exc
     made.eval()
     if isinstance(node, LibraryEncoder) and not node.has_pool():
@@ -176,15 +282,36 @@ def _tasks(library: str, settings: Mapping[str, Any]) -> list[str]:
     config = CONFIG_MAPPING[kind]
     if config in MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING:
         return ["generation"]
-    fits = ["features"] if config in MODEL_MAPPING else []
+    fits = ["features"] if config in MODEL_MAPPING and _encodes(MODEL_MAPPING[config]) else []
     named = [str(a) for a in settings.get("architectures") or ()]
     if config in MODEL_FOR_IMAGE_CLASSIFICATION_MAPPING and any(
         "ForImageClassification" in name for name in named
     ):
         fits.insert(0, "classification")
     if not fits:
-        raise OutsideModelError(f"models of the type {kind!r} are not supported")
+        raise OutsideModelError(
+            f"models of the type {kind!r} are not supported: this one gives neither classes nor "
+            "one vector of features for an image"
+        )
     return fits
+
+
+def _encodes(made: Any) -> bool:
+    """Whether the class `made` of `transformers` gives one vector for an image alone: its pooled
+    output, or its class token. Read from the class, so that no weights are needed."""
+    net = made[0] if isinstance(made, (list, tuple)) else made
+    given = list(inspect.signature(net.forward).parameters.values())[1:]  # without self
+    needed = {p.name for p in given if p.default is p.empty and p.kind is p.POSITIONAL_OR_KEYWORD}
+    if net.main_input_name != "pixel_values" or needed - {"pixel_values"}:
+        return False
+    if "add_pooling_layer" in inspect.signature(net.__init__).parameters:
+        return True
+    found = typing.get_type_hints(net.forward).get("return")
+    kinds = typing.get_args(found) or (found,)
+    # without a type of the output, only the weights can tell
+    return found is None or any(
+        "pooler_output" in getattr(kind, "__dataclass_fields__", ()) for kind in kinds
+    )
 
 
 def _images(library: str, settings: Mapping[str, Any], folder: Path) -> dict[str, Any]:
