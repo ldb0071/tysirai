@@ -45,10 +45,21 @@ code { font-size: 0.92em; }
 .controls #caption { flex: 1 1 320px; max-width: 80ch; font-weight: 600; }
 #status { color: var(--quiet); }
 label { display: inline; font-size: inherit; color: inherit; }
-/* the choices that hold for every tab, in one box: the name of each above its list */
-.filters { gap: 10px 20px; padding: 12px 16px; margin: 16px 0; background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); align-items: end; }
-.filters label { display: grid; gap: 4px; font-size: 13px; color: var(--muted); max-width: 100%; }
-.filters select { margin: 0; padding: 6px 8px; font-size: 15px; color: var(--fg); min-width: 120px; }
+/* The filters, which hold for every tab: the common ones, then the others in a part that opens */
+.filters { margin: 16px 0; padding: 14px 18px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); }
+.filter-row { display: flex; flex-wrap: wrap; gap: 12px 16px; align-items: end; }
+.filter-row label { display: grid; gap: 4px; max-width: 100%; color: var(--quiet); font-size: 13px; font-weight: 600; }
+.filter-row :is(select, input[type="search"]) { min-width: 140px; height: 38px; margin: 0; padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg); font: inherit; font-weight: 400; }
+.filter-row :is(select, input):focus-visible, #reset:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.filter-row label.search { flex: 1 1 220px; max-width: 360px; }
+.filter-row label.check { display: flex; align-items: center; gap: 8px; height: 38px; color: var(--fg); cursor: pointer; }
+.filter-row label.check input { width: 16px; height: 16px; accent-color: var(--accent); }
+#more-filters { max-width: none; margin: 10px 0 0; padding: 0; border: none; background: none; }
+#more-filters summary { width: fit-content; padding: 2px 0; color: var(--accent); font-size: 14px; font-weight: 600; cursor: pointer; }
+#more-filters .filter-row { margin-top: 10px; }
+.filter-state { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; max-width: none; margin: 8px 0 0; font-size: 14px; font-weight: 600; }
+.filter-state:not(:has(> :not([hidden]):not(:empty))) { margin: 0; }
+#reset { padding: 3px 12px; border: 1px solid var(--accent); border-radius: 99px; background: var(--bg); color: var(--accent); font: inherit; font-size: 13px; cursor: pointer; }
 .empty { padding: 24px 10px; color: var(--quiet); }
 .reading { margin: 0 0 12px; }
 .reading p { max-width: 80ch; color: var(--fg); }
@@ -169,9 +180,10 @@ td.name { background: var(--bg); }
 
 @media (prefers-reduced-motion: no-preference) {
   [role="tabpanel"] { animation: rise 0.25s ease-out; }
-  .model-card { animation: rise 0.35s ease-out backwards; animation-delay: calc(var(--row) * 30ms); transition: transform 0.15s, box-shadow 0.15s; }
+  .cards:not([data-sorted]) .model-card { animation: rise 0.35s ease-out backwards; animation-delay: calc(var(--row) * 30ms); }
+  .model-card { transition: transform 0.15s, box-shadow 0.15s; }
   .model-card:hover { transform: translateY(-3px); box-shadow: 0 6px 18px color-mix(in srgb, var(--fg) 14%, transparent); }
-  .table-wrap:not([data-sorted]) .bar span, .model-card .bar span { animation: fill 0.6s ease-out backwards; animation-delay: calc(var(--row) * 20ms); }
+  .table-wrap:not([data-sorted]) .bar span, .cards:not([data-sorted]) .bar span { animation: fill 0.6s ease-out backwards; animation-delay: calc(var(--row) * 20ms); }
   .views label, .tabs button, tbody td { transition: background-color 0.15s, color 0.15s, border-color 0.15s; }
   #plot .dot { transition: r 0.15s; }
   .table-wrap[aria-busy="true"]:empty { background: linear-gradient(100deg, var(--card) 40%, var(--code) 50%, var(--card) 60%) 0 0 / 200% 100%; animation: shimmer 1.2s linear infinite; }
@@ -195,10 +207,15 @@ td.name { background: var(--bg); }
   .stats dt { font-size: 12px; }
   .stats dd { font-size: 17px; }
   .stats small { overflow: hidden; font-size: 11px; white-space: nowrap; text-overflow: ellipsis; }
-  .filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px 12px; padding: 10px 12px; }
-  .filters select { width: 100%; min-width: 0; }
-  .filters #board-control, .filters #status { grid-column: 1 / -1; }
-  .filters #status:empty { display: none; }
+  .filters { margin: 10px 0; padding: 10px; }
+  .filter-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .filter-row label:not(.check) { gap: 2px; font-size: 12px; }
+  .filter-row :is(select, input[type="search"]) { width: 100%; min-width: 0; height: 34px; padding: 4px 8px; }
+  .filter-row label.search { grid-column: 1 / -1; max-width: none; }
+  .filter-row label.search { font-size: 0; }  /* the text in the box says what it is for */
+  .filter-row label.search input { font-size: 14px; }
+  .filter-row label.check { grid-column: 1 / -1; }
+  #more-filters { margin-top: 6px; }
   .tabs { margin-top: 8px; }
   .controls { gap: 8px 12px; margin: 8px 0; }
   .controls #caption { flex-basis: 100%; font-size: 13px; font-weight: 400; }

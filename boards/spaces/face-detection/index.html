@@ -37,13 +37,25 @@
     <dl id="stats" class="stats"></dl>
   </header>
 
-  <div class="controls filters">
-    <label id="board-control" hidden>Board <select id="board"></select></label>
-    <label>Edition <select id="edition"><option value="live">live</option></select></label>
-    <label id="type-control" hidden>Models <select id="type"></select></label>
-    <label id="family-control" hidden>Prediction <select id="family"></select></label>
-    <label id="regime-control" hidden>Trained on <select id="regime"></select></label>
-    <span id="status" role="status"></span>
+  <div class="filters" role="search" aria-label="Filter the models">
+    <div class="filter-row">
+      <label class="search">Search <input type="search" id="search" placeholder="Model name" autocomplete="off"></label>
+      <label id="board-control" hidden>Board <select id="board"></select></label>
+      <label>Edition <select id="edition"><option value="live">live</option></select></label>
+      <label id="type-control" hidden>Models <select id="type"></select></label>
+    </div>
+    <details id="more-filters">
+      <summary>More filters <span id="active-count"></span></summary>
+      <div class="filter-row">
+        <label id="family-control" hidden>Prediction <select id="family"></select></label>
+        <label id="regime-control" hidden>Trained on <select id="regime"></select></label>
+        <label id="license-control" hidden>License <select id="license"></select></label>
+        <label id="params-control" hidden>Parameters <select id="params"></select></label>
+        <label id="since-control" hidden>Published <select id="since"></select></label>
+        <label id="leaders-control" class="check" hidden><input type="checkbox" id="leaders"> Only the first group</label>
+      </div>
+    </details>
+    <p class="filter-state"><span id="count" role="status"></span><button type="button" id="reset" hidden>Clear filters</button><span id="status" role="status"></span></p>
   </div>
 
   <div role="tablist" class="tabs">

@@ -293,11 +293,35 @@ const licenseOf = (row) => (row.licenses || {}).weights;
 const paramsOf = (row) => (row.complexity || {}).parameters;
 
 /** The rows of one model type, one prediction family and one training regime (or all); ranks
- * stay those of the whole board. */
-function filterRows(rows, type, family = ALL, regime = ALL) {
+ * stay those of the whole board. `more` narrows them further: a part of the name (`query`), a
+ * `license`, at most `maxParams` parameters, a year `since`, only the first group (`leaders`). A
+ * row without the value asked for is not shown. */
+function filterRows(rows, type, family = ALL, regime = ALL, more = {}) {
+  const { license, maxParams, since, leaders } = more;
+  const query = (more.query || "").trim().toLowerCase();
   return rows.filter((r) => (type === ALL || typeOf(r) === type)
     && (family === ALL || familiesOf(r).includes(family))
-    && (regime === ALL || regimeOf(r) === regime));
+    && (regime === ALL || regimeOf(r) === regime)
+    && (!query || nameOf(r).toLowerCase().includes(query))
+    && (!license || licenseOf(r) === license)
+    && (!maxParams || paramsOf(r) <= maxParams)
+    && (!since || r.year >= since)
+    && (!leaders || r.rank_group === 1));
+}
+
+/** Limits of the size filter, in parameters. */
+const SIZES = [1e7, 1e8, 1e9, 1e10];
+
+/** What the advanced filters can offer on these rows: the licenses, the size limits that at least
+ * one model passes and that leave a model out, and the years after the first one. */
+function choices(rows) {
+  const sizes = rows.map(paramsOf).filter((v) => v !== null && v !== undefined);
+  const years = [...new Set(rows.map((r) => r.year).filter(Boolean))].sort((a, b) => a - b);
+  return {
+    licenses: [...new Set(rows.map(licenseOf).filter(Boolean))].sort(),
+    sizes: SIZES.filter((s) => sizes.some((v) => v <= s) && sizes.some((v) => v > s)),
+    years: years.slice(1),
+  };
 }
 
 /** The numbers at the top of a page: the models, the test sets and the best score, as
@@ -739,7 +763,7 @@ const ASCENDING = ["Rank", "Group", "Board rank", "Read right by", "Answered rig
 const Board = {
   space, LIVE, ALL, X_AXES, AGE_GROUPS, ASCENDING, editions, revision, fileUrl,
   revisionUrl, refsUrl, parseJsonl, groupOrder, datasetOrder, ciHeader, types, typeTitle,
-  families, regimes, filterRows, headline, lead, reading, table, datasetTable, groupings, groupTable,
+  families, regimes, filterRows, choices, headline, lead, reading, table, datasetTable, groupings, groupTable,
   errorCurves, curveTable, tickStep, axis, tickText, labelSides, modelCards, typeOf, yAxes, points, summary, datasetCards, cardUrl, datasetLinks,
   datasetsTable, protocolRefs, asShown, readByTable, hardestTable, sampleTable, errorsTable, confusionTable,
 };

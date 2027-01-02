@@ -73,6 +73,27 @@ assert.strictEqual(alone.gap, "30.00 behind the first");  // of the board, also 
 const [tied] = B.modelCards(board, rows, [{ ...full, rank_group: 1 }], false);
 assert.strictEqual(tied.gap, "30.00 behind the first, not significant");
 
+// the advanced filters: name, license, size, year and the first group
+const list = [
+  { ...row(1, 0.9), model: "lab/Alpha", year: 2025, licenses: { weights: "mit" },
+    complexity: { parameters: 5e6 } },
+  { ...row(2, 0.8), model: "lab/beta", year: 2021, complexity: { parameters: 5e9 } },
+  { ...row(3, 0.7), model: "lab/gamma" },
+];
+const kept = (more) => B.filterRows(list, "all", "all", "all", more).map((r) => r.rank);
+assert.deepStrictEqual(kept({}), [1, 2, 3]);
+assert.deepStrictEqual(kept({ query: " ALPHA " }), [1]);
+assert.deepStrictEqual(kept({ query: "lab" }), [], "the name, not the organization");
+assert.deepStrictEqual(kept({ license: "mit" }), [1]);
+assert.deepStrictEqual(kept({ maxParams: 1e8 }), [1]);  // an unknown size is not known to fit
+assert.deepStrictEqual(kept({ since: 2022 }), [1]);
+assert.deepStrictEqual(kept({ leaders: true }), [1]);
+assert.deepStrictEqual(kept({ query: "", license: "", maxParams: 0, since: 0 }), [1, 2, 3]);
+// only choices that can change the table are offered
+const offered = { licenses: ["mit"], sizes: [1e7, 1e8, 1e9], years: [2025] };
+assert.deepStrictEqual(B.choices(list), offered);
+assert.deepStrictEqual(B.choices([list[2]]), { licenses: [], sizes: [], years: [] });
+
 // the numbers of the header
 assert.deepStrictEqual(B.headline(board, three).map((s) => [s.title, s.value, s.note]),
   [["Models", "3", ""], ["Test sets", "1", ""], ["Best Accuracy", "90.00", "m1"]]);
@@ -168,6 +189,27 @@ const sort = (name) => table().children[0].children[0].children
   const ths = () => table().children[0].children[0].children;
   const headers = () => ths().map((th) => th.children[0].textContent);
   assert.ok(headers().includes("Parameters (M)") && !headers().includes("License"));
+  // a search narrows the table, says how many are left, and can be cleared
+  const shownRows = () => table().children[1].children.length;
+  const search = (text) => { els.search.value = text; els.search.oninput(); };
+  search("m2");
+  // typing does not draw the bars and cards from zero again
+  const still = ["board-table", "board-cards"].map((id) => els[id].dataset.sorted);
+  assert.deepStrictEqual(still, ["1", "1"]);
+  assert.deepStrictEqual([shownRows(), els.count.textContent], [1, "1 of 4 models"]);
+  assert.strictEqual(els.reset.hidden, false);
+  search("nothing like this");
+  assert.deepStrictEqual([shownRows(), els.count.textContent], [0, "0 of 4 models"]);
+  assert.strictEqual(els["board-cards"].children[0].class, "empty");  // the cards say it too
+  els.reset.onclick();
+  assert.deepStrictEqual([shownRows(), els.search.value, els.reset.hidden], [4, "", true]);
+  // the other choices are behind "More filters", with the number of those in use
+  els.params.onchange({ target: { value: "10000000" } });
+  assert.deepStrictEqual([shownRows(), els["active-count"].textContent], [2, "(1)"]);
+  els.leaders.onchange({ target: { checked: true } });
+  assert.strictEqual(els["active-count"].textContent, "(2)");
+  els.reset.onclick();
+  assert.deepStrictEqual([shownRows(), els["active-count"].textContent], [4, ""]);
   const [svg] = els.plot.children.filter((c) => c.tag === "svg");
   const names = svg.children.filter((c) => /^label/.test(c.class));
   assert.strictEqual(svg.children.filter((c) => /^dot /.test(c.class)).length, 4);
@@ -206,6 +248,7 @@ def test_every_page_starts_with_a_short_text(space: str) -> None:
     assert intro and len(re.sub(r"<[^>]+>", "", intro[1]).split()) <= 40
     assert '<details class="more">' in page
     assert '<header class="hero">' in page and 'id="stats"' in page
+    assert 'role="search"' in page and '<details id="more-filters"' in page
     assert page.count('type="radio" name="view"') == 2 and 'id="board-cards"' in page
     if "not medical devices" in page:
         assert "not medical devices" in intro[1]  # a warning is not hidden

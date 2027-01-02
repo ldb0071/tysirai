@@ -4,8 +4,12 @@
 "use strict";
 
 const B = globalThis.Board || require("./board.js");  // require: the tests run it in Node
+/** Every filter off. */
+const NO_FILTER = {
+  type: B.ALL, family: B.ALL, regime: B.ALL, query: "", license: "", maxParams: 0, since: 0, leaders: false,
+};
 const state = {
-  edition: B.LIVE, board: null, rows: [], type: B.ALL, family: B.ALL, regime: B.ALL, every: false, sort: null,
+  edition: B.LIVE, board: null, rows: [], ...NO_FILTER, every: false, sort: null,
   view: "table",  // the leaderboard as a table or as cards
   request: 0,  // the latest selection (a board or an edition); older replies are dropped
   space: null,  // the Space settings of the board shown
@@ -30,8 +34,8 @@ function remember() {
   const { pathname, search } = globalThis.location;
   globalThis.history.replaceState(null, "", hash ? `#${hash}` : pathname + search);
 }
-/** The rows of the selected model type, prediction family and training regime. */
-const shown = () => B.filterRows(state.rows, state.type, state.family, state.regime);
+/** The rows that pass the filters. */
+const shown = () => B.filterRows(state.rows, state.type, state.family, state.regime, state);
 const $ = (id) => document.getElementById(id);
 
 function el(tag, attrs = {}, text = "") {
@@ -491,6 +495,47 @@ function setRegimes() {
   $("regime-control").hidden = names.length < 2;
 }
 
+/** A selector of the advanced filters: shown when it has a choice; a choice that the rows do not
+ * offer is dropped, so a hidden filter does not hide rows. */
+function setChoice(id, key, all, options) {
+  if (!options.some(([value]) => value === state[key])) state[key] = NO_FILTER[key];
+  $(id).replaceChildren(
+    el("option", { value: String(NO_FILTER[key]) }, all),
+    ...options.map(([value, text]) => el("option", { value: String(value) }, text)),
+  );
+  $(id).value = String(state[key]);
+  $(`${id}-control`).hidden = !options.length;
+}
+
+const sizeText = (n) => (n >= 1e9 ? `${n / 1e9} B` : `${n / 1e6} M`);
+
+function setChoices() {
+  const { licenses, sizes, years } = B.choices(state.rows);
+  setChoice("license", "license", "Any license", licenses.map((l) => [l, l]));
+  setChoice("params", "maxParams", "Any size", sizes.map((s) => [s, `Up to ${sizeText(s)}`]));
+  setChoice("since", "since", "Any year", years.map((y) => [y, `${y} or later`]));
+  const grouped = state.rows.some((r) => r.rank_group > 1);
+  if (!grouped) state.leaders = false;
+  $("leaders-control").hidden = !grouped;
+  $("leaders").checked = state.leaders;
+  $("search").value = state.query;
+}
+
+/** Draw again after a filter changed: nothing is drawn from zero again, so typing is calm. */
+function refilter() {
+  for (const id of ["board-table", "board-cards"]) $(id).dataset.sorted = "1";
+  drawAll();
+}
+
+/** How many models the filters leave, and how to clear them. */
+function drawFilterState() {
+  const used = Object.keys(NO_FILTER).filter((k) => state[k] !== NO_FILTER[k]);
+  const hidden = used.filter((k) => k !== "query" && k !== "type").length;  // behind "More filters"
+  $("count").textContent = used.length ? `${shown().length} of ${state.rows.length} models` : "";
+  $("active-count").textContent = hidden ? `(${hidden})` : "";
+  $("reset").hidden = !used.length;
+}
+
 /** The numbers at the top of the page: of the whole board, whatever the filters. */
 function drawStats() {
   $("stats").replaceChildren(...B.headline(state.board, state.rows).map((stat) => {
@@ -507,6 +552,8 @@ function drawAll() {
   setTypes();
   setFamilies();
   setRegimes();
+  setChoices();
+  drawFilterState();
   drawStats();
   setYAxes();
   drawLeaderboard();
@@ -539,7 +586,7 @@ async function fetchOk(url, read) {
 /** Take the rows, tables, dataset choices and card of the board shown off the page. */
 function clearBoard() {
   Object.assign(state, { board: null, rows: [], space: null, samples: null });
-  for (const id of ["caption", "reading"]) $(id).textContent = "";
+  for (const id of ["caption", "reading", "count", "active-count"]) $(id).textContent = "";
   for (const id of ["stats", "board-table", "board-cards", "dataset-table", "datasets-table", "plot", "dataset"]) $(id).replaceChildren();
   $("dataset-card").hidden = true;
   for (const id of ["groups-body", "curves-body"]) {
@@ -570,7 +617,7 @@ async function load(edition, request = ++state.request, note = "") {
     Object.assign(state, { edition, board, rows: B.parseJsonl(results), space: B.space(), samples });
     $("status").textContent = note;
     busy(false);
-    delete $("board-table").dataset.sorted;
+    for (const id of ["board-table", "board-cards"]) delete $(id).dataset.sorted;
     drawAll();
     remember();
   } catch (error) {
@@ -626,7 +673,7 @@ function setBoards() {
   $("board").addEventListener("change", async (e) => {
     globalThis.SPACE = boards[Number(e.target.value)];
     clearBoard();  // nothing of the earlier board stays under the new selection
-    Object.assign(state, { type: B.ALL, family: B.ALL, regime: B.ALL, sort: null });
+    Object.assign(state, NO_FILTER, { sort: null });
     await loadEditions();
   });
 }
@@ -639,15 +686,32 @@ async function start() {
   });
   $("type").addEventListener("change", (e) => {
     state.type = e.target.value;
-    drawAll();
+    refilter();
   });
   $("family").addEventListener("change", (e) => {
     state.family = e.target.value;
-    drawAll();
+    refilter();
   });
   $("regime").addEventListener("change", (e) => {
     state.regime = e.target.value;
-    drawAll();
+    refilter();
+  });
+  $("search").addEventListener("input", () => {
+    state.query = $("search").value;
+    refilter();
+  });
+  for (const [id, key, read] of [
+    ["license", "license", (t) => t.value], ["params", "maxParams", (t) => Number(t.value)],
+    ["since", "since", (t) => Number(t.value)], ["leaders", "leaders", (t) => t.checked],
+  ]) {
+    $(id).addEventListener("change", (e) => {
+      state[key] = read(e.target);
+      refilter();
+    });
+  }
+  $("reset").addEventListener("click", () => {
+    Object.assign(state, NO_FILTER);
+    refilter();
   });
   $("every").addEventListener("change", (e) => {
     state.every = e.target.checked;
