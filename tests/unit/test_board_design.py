@@ -301,13 +301,13 @@ def test_every_page_starts_with_a_short_text(space: str) -> None:
     assert '<details class="more">' in page
     assert '<header class="hero">' in page and 'id="stats"' in page
     assert 'role="search"' in page and '<details id="more-filters"' in page
-    for part in ('id="dataset-facts"', 'id="plot-hint"'):
+    for part in ('id="dataset-facts"', 'id="plot-hint"', '<ol class="steps">', '<div class="cta">'):
         assert part in page, part
     assert '<div id="datasets-table" class="datasets">' in page
     # every tab but the ranking starts with a title and a line that says what it shows
     for tab in re.findall(r'<section id="tab-(\w+)".*?</section>', page, re.S):
         part = page[page.index(f'<section id="tab-{tab}"') :].split("</section>")[0]
-        if tab in ("dataset", "datasets", "analysis", "samples"):
+        if tab != "board":
             assert re.search(r'<div class="section-head">\s*<div>\s*<h2>[^<]+</h2>\s*<p', part), tab
     if 'id="tab-samples"' in page:
         assert 'id="samples-distribution"' in page and 'id="samples-summary"' in page

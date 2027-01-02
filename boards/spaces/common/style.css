@@ -240,10 +240,20 @@ tbody td.heat, tbody tr:hover td.heat { background: color-mix(in srgb, var(--acc
 .compact td { padding-top: 2px; padding-bottom: 2px; }
 .compact .bar { height: 8px; }
 
+/* About: a card per step, numbered, and the way to ask for a model */
+.steps { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr)); gap: 14px; max-width: none; margin: 0 0 24px; padding: 0; list-style: none; counter-reset: step; }
+.steps li { padding: 16px 18px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); overflow-wrap: anywhere; counter-increment: step; }
+.steps li::before { content: counter(step); display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; margin-bottom: 8px; border-radius: 50%; background: var(--accent); color: var(--accent-fg); font-size: 14px; font-weight: 700; }
+.steps li > strong:first-child { display: block; font-size: 16px; }
+.cta { padding: 20px 24px; border: 1px solid var(--line); border-radius: 12px; background: linear-gradient(170deg, color-mix(in srgb, var(--accent) 11%, var(--bg)), var(--bg) 70%); }
+.cta p:last-child { margin: 12px 0 0; }
+.cta a.button { display: inline-block; padding: 6px 16px; border-radius: 99px; background: var(--accent); color: var(--accent-fg); font-weight: 600; text-decoration: none; }
+
 [data-mark] { color: var(--muted); font-size: 14px; }
 
 @media (max-width: 600px) {
   .panel, #groups-body, #curves-body { padding: 12px; }
+  .cta { padding: 16px; }
   .section-head { margin: 12px 0; }
   .section-head h2 { font-size: 20px; }
   .compact .bar { width: 64px; }

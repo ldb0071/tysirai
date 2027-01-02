@@ -217,8 +217,13 @@
   </section>
 
   <section id="tab-about" role="tabpanel" hidden>
-    <h2>How the boards are made</h2>
-    <ol>
+    <div class="section-head">
+      <div>
+        <h2>How the boards are made</h2>
+        <p>The rules behind every number on this page.</p>
+      </div>
+    </div>
+    <ol class="steps">
       <li><strong>Protocols.</strong> <code>retina/idrid-dr@v1</code> and
         <code>retina/idrid-dme@v1</code>: the 103 official test images of the disease grading set
         of IDRiD, with their retinopathy grade (0 to 4) and their risk of macular edema (0 to 2).
@@ -267,12 +272,14 @@
         A snapshot (<code>2026.1</code>, ...) is a tag: it fixes the models, the runs and the
         predictions, and it is what should be cited.</li>
     </ol>
-    <h2>Request a model</h2>
-    <p>
-      Open a <a href="https://github.com/tysirai/tysirai/issues/new?template=request-model.yml" target="_blank" rel="noopener">model request</a>
-      on GitHub. We port the model, check it against the original code, publish it in the
-      organization and evaluate it; there are no self-reported results.
-    </p>
+    <div class="cta">
+      <h2>Request a model</h2>
+      <p>
+        We port the model, check it against the original code, publish it in the
+        organization and evaluate it; there are no self-reported results.
+      </p>
+      <p><a class="button" href="https://github.com/tysirai/tysirai/issues/new?template=request-model.yml" target="_blank" rel="noopener">Open a request on GitHub</a></p>
+    </div>
   </section>
 </main>
 <script src="config.js"></script>

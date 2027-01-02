@@ -139,8 +139,13 @@
   </section>
 
   <section id="tab-about" role="tabpanel" hidden>
-    <h2>How the board is made</h2>
-    <ol>
+    <div class="section-head">
+      <div>
+        <h2>How the board is made</h2>
+        <p>The rules behind every number on this page.</p>
+      </div>
+    </div>
+    <ol class="steps">
       <li><strong>Protocol.</strong> <code>cxr/nih14@v1</code>: the official test split of NIH
         ChestX-ray14 (<code>test_list.txt</code>), 25,596 images of 2,797 patients, none of whom
         is in the official training split. The 14 findings of each image were mined from its
@@ -176,12 +181,14 @@
         (<code>2026.1</code>, ...) is a tag: it fixes the models, the runs and the predictions, and
         it is what should be cited.</li>
     </ol>
-    <h2>Request a model</h2>
-    <p>
-      Open a <a href="https://github.com/tysirai/tysirai/issues/new?template=request-model.yml" target="_blank" rel="noopener">model request</a>
-      on GitHub. We port the model, check it against the original code, publish it in the
-      organization and evaluate it; there are no self-reported results.
-    </p>
+    <div class="cta">
+      <h2>Request a model</h2>
+      <p>
+        We port the model, check it against the original code, publish it in the
+        organization and evaluate it; there are no self-reported results.
+      </p>
+      <p><a class="button" href="https://github.com/tysirai/tysirai/issues/new?template=request-model.yml" target="_blank" rel="noopener">Open a request on GitHub</a></p>
+    </div>
   </section>
 </main>
 <script src="config.js"></script>
