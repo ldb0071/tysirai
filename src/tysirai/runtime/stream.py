@@ -15,6 +15,9 @@ by the sizes of the inputs, so the items go on with their own sequence numbers. 
 streaming keys are joined to the items of the batch by their numbers; a CONSTANT key gives
 one value per batch, not one per row.
 
+An error of a node stops the run, unless the caller of `run_indexed` gives `failed`: then only
+the item that fails ends, and the others go on.
+
 Built on: torch (through the reference executor), threading, queue.
 """
 
@@ -24,7 +27,7 @@ import contextlib
 import queue
 import threading
 import warnings
-from collections.abc import Generator, Iterable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from typing import Any
 
 import torch
@@ -236,7 +239,8 @@ class StreamExecutor:
     def batched(self) -> dict[str, dict[str, float]]:
         """The `BATCH` links of the current run, per producer key: the number of batches, the
         items in them, the largest batch, the groups of items of one size that ran (as many as
-        the batches when all sizes are equal) and the milliseconds the batches waited in all."""
+        the batches when all sizes are equal) and the milliseconds the batches waited in all.
+        With `failed`, each item of a failed batch that runs again is a group too."""
         out: dict[str, dict[str, float]] = {}
         for links in self.links.values():
             for key, link in links.items():
@@ -264,7 +268,10 @@ class StreamExecutor:
             indexed.close()
 
     def run_indexed(
-        self, inputs: Iterable[dict[str, Any]]
+        self,
+        inputs: Iterable[dict[str, Any]],
+        *,
+        failed: Callable[[int, Exception], None] | None = None,
     ) -> Generator[tuple[int, dict[str, Any]]]:
         """As `run`, with the number of the input of each output (counted from 0); an input
         dropped by a `LIFO` link gives no output.
@@ -272,12 +279,23 @@ class StreamExecutor:
         `inputs` is read in a thread of its own. When the stream stops while that thread is
         blocked in `next(inputs)` (a camera that waits for a frame), the thread ends at its
         next item, not before; a source that can block for long should time out by itself.
+
+        With `failed`, an error of a node does not stop the run: `failed(number, error)` is
+        called in place of the outputs of that input, and the nodes after it skip it. The items
+        of a failed batch run again one by one, to find those that fail; this is safe, since
+        the nodes of a batch are rowwise. An error of `inputs` stops the run as before. A graph
+        with a `CONSTANT` link is refused: the link would give the error to every later input.
         """
+        if failed is not None:
+            read = sorted({key for keys in self.reads.values() for key in keys})
+            if constant := [key for key in read if self._policy(key) == "CONSTANT"]:
+                raise ValueError(f"`failed` cannot be used with the CONSTANT links {constant}")
         run = _Run(
             {
                 group: {key: self._link(key, group) for key in keys}
                 for group, keys in self.reads.items()
-            }
+            },
+            going_on=failed is not None,
         )
         self.links = run.links  # for `dropped`; the threads of this run use `run` only
         self.active.set()
@@ -301,6 +319,9 @@ class StreamExecutor:
                     ended = len(run.errors)  # later errors come after the last output
                     break
                 seq, values = got
+                if failed is not None and (lost := _failure(values)) is not None:
+                    failed(seq, lost)
+                    continue
                 outputs = self.graph.document.outputs.items()
                 yield seq, {public: values[ref] for public, ref in outputs}
         finally:
@@ -378,7 +399,7 @@ class StreamExecutor:
         try:
             with run.modes():
                 while True:
-                    many: list[_Group] = []
+                    rows: list[_Row] = []
                     if batch is None:
                         one = _gather(links)
                         if one is None:
@@ -389,23 +410,24 @@ class StreamExecutor:
                         constants: dict[str, Any] = {}  # one value for the whole batch
                         if gathered is None or not _constants(links, constants):
                             break
-                        many = gathered
+                        rows = gathered
                     while not control.empty():
                         message = control.get()
                         setattr(self.eager.node(message.node), message.name, message.value)
                     if batch is None:
-                        for name in names:
-                            self.eager.step(name, values)
+                        error = _failure(values)
+                        try:
+                            for name in names if error is None else ():
+                                self.eager.step(name, values)
+                        except Exception as exc:
+                            if not run.going_on:
+                                raise
+                            error = exc
+                        if error is not None:
+                            values = dict.fromkeys(outputs, _Failed(error))
                         run.send(outputs, seq, values)
                         continue
-                    done: dict[int, dict[str, Any]] = {}
-                    for seqs, sizes, merged in many:
-                        values = {**merged, **constants}
-                        for name in names:
-                            self.eager.step(name, values)
-                        parts = {key: _split(key, values[key], sizes) for key in outputs}
-                        for i, seq in enumerate(seqs):
-                            done[seq] = {key: part[i] for key, part in parts.items()}
+                    done = self._run_batch(run, names, rows, batch, links, constants, outputs)
                     for seq in sorted(done):  # the groups mix the order of the items
                         run.send(outputs, seq, done[seq])
                 run.finish(outputs)
@@ -413,6 +435,61 @@ class StreamExecutor:
             pass
         except BaseException as exc:
             run.fail(exc)
+
+    def _run_batch(
+        self,
+        run: _Run,
+        names: list[str],
+        rows: list[_Row],
+        batch: str,
+        links: dict[str, Link],
+        constants: dict[str, Any],
+        outputs: set[str],
+    ) -> dict[int, dict[str, Any]]:
+        """Run the nodes `names` on the items of a batch, one call per size; the outputs of each
+        item, by its number. When a call fails and the run goes on, its items run one by one."""
+        done: dict[int, dict[str, Any]] = {}
+        again: list[_Row] = []
+
+        def alone(part: list[_Row], exc: Exception) -> None:
+            if not run.going_on:
+                raise exc
+            if len(part) == 1:
+                done[part[0][0]] = dict.fromkeys(outputs, _Failed(exc))
+            else:
+                again.extend(part)
+
+        for seq, row in rows:
+            if (error := _failure(row)) is not None:  # failed in an earlier node
+                done[seq] = dict.fromkeys(outputs, _Failed(error))
+        rows = [item for item in rows if item[0] not in done]
+        try:
+            groups = _grouped(rows, batch, links[batch])
+        except Exception as exc:  # values of two dtypes, for example
+            alone(rows, exc)
+            groups = []
+        values: dict[str, Any] = {}
+        parts: dict[str, list[Any]] = {}
+        while groups:
+            seqs, sizes, merged = groups.pop(0)
+            values = {**merged, **constants}
+            del merged
+            try:
+                for name in names:
+                    self.eager.step(name, values)
+                parts = {key: _split(key, values[key], sizes) for key in outputs}
+            except Exception as exc:
+                alone([item for item in rows if item[0] in seqs], exc)
+                continue
+            for i, seq in enumerate(seqs):
+                done[seq] = {key: part[i] for key, part in parts.items()}
+        # only now, without the values and the error of the batch: after an out-of-memory error
+        # the items need its room
+        values.clear()
+        parts.clear()
+        for item in again:
+            done.update(self._run_batch(run, names, [item], batch, links, constants, outputs))
+        return done
 
     def _constant_executor(self, run: _Run, group: str, outputs: set[str]) -> None:
         """An executor without a streaming input: its nodes run on the first values of its
@@ -452,8 +529,9 @@ class _Run:
     """The links, errors and autograd modes of one call of `run`, shared by its threads only,
     so a thread of a stopped run never writes into a later run."""
 
-    def __init__(self, links: dict[str, dict[str, Link]]) -> None:
+    def __init__(self, links: dict[str, dict[str, Link]], going_on: bool = False) -> None:
         self.links = links
+        self.going_on = going_on  # a failed item ends alone (`failed` of `run_indexed`)
         self.errors: list[BaseException] = []
         self.grad = torch.is_grad_enabled()  # thread-local in torch: the workers copy them
         self.inference = torch.is_inference_mode_enabled()
@@ -487,25 +565,40 @@ class _Run:
                 link.put(END)
 
 
+class _Failed:
+    """In place of the values of an item that failed, on its way to the caller. The error comes
+    without its traceback and its cause: their frames hold the tensors of the failed call."""
+
+    def __init__(self, error: Exception) -> None:
+        error.__cause__ = error.__context__ = None
+        self.error = error.with_traceback(None)
+
+
+def _failure(values: dict[str, Any]) -> Exception | None:
+    """The error of an item that failed in an earlier node."""
+    return next((v.error for v in values.values() if isinstance(v, _Failed)), None)
+
+
+_Row = tuple[int, dict[str, Any]]
+"""An item of a batch: its sequence number and its value for each streaming key."""
+
 _Group = tuple[list[int], list[int], dict[str, Any]]
 """Items that run together: their sequence numbers, their sizes along the first dimension and
 the merged values."""
 
 
-def _gather_batch(links: dict[str, Link], key: str, ahead: dict[str, Any]) -> list[_Group] | None:
-    """The items of one batch of the `BATCH` link `key`, in groups whose values have the same
-    shape after the first dimension; `None` at the end of the stream.
+def _gather_batch(links: dict[str, Link], key: str, ahead: dict[str, Any]) -> list[_Row] | None:
+    """The items of one batch of the `BATCH` link `key`; `None` at the end of the stream.
 
     The other streaming links are joined item by item: each gives its item of the same
     number, read past older ones; an item that another path dropped is left out of the batch
-    (`ahead` keeps the newer item read meanwhile). Their values are merged in the same way
-    and must have the rows of the batch key, item by item."""
+    (`ahead` keeps the newer item read meanwhile)."""
     joined = [k for k, link in links.items() if k != key and link.policy != "CONSTANT"]
     while True:
         items = links[key].get_batch()
         if items[0] is END:
             return None
-        rows: list[tuple[int, dict[str, Any]]] = []
+        rows: list[_Row] = []
         for seq, value in items:
             row: dict[str, Any] | None = {key: value}
             for k in joined:
@@ -522,8 +615,14 @@ def _gather_batch(links: dict[str, Link], key: str, ahead: dict[str, Any]) -> li
             if row is not None:
                 rows.append((seq, row))
         if rows:
-            break
-    keys = [key, *joined]
+            return rows
+
+
+def _grouped(rows: list[_Row], key: str, link: Link) -> list[_Group]:
+    """The items of a batch of the key `key`, merged in groups whose values have the same shape
+    after the first dimension. The values of the joined keys must have the rows of the batch key,
+    item by item."""
+    keys = list(rows[0][1]) if rows else []
     sizes: list[int] = []
     for k in keys:
         _check_kinds(k, [row[k] for _, row in rows])
@@ -535,11 +634,11 @@ def _gather_batch(links: dict[str, Link], key: str, ahead: dict[str, Any]) -> li
                 f"BATCH {key!r}: the joined key {k!r} has {rowed} rows per item, not {sizes}; "
                 "rowwise nodes would mix items"
             )
-    alike: dict[tuple[Any, ...], list[tuple[int, dict[str, Any]]]] = {}
+    alike: dict[tuple[Any, ...], list[_Row]] = {}
     for seq, row in rows:
         shapes = tuple(v.shape[1:] if isinstance(v, torch.Tensor) else None for v in row.values())
         alike.setdefault(shapes, []).append((seq, row))
-    links[key].groups += len(alike)
+    link.groups += len(alike)
     return [
         (
             [seq for seq, _ in group],
