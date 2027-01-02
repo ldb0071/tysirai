@@ -334,6 +334,25 @@ def test_a_hidden_name_of_the_chart_is_shown_on_its_point() -> None:
     assert re.search(r"#plot \.dot:hover \+ \.label \{[^}]*visibility: visible", style)
 
 
+@pytest.mark.parametrize("card", [".model-card", ".sets .set-card"])
+def test_a_card_is_a_link_with_a_line_on_hover(card: str) -> None:
+    """The link of the title covers the card; what has its own action in the card is over it."""
+    style = (COMMON / "style.css").read_text(encoding="utf-8")
+    rules: dict[str, str] = {}
+    for names, body in re.findall(r"^ *([^{}@/]+?) \{([^{}]*)\}", style, re.M):
+        for name in re.split(r", (?![^(]*\))", names):  # not the comma in :is(h3, h4)
+            rules[name] = rules.get(name, "") + body
+    cover = rules[f"{card} :is(h3, h4) a::after"]
+    assert "position: absolute" in cover and "inset: 0" in cover
+    assert "z-index: 1" in rules[f"{card} :is(dd a, summary)"]
+    assert "scaleX(0)" in rules[f"{card}::before"]
+    assert "scaleX(1)" in rules[f"{card}:hover::before"]
+    # a click leaves the focus on the card, so only the focus of the keyboard shows the line
+    assert f"{card}:focus-within::before" not in rules
+    assert "scaleX(1)" in rules[f"{card}:has(a:focus-visible)::before"]
+    assert not any("border-top:" in b for n, b in rules.items() if n == card)
+
+
 @pytest.mark.parametrize("space", PAGES)
 def test_every_page_starts_with_a_short_text(space: str) -> None:
     """The table comes soon on a phone: the details of the boards are in a part that opens."""

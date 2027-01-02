@@ -162,7 +162,16 @@ td.name { background: var(--bg); }
 
 /* The cards of the models */
 .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 290px), 1fr)); gap: 16px; align-items: start; }
-.model-card { position: relative; padding: 16px; border: 1px solid var(--line); border-top: 3px solid var(--type); border-radius: 10px; background: var(--bg); overflow: hidden; }
+.model-card { position: relative; padding: 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); overflow: hidden; }
+/* The link of the title covers its card, and the links and the details in the card stay over it. The
+ * line at the top, in the color of the card, shows while the card is pointed at, or reached with the keyboard */
+.model-card :is(h3, h4) a::after, .sets .set-card :is(h3, h4) a::after { content: ""; position: absolute; inset: 0; border-radius: 10px; }
+.model-card :is(h3, h4) a:focus-visible, .sets .set-card :is(h3, h4) a:focus-visible { outline: none; }
+.model-card :is(h3, h4) a:focus-visible::after, .sets .set-card :is(h3, h4) a:focus-visible::after { outline: 2px solid var(--accent); outline-offset: -2px; }
+.model-card :is(dd a, summary), .sets .set-card :is(dd a, summary) { position: relative; z-index: 1; }
+.model-card::before, .sets .set-card::before { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 3px; background: var(--type, var(--accent)); transform: scaleX(0); transform-origin: left; }
+.model-card:hover::before, .sets .set-card:hover::before, .model-card:has(a:focus-visible)::before, .sets .set-card:has(a:focus-visible)::before { transform: scaleX(1); }
+.model-card:hover, .sets .set-card:hover { border-color: color-mix(in srgb, var(--type, var(--accent)) 45%, var(--line)); }
 .model-card h3 { margin: 0 0 8px; font-size: 16px; line-height: 1.3; overflow-wrap: anywhere; }
 .card-rank { float: right; margin: -16px -16px 4px 10px; padding: 4px 12px; border-bottom-left-radius: 10px; font-weight: 700; background: var(--code); }
 .leads .card-rank { background: var(--accent); color: var(--accent-fg); }
@@ -183,8 +192,9 @@ td.name { background: var(--bg); }
 @media (prefers-reduced-motion: no-preference) {
   [role="tabpanel"] { animation: rise 0.25s ease-out; }
   .cards:not([data-sorted]) .model-card { animation: rise 0.35s ease-out backwards; animation-delay: calc(var(--row) * 30ms); }
-  .model-card { transition: transform 0.15s, box-shadow 0.15s; }
-  .model-card:hover { transform: translateY(-3px); box-shadow: 0 6px 18px color-mix(in srgb, var(--fg) 14%, transparent); }
+  .model-card, .sets .set-card { transition: transform 0.15s, box-shadow 0.15s, border-color 0.15s; }
+  .model-card::before, .sets .set-card::before { transition: transform 0.2s ease-out; }
+  .model-card:hover, .sets .set-card:hover { transform: translateY(-3px); box-shadow: 0 6px 18px color-mix(in srgb, var(--fg) 14%, transparent); }
   .table-wrap:not([data-sorted]) .bar span, .cards:not([data-sorted]) .bar span { animation: fill 0.6s ease-out backwards; animation-delay: calc(var(--row) * 20ms); }
   .views label, .tabs button, tbody td { transition: background-color 0.15s, color 0.15s, border-color 0.15s; }
   #plot .dot { transition: r 0.15s; }
@@ -221,7 +231,7 @@ td.name { background: var(--bg); }
 #dataset-facts .facts { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
 .set-group + .set-group { margin-top: 24px; }
 .sets { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); gap: 14px; }
-.sets .set-card { padding: 16px; border: 1px solid var(--line); border-top: 3px solid var(--accent); border-radius: 10px; }
+.sets .set-card { position: relative; padding: 16px; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
 .sets .set-card h4 { font-size: 17px; overflow-wrap: anywhere; }
 .set-card .facts > :last-child { grid-column: 1 / -1; }  /* the paper, a whole sentence */
 
