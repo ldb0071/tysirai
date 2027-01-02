@@ -54,14 +54,16 @@ import math
 import shutil
 import threading
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass, field
+from dataclasses import replace as replace_fields
 from datetime import UTC, datetime
 from pathlib import Path
 from statistics import median
-from typing import Any, overload
+from types import SimpleNamespace
+from typing import Any, cast, overload
 
 import numpy as np
 import torch
@@ -74,8 +76,17 @@ from tysirai.catalog.selection import split_name, whole_id
 from tysirai.catalog.source import CatalogUnavailableError
 from tysirai.catalog.source import in_use as catalog_in_use
 from tysirai.catalog.source import revision as catalog_revision
+from tysirai.core.compose import ORACLE
 from tysirai.core.graph import Graph
-from tysirai.core.model import GraphModel
+from tysirai.core.model import (
+    META_NAME,
+    ORIGIN,
+    SEP,
+    ComponentRecord,
+    GraphModel,
+    IntegrityError,
+    read_components,
+)
 from tysirai.core.taxonomy import taxonomy_record
 from tysirai.data.arrays import array_meaning, compare_meanings
 from tysirai.data.broken import SOMEWHERE, Place, broken
@@ -83,6 +94,7 @@ from tysirai.data.loaders import SplitSource, read_split, removal, resolve_split
 from tysirai.devices import as_device, default_device
 from tysirai.eval.classes import Given, Match, match_model, source_of
 from tysirai.eval.complexity import METHOD, complexity
+from tysirai.eval.corruptions import Corruption, corruption_set, summary
 from tysirai.eval.generated import draw_sets, encoder_of, score_generated
 from tysirai.eval.metrics.card import card_for
 from tysirai.eval.metrics.multiclass import whole_softmax
@@ -112,10 +124,16 @@ from tysirai.eval.scorers import (
 from tysirai.files import replace
 from tysirai.nodes import oracle
 from tysirai.runs.plugins import changed, plugins
-from tysirai.runs.provenance import autocast, code, environment, precision, run_codes
+from tysirai.runs.provenance import autocast, code, code_key, environment, precision, run_codes
 from tysirai.runs.store import RUN_SCHEMA, Run, RunStore, canonical_hash, run_id, write_json
 
 __all__ = ["EvaluationError", "evaluate", "model_identity"]
+
+
+_Source = tuple[Any, list[SplitSource]]
+"""A dataset of a protocol, and the local copy of each of its splits."""
+_Pass = tuple[str, Any, list[SplitSource], Corruption | None]
+"""The name of the predictions file, the dataset, its copies, and the change of the images."""
 
 
 def _public_name(model: GraphModel) -> str | None:
@@ -369,7 +387,7 @@ def _predict_scores(
                 f"{protocol.prediction!r} is {shape}, not one score per class ({len(indices)}, {k})"
             )
         scores = scores.detach().cpu().double()
-        if protocol.multiclass is not None:
+        if protocol.multiclass is not None and not (match is not None and match.independent):
             whole_softmax(scores.tolist())
         if match is not None:  # in the order of the protocol
             scores = scores[:, list(match.order)]
@@ -673,25 +691,163 @@ and those that chose it (`tysirai.train.recipe.training_data`)."""
 
 
 def _training_record(model: GraphModel) -> dict[str, Any] | None:
-    """The record written beside a model read from a folder, for a model without a card: `init`
+    """The record written beside a model read from a folder, or that of a published model: `init`
     and `data`, the training splits by `dataset`, `split` and `ids` (the hash of an ids file,
     or None for the whole split). None when there is no record."""
     if (point := getattr(model, "checkpoint", None)) is not None:
         return dict(point["training"]) if point["training"] else None
     name = getattr(model, "loaded_from", None)
-    if getattr(model, "card", None) is not None or not name or not name.startswith("file://"):
+    if not name:
         return None
+    if not name.startswith("file://"):
+        if model.training_record is None:  # asked once per model
+            model.training_record = _published_record(model) or {}
+        return model.training_record or None
     path = Path(name.removeprefix("file://")) / TRAINING_RECORD
     if not path.is_file():
         return None
-    record: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
-    return record
+    from tysirai.hosts.exporters.huggingface import read_training_file
+
+    # a copy of a repository has the record of its latest version
+    of = (model.card.name, model.card.version) if model.card is not None else None
+    return read_training_file(path, of)
+
+
+def _published_record(model: GraphModel) -> dict[str, Any] | None:
+    """The record that the host of a published model keeps beside its versions
+    (`read_training_note`). None for a model that is not from a configured host."""
+    from tysirai.hosts.base import HostError, unread_note
+    from tysirai.hosts.exporters.huggingface import read_training_note
+    from tysirai.hosts.names import parse_ref
+    from tysirai.hosts.resolver import open_hosts
+
+    source = model.provenance or {}
+    if "host" not in source or model.outside is not None:
+        return None
+    ref = parse_ref(source["name"])
+    if ref.kind == "hf":
+        from tysirai.api import resolve_ref
+
+        try:
+            store: Any = resolve_ref(ref)[0]
+        except (HostError, OSError) as exc:
+            return unread_note(exc)
+    else:
+        store = next((s for s in open_hosts() if s.name == source["host"]), None)
+    return read_training_note(store, ref.repo, str(ref.version))
+
+
+@dataclass(frozen=True)
+class _Part:
+    """A model or one component of a stack, for the checks of the training data."""
+
+    label: str
+    """Before each message on it: `component det: `, empty for the model itself."""
+    origin: Any
+    """The model, or the `origin` of the component."""
+    keys: Sequence[str] | None = None
+    """Its nodes in the graph of a stack, without those of its own components; else None."""
+    changed: bool = False
+    """The record of a saved stack says that its weights were changed."""
+    name: str = ""
+    """`det`, or `det.inner` for a component inside a component."""
+    covered: bool = False
+    """The card of the stack that it is in names the training data of the whole."""
+    recorded: bool = False
+    """That stack has the record of a training, which also says how its weights changed."""
+
+
+def _parts(model: GraphModel) -> Iterator[_Part]:
+    """The model, then the components it was built from, also those inside a component."""
+
+    def walk(part: _Part, start: str) -> Iterator[_Part]:
+        inner = {
+            n: f"{start}{n}{SEP}"
+            for n, ref in (getattr(part.origin, "components", None) or {}).items()
+            if not ref.startswith(ORACLE)
+        }
+        nodes = part.keys or ()
+        own = [k for k in nodes if not k.startswith(tuple(inner.values()))]
+        yield replace_fields(part, keys=own)
+        card = getattr(part.origin, "card", None)
+        covered = part.covered or (
+            card is not None and isinstance(card.lineage.training_data, list)
+        )
+        recorded = part.recorded or _trained_on(part.origin) is not None
+        for n, begin in inner.items():
+            keys = [k for k in nodes if k.startswith(begin)]
+            if not keys:  # no output needs it, so nothing of it is in the score
+                continue
+            record = part.origin.component_records.setdefault(n, ComponentRecord())
+            if record.origin is None:
+                given = part.origin.component_provenance.get(n)
+                record.origin = _read_origin(given, source_of(model, keys) is not None)
+            name = f"{part.name}.{n}" if part.name else n
+            label = f"component {name}: "
+            inside = _Part(label, record.origin, keys, record.changed, name, covered, recorded)
+            yield from walk(inside, begin)
+
+    if getattr(model, "components", None):
+        yield from walk(_Part("", model, list(model.executor.keys)), "")
+    else:
+        yield _Part("", model)
+
+
+def _read_origin(provenance: dict[str, Any] | None, outside: bool) -> SimpleNamespace:
+    """The `origin` of a component of a saved stack. Its card, its training record and, when it is
+    a stack too, the record of its own components are read from its host. `outside`: it is a
+    model of another library, which has none of them."""
+    from tysirai.api import fetch_build, read_card, resolve_ref
+    from tysirai.hosts.base import FileReader, HostError, unread_note
+    from tysirai.hosts.exporters.huggingface import read_training
+    from tysirai.hosts.names import parse_ref
+    from tysirai.models.cards import build_prefix, folder_card
+
+    found = SimpleNamespace(**dict.fromkeys(ORIGIN))
+    found.provenance, found.outside = provenance, {} if outside else None
+    if provenance is None:
+        found.loaded_from = "local"
+        found.training_record = {
+            "unread": "it was a local model when the stack was saved; its training data is not kept"
+        }
+        return found
+    found.loaded_from = str(provenance.get("name"))
+    if outside:
+        return found
+    try:
+        ref = parse_ref(found.loaded_from)
+        if ref.kind == "file":
+            raise ValueError("a published component has no local address")
+        store, resolved = resolve_ref(ref)
+        folder = None if isinstance(store, FileReader) else fetch_build(store, resolved)
+
+        def read(rel: str) -> bytes | None:
+            if isinstance(store, FileReader):
+                return store.read_file(resolved, rel) if rel in resolved.files else None
+            path = cast(Path, folder) / rel
+            return path.read_bytes() if path.is_file() else None
+
+        found.card = (
+            read_card(store, resolved) if isinstance(store, FileReader)
+            else folder_card(cast(Path, folder))
+        )  # fmt: skip
+
+        if (record := read(TRAINING_RECORD)) is not None:  # as `tysirai.load` reads it
+            of = (resolved.repo, resolved.version)
+            found.training_record = read_training(record, of, own=True)
+        if (meta := read(build_prefix(found.card) + META_NAME)) is not None:
+            saved = json.loads(meta)
+            inner = read_components(saved.get("components", {}) if isinstance(saved, dict) else 0)
+            found.components, found.component_provenance, found.component_records = inner
+    except (HostError, OSError, ValueError, IntegrityError) as exc:
+        found.training_record = unread_note(exc)
+    return found
 
 
 def _trained_on(model: GraphModel) -> list[dict[str, Any]] | None:
     """The training splits of the record of `model`, or None without a record."""
     record = _training_record(model)
-    return None if record is None else list(record["data"])
+    return None if record is None or "unread" in record else list(record["data"])
 
 
 def _trained_meaning(model: GraphModel, media: str) -> dict[str, Any] | None:
@@ -762,6 +918,20 @@ def _same_data(item: dict[str, Any], tested: Any, names: Names) -> bool:
 
 
 def _check_training_data(
+    model: GraphModel, entry: Any, srcs: list[SplitSource], ids: list[str], names: Names
+) -> None:
+    """Refuse a run whose scored samples `ids` are in the training data of the model, or of a
+    component of it."""
+    for part in _parts(model):
+        try:
+            _check_part(part.origin, entry, srcs, ids, names)
+        except EvaluationError as exc:
+            if not part.label:
+                raise
+            raise EvaluationError(f"{part.label}{exc}") from exc
+
+
+def _check_part(
     model: GraphModel, entry: Any, srcs: list[SplitSource], ids: list[str], names: Names
 ) -> None:
     """Refuse a run whose scored samples `ids` are in the training data of the model, as its
@@ -874,11 +1044,33 @@ def _leak_check(
     of the card (#472): `checked`, or `unknown` with the reasons, or `selected` when a scored split
     chose the epoch or a value of the recipe (#758). The cases do not depend on the samples read,
     so they are found once per dataset. `compared` gives what the overlap reports know of another
-    dataset, and keeps the samples they found."""
+    dataset, and keeps the samples they found.
+
+    The components of a stack are checked too. What is not known of them is no reason when the
+    card of the stack names its training data."""
+    compared = compared or _compared(srcs)
+    chosen, reasons = [], []
+    parts = list(_parts(model))
+    changed = model.changed_components() if len(parts) > 1 else set()
+    for part in parts:
+        selected, unknown = _part_reasons(model, part, srcs, names, compared)
+        if not part.recorded and (part.changed or part.name in changed):
+            unknown.append("its weights were changed in the stack; that training is not recorded")
+        chosen += [f"{part.label}{reason}" for reason in selected]
+        if not part.covered:
+            reasons += [f"{part.label}{reason}" for reason in unknown]
+    if chosen:
+        return {"status": "selected", "reasons": chosen + reasons}
+    return {"status": "unknown", "reasons": reasons} if reasons else {"status": "checked"}
+
+
+def _part_reasons(
+    stack: GraphModel, part: _Part, srcs: list[SplitSource], names: Names, compared: Compared
+) -> tuple[list[str], list[str]]:
+    """Why the score of `part` is no test score, and what of its training data is not known."""
     from tysirai.catalog.benchmarks import BenchmarkError, find_benchmark, split_of
 
-    compared = compared or _compared(srcs)
-
+    model = part.origin
     card = getattr(model, "card", None)
     used = None if card is None else card.lineage.training_data
     tested = srcs[0].card
@@ -909,9 +1101,16 @@ def _leak_check(
         for s in record.get("selected_on", [])
         if _same_data(s, tested, names) and shares(s)
     ]
-    if local is not None and record.get("init", "scratch") != "scratch":
+    if "unread" in record:
+        reasons.append(record["unread"])
+    listed = used if isinstance(used, list) else []  # the card names the data of the start too
+    if local is not None and not listed and record.get("init", "scratch") != "scratch":
         reasons.append("the training started from other weights, whose data is not recorded")
     for split in local or []:
+        if not names.same(split["dataset"], ref) and any(
+            names.same(item.dataset, split["dataset"]) for item in listed
+        ):
+            continue  # the reason is given below, for the entry of the card
         if "@" not in split["dataset"]:  # the version that was read is not in the record
             same = names.same(split["dataset"], ref)
             what = f"trained on {split['dataset']}" if same else other(split["dataset"])
@@ -930,11 +1129,21 @@ def _leak_check(
                 f"trained on a part of split {split['split']} chosen by an ids file: its "
                 "samples are not compared"
             )
-    if local is None and not isinstance(used, list) and (source := source_of(model)) is not None:
+    if (
+        local is None
+        and not isinstance(used, list)
+        and (source := source_of(stack, part.keys)) is not None
+    ):
         name = _public_name(model) or source.get("repository") or "the model"
         reasons.append(f"{name} is a model of another library; its training data is not recorded")
     elif card is None and local is None:
-        reasons.append("the model has no card")
+        # a stack says nothing of itself when all its weights are in its components
+        own = not getattr(model, "components", None) or any(
+            node.state_dict() or getattr(node, "fetches", False)  # from a repository, by itself
+            for node in map(stack.executor.node, part.keys or ())
+        )
+        if own and "unread" not in record:
+            reasons.append("the model has no card")
     elif card is not None and not isinstance(used, list):
         reasons.append("the card says its training data is undisclosed")
     for item in used if isinstance(used, list) else []:
@@ -966,9 +1175,7 @@ def _leak_check(
                         f"variant {srcs[0].copy.variant} has no file of split {split_} "
                         f"(part {item.part} of {item.benchmark})"
                     )
-    if chosen:
-        return {"status": "selected", "reasons": chosen + reasons}
-    return {"status": "unknown", "reasons": reasons} if reasons else {"status": "checked"}
+    return chosen, reasons
 
 
 def _known_of_part(item: Any, compared: Compared, names: Names) -> str:
@@ -1203,6 +1410,7 @@ def evaluate(
     overrides: Mapping[str, Any] | None = ...,
     shard: None = ...,
     samples: str | Path | None = ...,
+    corruptions: str | None = ...,
     classes: Given | None = ...,
 ) -> Run: ...
 
@@ -1224,6 +1432,7 @@ def evaluate(
     overrides: Mapping[str, Any] | None = ...,
     shard: tuple[int, int] | None,
     samples: str | Path | None = ...,
+    corruptions: str | None = ...,
     classes: Given | None = ...,
 ) -> Run | None: ...
 
@@ -1244,6 +1453,7 @@ def evaluate(
     overrides: Mapping[str, Any] | None = None,
     shard: tuple[int, int] | None = None,
     samples: str | Path | None = None,
+    corruptions: str | None = None,
     classes: Given | None = None,
 ) -> Run | None:
     """Evaluate a model (a name or a `GraphModel`) on a protocol; return the run.
@@ -1257,7 +1467,8 @@ def evaluate(
     last shard completes the run (see the module docstring). The shard is not part of the run
     identity. `samples` is the folder of the samples of a generation protocol, kept after the
     run: those of `tysirai sample` with the settings of the protocol are scored, and the missing
-    ones are drawn.
+    ones are drawn. `corruptions` also scores the model on changed images, with a set such as
+    `corruptions/basic@v1` (`tysirai.eval.corruptions`); it is part of the run identity.
 
     The classes of a model of another library are matched with those of the protocol by name.
     `classes` gives those that differ, from the class of the protocol to the name or the number of
@@ -1280,6 +1491,7 @@ def evaluate(
             overrides=overrides,
             shard=shard,
             samples=samples,
+            corruptions=corruptions,
             classes=classes,
         )
 
@@ -1300,6 +1512,7 @@ def _evaluate(
     overrides: Mapping[str, Any] | None = None,
     shard: tuple[int, int] | None = None,
     samples: str | Path | None = None,
+    corruptions: str | None = None,
     classes: Given | None = None,
 ) -> Run | None:
     say = progress or (lambda message: None)
@@ -1309,6 +1522,8 @@ def _evaluate(
         protocol = protocol.protocol
     if datasets is not None:
         protocol = protocol.subset(datasets)
+    if corruptions is not None:
+        protocol = protocol.corrupted(corruptions)
     refuse_problems(protocol, catalogs)  # before a model or a sample is read (#471)
     if isinstance(model, str):
         model = load_model(model, trust_code=trust_code, overrides=overrides)
@@ -1358,7 +1573,11 @@ def _evaluate(
     rid = run_id(identity)
     # read now, near the import of the code, and not after the long part (#734)
     graphs = [model.graph, *([before.model.graph] if before is not None else [])]
-    outside = plugins(graphs, [(protocol.family, name) for name in protocol.metrics])
+    outside = plugins(
+        graphs,
+        [(protocol.family, name) for name in protocol.metrics],
+        corruptions=[protocol.corruptions.set] if protocol.corruptions else [],
+    )
     existing = store.get(rid)
     if existing is not None:
         for entry, srcs in sources:  # the samples the stored run scored
@@ -1390,7 +1609,7 @@ def _evaluate(
                 store.add_model(existing, section)
                 _reused(rid, existing, say, device, batch_size, outside)
                 return existing
-            if not _combine_shards(store.partial(rid), sources, limit, count):
+            if not _combine_shards(store.partial(rid), protocol, sources, limit, count):
                 say(f"shard {index}/{count} done; the run is complete when all {count} are")
                 return None
             say(f"all {count} shards are in; completing run {rid}")
@@ -1465,6 +1684,26 @@ def resolve_sources(
             )
         sources.append((entry, srcs))
     return sources
+
+
+def _changes(protocol: Protocol) -> list[Corruption]:
+    """The changes of the test images that the protocol scores, in the order of the passes."""
+    given = protocol.corruptions
+    if given is None:
+        return []
+    return [
+        Corruption(given.set, name, k) for name in corruption_set(given.set) for k in given.levels
+    ]
+
+
+def _passes(protocol: Protocol, sources: list[_Source]) -> list[_Pass]:
+    """The passes over the test data: each dataset as it is, then with each change. The first
+    field names the predictions file: `IIIT5K`, `IIIT5K@noise-3` (no dataset name has an `@`)."""
+    return [
+        (entry.name if change is None else f"{entry.name}@{change}", entry, srcs, change)
+        for entry, srcs in sources
+        for change in (None, *_changes(protocol))
+    ]
 
 
 def run_identity(
@@ -1597,7 +1836,7 @@ def _warn_code(rid: str, existing: Run, say: Callable[[str], None]) -> None:
 
 
 def warn_plugins(rid: str, existing: Run, say: Callable[[str], None], outside: list[Any]) -> None:
-    """Say which nodes and metrics of packages outside TysirAI changed since the stored run."""
+    """Say which nodes, metrics or corruptions of packages changed since the stored run."""
     if names := changed(existing.record, outside):
         say(
             f"warning: run {rid} was made with other sources of the package of "
@@ -1681,12 +1920,12 @@ def _evaluate_into(
         file = work / "attempts.jsonl"
         if (work / "shards.json").is_file():  # combined shards: the record names their code
             shards = json.loads((work / "shards.json").read_text(encoding="utf-8"))
-            if any(_code_key(s) != _code_key(made_by) for s in shards):
+            if any(code_key(s) != code_key(made_by) for s in shards):
                 say(f"warning: run {rid} has shards made by other code than this call")
         else:
             lines = file.read_text(encoding="utf-8").splitlines() if file.is_file() else []
             before = json.loads(lines[-1]) if lines else None
-            if before is not None and _code_key(before) != _code_key(made_by):  # as the predictions
+            if before is not None and code_key(before) != code_key(made_by):  # as the predictions
                 shutil.rmtree(work / "samples", ignore_errors=True)
             if not _keep_saved(work / "predictions", before, made_by, say):
                 file.unlink(missing_ok=True)  # nothing of the earlier attempts is in the run
@@ -1709,7 +1948,9 @@ def _evaluate_into(
     caches: dict[str, str] = {}
     if protocol.groups_by:  # refused before any entry is scored
         for entry, srcs in sources:
-            problem = groups_problem(protocol, srcs[0].card.layers, _read_all(srcs, registry))
+            problem = groups_problem(
+                protocol, {*srcs[0].card.layers, *entry.fields}, _read_all(srcs, registry)
+            )
             if problem is not None:
                 raise EvaluationError(f"{entry.name}: {problem}")
     if oracle.oracles(model):  # refused before any entry is scored
@@ -1746,10 +1987,18 @@ def _evaluate_into(
             made_with["features"] = {
                 **spec.features.model_dump(), **model_identity(extra["encoder"])
             }  # fmt: skip
-    for entry, srcs in sources:
-        compared = _compared(srcs)
-        leak_checks[entry.name] = _leak_check(model, srcs, names, compared)
-        if (status := leak_checks[entry.name]["status"]) != "checked":
+    if protocol.corruptions is not None:  # what a function of the protocol gives may be no image
+        for _, srcs in sources:
+            array = srcs[0].card.samples.arrays.get(media_name)
+            where = Place.any_of(Place.of(s.card, s.split) for s in srcs)
+            data, one_change = _read_all(srcs, registry), _changes(protocol)[0]
+            read_batch(data, 0, 1, 1, media_name, array, where, one_change)
+    changed: list[tuple[str, Corruption, Any]] = []  # the scores of the changed images
+    for name, entry, srcs, change in _passes(protocol, sources):
+        if change is None:
+            compared = _compared(srcs)
+            leak_checks[entry.name] = _leak_check(model, srcs, names, compared)
+        if change is None and (status := leak_checks[entry.name]["status"]) != "checked":
             reasons = "; ".join(leak_checks[entry.name]["reasons"])
             what = (
                 "not a test score"
@@ -1757,7 +2006,7 @@ def _evaluate_into(
                 else "test samples not compared with the training data"
             )
             say(f"{entry.name}: {what}: {reasons}")
-        target = work / "predictions" / f"{entry.name}.jsonl"
+        target = work / "predictions" / f"{name}.jsonl"
         data = _read_all(srcs, registry)
         array = srcs[0].card.samples.arrays.get(media_name)
         where = Place.any_of(Place.of(s.card, s.split) for s in srcs)
@@ -1797,9 +2046,11 @@ def _evaluate_into(
                 protocol.class_numbers(list(data[protocol.target][:n]))
             except ValueError as exc:
                 raise EvaluationError(f"{entry.name}: {exc}") from None
-        if protocol.is_segmentation:
+        if protocol.is_segmentation and change is None:
             _check_masks(entry, srcs, list(data[protocol.target][:n]), registry)
-        if prefix_graph is not None and protocol.prefix is not None and len(set(ids)) < len(ids):
+        if change is not None:
+            pass  # the prefix cache holds the outputs for the images as they are
+        elif prefix_graph is not None and protocol.prefix is not None and len(set(ids)) < len(ids):
             say(f"{entry.name}: sample ids repeat across its splits; the prefix cache is not used")
         elif prefix_graph is not None and protocol.prefix is not None:
             cache = prefix_cache(prefix_graph, protocol.prefix, media_name, srcs, torch_device.type)
@@ -1808,24 +2059,24 @@ def _evaluate_into(
                 say(f"{entry.name}: prefix cache {cache.key[:12]} holds {len(cache)} samples")
         if shard is not None:  # its samples only: a view of the data, in protocol order
             index, count = shard
-            target = work / "shards" / f"{index}-of-{count}" / f"{entry.name}.jsonl"
+            target = work / "shards" / f"{index}-of-{count}" / f"{name}.jsonl"
             target.parent.mkdir(parents=True, exist_ok=True)
             data = data.select(range(index - 1, n, count))
             n = len(data)
         if target.is_file() and count_records(target) == n:
-            say(f"{entry.name}: {n} predictions kept from an earlier attempt")
+            say(f"{name}: {n} predictions kept from an earlier attempt")
             # stopped after the dataset file was written: the part file is not part of the run
             target.with_name(f"{target.name}.part").unlink(missing_ok=True)
         else:
             # every batch is appended to `part`, so an interrupted attempt resumes from it
             # only the batch being made is in memory: the records are scored from the file
             part = target.with_name(f"{target.name}.part")
-            done = _resume_part(part, data["sample_id"][:n], entry.name, say)
-            progress = Progress(entry.name, n, done, say)
+            done = _resume_part(part, data["sample_id"][:n], name, say)
+            progress = Progress(name, n, done, say)
             starts = range(done, n, batch_size)
             read = functools.partial(
                 read_batch, data, n=n, batch_size=batch_size, media_name=media_name,
-                array=array, place=where,
+                array=array, place=where, change=change,
             )  # fmt: skip
             # the next batch is read and decoded in a thread while the model runs on this one
             with ThreadPoolExecutor(max_workers=1) as reader:
@@ -1868,7 +2119,12 @@ def _evaluate_into(
                 _write_jsonl(target, [])
             progress.update(done, final=True)
         if shard is not None:
-            say(f"{entry.name}: {n} predictions of shard {shard[0]}/{shard[1]}")
+            say(f"{name}: {n} predictions of shard {shard[0]}/{shard[1]}")
+            continue
+        if change is not None:
+            made_scores, line = score_records(protocol, entry, RecordFile(target), interval=False)
+            changed.append((entry.name, change, made_scores))
+            say(f"{name}: {line}")
             continue
         if sample_input is None and n and not protocol.is_vqa:  # kept from an earlier attempt
             _, (value,) = read_batch(data, 0, 1, 1, media_name, array, where)
@@ -1914,6 +2170,7 @@ def _evaluate_into(
         "averages": protocol.averages(scores, pooled_scores(protocol, work / "predictions")),
         **({"cut": cut} if marks_cut else {}),  # only counted: the scores do not change
         **({"answer_mass": answer_mass} if marks_mass else {}),  # the same
+        **({"corruptions": summary(protocol, scores, changed)} if protocol.corruptions else {}),
     }
     write_json(work / "metrics.json", metrics)
     # an oracle stack has the cost of the stack without the component, and the counts read the
@@ -1933,6 +2190,7 @@ def _evaluate_into(
         "model": section,
         "taxonomy": place.model_dump(mode="json", exclude_none=True),
         "protocol": protocol.ref,
+        **({"corruptions": protocol.corruptions.set} if protocol.corruptions else {}),
         "catalog": catalog,  # not hashed: the card hashes of the identity fix the data
         "catalog_revision": revision,
         "settings": settings,
@@ -1964,16 +2222,16 @@ def _evaluate_into(
 
 
 def _combine_shards(
-    work: Path, sources: list[tuple[Any, list[SplitSource]]], limit: int | None, count: int
+    work: Path, protocol: Protocol, sources: list[_Source], limit: int | None, count: int
 ) -> bool:
     """Put the predictions of the `count` shards of the run back in protocol order, into the
     predictions of the work folder, then remove the shards; `False` while one is missing. Shards
     of another count in the same folder are refused."""
     root = work / "shards"
     sizes = {}
-    for entry, srcs in sources:
+    for name, _, srcs, _ in _passes(protocol, sources):
         size = sum(src.size for src in srcs)  # checked when read
-        sizes[entry.name] = size if limit is None else min(limit, size)
+        sizes[name] = size if limit is None else min(limit, size)
     full = [work / "predictions" / f"{name}.jsonl" for name in sizes]
     if all(f.is_file() for f in full) and all(
         count_records(f) == n for f, n in zip(full, sizes.values(), strict=True)
@@ -1983,15 +2241,14 @@ def _combine_shards(
     if not root.is_dir():
         return False
     combined: dict[str, list[Path]] = {}
-    for entry, _ in sources:
-        n = sizes[entry.name]
+    for name, n in sizes.items():
         files = []
         for index in range(1, min(count, n) + 1):  # a shard past the n-th has no sample here
-            file = root / f"{index}-of-{count}" / f"{entry.name}.jsonl"
+            file = root / f"{index}-of-{count}" / f"{name}.jsonl"
             if (count_records(file) if file.is_file() else 0) != len(range(index - 1, n, count)):
                 return False
             files.append(file)
-        combined[entry.name] = files
+        combined[name] = files
     made = sorted(root.glob("*-of-*/settings.json"), key=lambda f: int(f.parent.name.split("-")[0]))
     # first: the shortcut above, after an interrupted combine, finds it written
     write_json(work / "shards.json", [json.loads(f.read_text(encoding="utf-8")) for f in made])
@@ -2037,13 +2294,6 @@ def _append_part(part: Path, records: list[dict[str, Any]]) -> None:
             f.write("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records))
 
 
-def _code_key(part: dict[str, Any]) -> list[Any]:
-    """What tells the code of two attempts apart: the sources, not the commit, since most commits
-    do not touch the package (a record without `sources` has its commit only)."""
-    made = part.get("code") or {}
-    return [made.get("sources") or made.get("commit"), made.get("dirty"), part.get("plugins") or []]
-
-
 def _keep_saved(
     folder: Path,
     before: dict[str, Any] | None,
@@ -2053,7 +2303,7 @@ def _keep_saved(
     """Whether `folder` holds predictions to resume from. Those of an attempt (`before`) made by
     other code, or by code that was not recorded, are removed: a run has one code (#838)."""
     saved = list(folder.glob("*.jsonl*"))
-    if saved and (before is None or _code_key(before) != _code_key(now)):
+    if saved and (before is None or code_key(before) != code_key(now)):
         say("the code changed since the interrupted attempt: its predictions are made again")
         for file in saved:
             file.unlink()

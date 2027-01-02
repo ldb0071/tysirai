@@ -3,8 +3,10 @@
 1. `cls.LibraryImages@1`: the preparation of the images, with all its settings in the graph.
 2. `cls.LibraryClassifier@1`: pixels to logits, probabilities and the class.
 3. `cls.LibraryEncoder@1`: pixels to features, also from a classifier without its head.
+4. `cls.LibraryImageText@1`: pixels and texts to normalized embeddings, with CLIP or SigLIP (#1169).
+5. `cls.LibraryZeroShot@1`: pixels to the scores of classes that are given as texts, with the same.
 
-`settings` of the two networks is the `config.json` of the repository, and `source` says where the
+`settings` of the networks is the `config.json` of the repository, and `source` says where the
 weights come from: `{host, repository, commit, files}` with the SHA-256 of each weight file. With
 `weights: source` they stay outside the graph, and the node gets the files through `hosts/` when it
 first runs. With `weights: inside` they are weights of the node, as those of any other, so the model
@@ -15,10 +17,11 @@ Built on: transformers, timm, torch.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import tempfile
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any, ClassVar
@@ -27,7 +30,7 @@ import torch
 
 from tysirai.core.node import Node
 from tysirai.core.registry import register_node
-from tysirai.core.types import Port, Tensor
+from tysirai.core.types import Port, Tensor, Text
 from tysirai.hosts.outside import PICKLE
 from tysirai.nodes.heads import LinearHead
 from tysirai.nodes.hub import DTYPES
@@ -36,7 +39,9 @@ from tysirai.nodes.images import _outputs
 __all__ = [
     "LibraryClassifier",
     "LibraryEncoder",
+    "LibraryImageText",
     "LibraryImages",
+    "LibraryZeroShot",
     "MissingWeightsError",
     "class_names",
     "image_processor",
@@ -45,6 +50,11 @@ __all__ = [
 ]
 
 LIBRARIES = ("timm", "transformers")
+IMAGE_TEXT = ("clip", "siglip")
+"""The model types of `cls.LibraryImageText@1`. The fixed sizes of SigLIP 2 are `siglip` too."""
+_WEIGHTS = (".safetensors", ".bin")
+TEXTS = 256
+"""Texts of one pass through the text encoder."""
 BACKENDS = ("torchvision", "pil")
 _PLACEHOLDER = re.compile(r"LABEL_\d+")
 
@@ -297,6 +307,7 @@ class _Library(Node):
             local_files_only=True,
             use_safetensors=True,
             trust_remote_code=False,
+            use_kernels=False,  # layers from other repositories of the Hub (#1230)
             output_loading_info=True,
             **self._options(),
         )
@@ -376,7 +387,8 @@ def _tensors(folder: Path, files: Iterable[str]) -> dict[str, torch.Tensor]:
 
     found: dict[str, torch.Tensor] = {}
     for name in files:
-        found.update(load_checkpoint(folder / name))
+        if name.endswith(_WEIGHTS):  # the others are the files of a tokenizer
+            found.update(load_checkpoint(folder / name))
     return found
 
 
@@ -486,3 +498,219 @@ class LibraryEncoder(_Library):
         if "tokens" in self.wanted and last.ndim == 3:
             out["tokens"] = last.float()
         return out
+
+
+@register_node("cls.LibraryImageText@1")
+class LibraryImageText(_Library):
+    """The embeddings of images and of texts in the common space of a CLIP or SigLIP model of
+    `transformers`, each of length 1, so their product is the cosine. Either input may be left out,
+    and the number of texts need not be that of the images.
+
+    `source.files` also has the files of the tokenizer. The texts are prepared as in the training of
+    the model: SigLIP reads every text padded to its full length, and in lower case when its
+    tokenizer settings say so; without this it gives other embeddings and no error. A text that is
+    longer than the model reads is an error."""
+
+    inputs: ClassVar[dict[str, Port]] = {
+        "pixels": Tensor("B", 3, "H", "W", optional=True),
+        "texts": Text("B", optional=True),
+    }
+    outputs: ClassVar[dict[str, Port]] = {
+        "images": Tensor("B", "D", semantic="features", optional=True),
+        "texts": Tensor("B", "D", semantic="features", optional=True),
+    }
+
+    def __init__(
+        self,
+        library: str,
+        settings: dict[str, Any],
+        source: dict[str, Any],
+        weights: str = "source",
+        dtype: str = "float32",
+    ) -> None:
+        kind = settings.get("model_type")
+        if library != "transformers" or kind not in IMAGE_TEXT:
+            raise ValueError(f"a model of transformers of a type in {list(IMAGE_TEXT)}, not {kind}")
+        super().__init__(library, settings, source, weights, dtype)
+        self._files: dict[str, bytes] = {}  # of the tokenizer
+        self._tokenizer: Any = None
+
+    def _auto(self) -> Any:
+        from transformers import AutoModel
+
+        return AutoModel
+
+    def take(self, folder: Path) -> None:
+        super().take(folder)
+        self._read_files(folder)
+
+    def _read_files(self, folder: Path) -> None:
+        names = [name for name in self.source["files"] if not name.endswith(_WEIGHTS)]
+        self._files = {name: (folder / name).read_bytes() for name in names}
+        self._tokenizer = None
+
+    @property
+    def _place(self) -> str:
+        """The folder of the tokenizer in a saved model. Two nodes never share one with other
+        contents, since its name comes from the contents."""
+        named = {k: v for k, v in self.source["files"].items() if not k.endswith(_WEIGHTS)}
+        text = json.dumps(named, sort_keys=True) + json.dumps(self.source.get("repository"))
+        return f"tokenizer-{hashlib.sha256(text.encode()).hexdigest()[:12]}"
+
+    def save_files(self, folder: Path) -> list[str]:
+        return self.save_all_files(folder) if self.weights == "inside" else []
+
+    def save_all_files(self, folder: Path) -> list[str]:
+        self.load()
+        (folder / self._place).mkdir(parents=True, exist_ok=True)
+        for name, data in self._files.items():
+            (folder / self._place / name).write_bytes(data)
+        return [f"{self._place}/{name}" for name in self._files]
+
+    def load_files(self, folder: Path) -> None:
+        if self.weights == "inside":
+            self._read_files(folder / self._place)
+
+    def tokens(self, texts: list[str]) -> dict[str, torch.Tensor]:
+        """What the text encoder reads for `texts`."""
+        if isinstance(texts, str) or not texts:
+            raise ValueError("texts must be a list with one text or more")
+        net: Any = self.load()
+        if self._tokenizer is None:
+            self._tokenizer = _read_tokenizer(self._files)
+        limit = net.config.text_config.max_position_embeddings
+        full = {"padding": "max_length", "max_length": limit}
+        padding = full if self.settings["model_type"] == "siglip" else {"padding": True}
+        about = json.loads(self._files.get("tokenizer_config.json", b"{}"))
+        if about.get("do_lower_case"):  # the class that SigLIP 2 names ignores it
+            texts = [text.lower() for text in texts]
+        made = self._tokenizer(list(texts), truncation=False, **padding)
+        if (longest := max(map(len, made["input_ids"]))) > limit:
+            text = max(texts, key=lambda t: len(self._tokenizer(t)["input_ids"]))
+            raise ValueError(f"a text has {longest} tokens, the model reads {limit}: {text!r}")
+        return {k: torch.tensor(v, device=self.anchor.device) for k, v in made.items()}
+
+    def forward(self, **inputs: Any) -> dict[str, Any]:
+        net: Any = self.load()
+        found: dict[str, Any] = {}
+        with self.autocast():
+            if "pixels" in inputs:
+                pixels = inputs["pixels"].to(self.anchor.device)
+                found["images"] = net.get_image_features(pixel_values=pixels).pooler_output
+            if "texts" in inputs:
+                found["texts"] = net.get_text_features(**self.tokens(inputs["texts"])).pooler_output
+        return {k: v.float() / v.float().norm(p=2, dim=-1, keepdim=True) for k, v in found.items()}
+
+
+def check_texts(classes: Sequence[str], templates: Sequence[str]) -> None:
+    """Refuse the texts of a zero-shot classification that cannot be used."""
+    for name, given in (("classes", classes), ("templates", templates)):
+        if isinstance(given, str) or not all(isinstance(t, str) and t.strip() for t in given):
+            raise ValueError(f"{name} must be a list of texts that are not empty")
+    if len(classes) < 2:
+        raise ValueError("classes: a classification needs two or more")
+    if not templates:
+        raise ValueError("templates: the list is empty")
+    if wrong := [t for t in templates if t.count("{}") != 1]:
+        raise ValueError(f"templates: {wrong[0]!r} needs one {{}}, the place of the class name")
+
+
+@register_node("cls.LibraryZeroShot@1")
+class LibraryZeroShot(LibraryImageText):
+    """Zero-shot classification with a CLIP or SigLIP model: the score of a class is the product of
+    the embedding of the image and that of its texts, scaled as the model learned it.
+
+    `classes` are the names, and `templates` the texts around them, with `{}` in the place of the
+    name; the default is the name alone. With several templates, the embedding of a class is the
+    normalized mean of theirs. CLIP gives a softmax over the classes. SigLIP gives a sigmoid for
+    each class, so its probabilities do not sum to 1 (`independent`)."""
+
+    inputs: ClassVar[dict[str, Port]] = {"pixels": Tensor("B", 3, "H", "W")}
+    outputs: ClassVar[dict[str, Port]] = LinearHead.outputs
+
+    def __init__(
+        self,
+        library: str,
+        settings: dict[str, Any],
+        source: dict[str, Any],
+        classes: list[str],
+        templates: list[str] | None = None,
+        weights: str = "source",
+        dtype: str = "float32",
+    ) -> None:
+        templates = ["{}"] if templates is None else templates
+        check_texts(classes, templates)
+        super().__init__(library, settings, source, weights, dtype)
+        self.classes, self.templates = list(classes), list(templates)
+        self._texts: torch.Tensor | None = None
+
+    @classmethod
+    def resolve_sizes(cls, args: Mapping[str, Any]) -> dict[str, int]:
+        return {"C": len(args.get("classes") or ())}
+
+    @property
+    def class_names(self) -> list[str]:
+        return list(self.classes)
+
+    @property
+    def independent(self) -> bool:
+        """Whether each class has a probability of its own, which do not sum to 1."""
+        return bool(self.settings["model_type"] == "siglip")
+
+    def train(self, mode: bool = True) -> LibraryZeroShot:
+        self._texts = None  # the weights may change
+        super().train(mode)
+        return self
+
+    def _load_from_state_dict(self, *args: Any, **kwargs: Any) -> None:
+        self._texts = None
+        super()._load_from_state_dict(*args, **kwargs)
+
+    def _read_files(self, folder: Path) -> None:
+        self._texts = None
+        super()._read_files(folder)
+
+    def class_embeddings(self) -> torch.Tensor:
+        """One normalized embedding per class, kept for the next call unless the model is
+        trained."""
+        if self.training:
+            return self._embed()
+        if self._texts is None:
+            with torch.inference_mode(False), torch.no_grad():  # a normal tensor: it is kept
+                self._texts = self._embed()
+        return self._texts.to(self.anchor.device)
+
+    def _embed(self) -> torch.Tensor:
+        given = [t.replace("{}", name) for name in self.classes for t in self.templates]
+        parts = [
+            LibraryImageText.forward(self, texts=given[i : i + TEXTS])["texts"]
+            for i in range(0, len(given), TEXTS)
+        ]
+        each = torch.cat(parts).unflatten(0, (len(self.classes), len(self.templates)))
+        if len(self.templates) == 1:
+            return each[:, 0]
+        mean = each.mean(1)
+        return mean / mean.norm(p=2, dim=-1, keepdim=True)
+
+    def forward(self, **inputs: Any) -> dict[str, Any]:
+        net: Any = self.load()
+        texts = self.class_embeddings()
+        images = LibraryImageText.forward(self, pixels=inputs["pixels"])["images"]
+        logits = images @ texts.T * net.logit_scale.exp()
+        if not self.independent:
+            return _outputs(logits, self.wanted)
+        logits = logits + net.logit_bias
+        out = _outputs(logits, self.wanted - {"probs"})
+        if "probs" in self.wanted:
+            out["probs"] = torch.sigmoid(logits)
+        return out
+
+
+def _read_tokenizer(files: Mapping[str, bytes]) -> Any:
+    """The tokenizer of `transformers` from its files, without code of a repository."""
+    from transformers import AutoTokenizer
+
+    with tempfile.TemporaryDirectory() as folder:
+        for name, data in files.items():
+            (Path(folder) / name).write_bytes(data)
+        return AutoTokenizer.from_pretrained(folder, local_files_only=True, trust_remote_code=False)

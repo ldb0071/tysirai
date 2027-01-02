@@ -25,6 +25,7 @@ from tysirai.data.derive import derive  # noqa: E402
 from tysirai.data.images import ImageDepthError  # noqa: E402
 from tysirai.data.photos import DamagedImageWarning, joined  # noqa: E402
 from tysirai.eval import evaluator  # noqa: E402
+from tysirai.train.losses import CTC  # noqa: E402
 
 HERE = Place("lab/Toy@v1 test")
 
@@ -155,7 +156,8 @@ def test_the_training_gives_the_row_of_a_broken_clip(monkeypatch: pytest.MonkeyP
         return torch.zeros(1, 3, 4, 4, dtype=torch.uint8)
 
     monkeypatch.setattr("tysirai.data.video.decode_video", decode)
-    monkeypatch.setattr("tysirai.train.trainer.target_filter", lambda *_: lambda text: True)
+    monkeypatch.setattr("tysirai.train.trainer._loss", lambda *_: CTC())
+    monkeypatch.setattr(CTC, "reads_text", lambda *_: True)
     scores = {"values": {"head:logits": torch.zeros(1, 3, 2)}}
     model.executor = SimpleNamespace(run=lambda _: scores)
     clips = rows("video", b"good", b"bad").remove_columns("sample_id")

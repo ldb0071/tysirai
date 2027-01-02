@@ -11,21 +11,34 @@ classes are matched by name, never by their position without a message:
    other classes have the same number in both.
 
 The user gives a mapping when the names differ, or `same-order` when the model has none.
+
+A zero-shot model (`cls.LibraryZeroShot@1`) has no classes of its own. `load_for` gives it those of
+the protocol, and the mapping of the user then says which text stands for a class (#1169).
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from importlib.metadata import version
 from typing import TYPE_CHECKING, Any, Final, Literal
+
+from tysirai.eval.metrics.multiclass import CALIBRATION_METRICS
 
 if TYPE_CHECKING:
     from tysirai.core.model import GraphModel
     from tysirai.eval.protocol import Protocol
 
-__all__ = ["SAME_ORDER", "ClassesError", "Match", "match_classes", "match_model", "source_of"]
+__all__ = [
+    "SAME_ORDER",
+    "ClassesError",
+    "Match",
+    "load_for",
+    "match_classes",
+    "match_model",
+    "source_of",
+]
 
 Given = Mapping[str, str | int] | str
 
@@ -49,6 +62,8 @@ class Match:
     """Classes of the protocol whose name did not decide."""
     left_out: int = 0
     """Classes of the model that the protocol does not have."""
+    independent: bool = False
+    """Whether each class has a probability of its own (a sigmoid), which do not sum to 1."""
 
     @property
     def size(self) -> int:
@@ -61,6 +76,7 @@ class Match:
             "matched": self.matched,
             "by_number": list(self.by_number),
             "left_out": self.left_out,
+            **({"independent": True} if self.independent else {}),
             **({"mapping": dict(given)} if isinstance(given, Mapping) else {}),
         }
 
@@ -194,16 +210,51 @@ def _same_order(classes: Sequence[str], names: Sequence[str] | None, size: int) 
     return Match(tuple(range(size)), SAME_ORDER)
 
 
-def source_of(model: GraphModel) -> dict[str, Any] | None:
+def source_of(model: GraphModel, keys: Iterable[str] | None = None) -> dict[str, Any] | None:
     """Where the network of a model of another library comes from, with the library and its
-    installed version; None for a model of TysirAI."""
-    for key in model.executor.keys:
+    installed version; None for a model of TysirAI. With `keys`, that of these nodes only."""
+    for key in model.executor.keys if keys is None else keys:
         node = model.executor.node(key)
         source = getattr(node, "source", None)
         library = getattr(node, "library", None)
         if isinstance(source, dict) and isinstance(library, str):
             return {**source, "library": library, "version": version(library)}
     return None
+
+
+def load_for(
+    name: str,
+    protocol: Protocol,
+    given: Given | None = None,
+    templates: Sequence[str] | None = None,
+    **options: Any,
+) -> tuple[GraphModel, Given | None]:
+    """The model `name` for an evaluation on `protocol`, loaded with the `options` of
+    `tysirai.load`, and the `classes` of the evaluation.
+
+    A zero-shot model gets the classes of the protocol as its texts, or the texts that `given` has
+    for them. The mapping is then from each class to its number, so two texts can be alike."""
+    from tysirai.api import load
+    from tysirai.models.outside import NeedsClassesError
+
+    try:
+        return load(name, templates=templates, **options), given
+    except NeedsClassesError:
+        section = protocol.multiclass or protocol.multilabel
+        if section is None:
+            raise
+    classes = list(section.classes)
+    if given is None:
+        return load(name, classes=classes, templates=templates, **options), None
+    if not isinstance(given, Mapping) or not all(isinstance(t, str) for t in given.values()):
+        raise ClassesError(
+            "classes: a zero-shot model takes a mapping from the class of the protocol to its text"
+        )
+    if unknown := [str(k) for k in given if k not in classes]:
+        raise ClassesError(f"classes: the protocol has no class {_listed(unknown)}")
+    texts = [str(given.get(c, c)) for c in classes]
+    model = load(name, classes=texts, templates=templates, **options)
+    return model, {c: i for i, c in enumerate(classes)}
 
 
 def match_model(
@@ -238,6 +289,13 @@ def match_model(
     if size is None:
         raise ClassesError("the settings of the model do not say how many classes it has")
     found = match_classes(section.classes, names, size, given)
+    if protocol.multiclass is not None and getattr(node, "independent", False):
+        if refused := sorted(set(CALIBRATION_METRICS) & set(protocol.core_metrics)):
+            raise ClassesError(
+                f"{protocol.ref} scores {' and '.join(refused)}, which need probabilities that sum "
+                "to 1, and this model gives a separate sigmoid for each class"
+            )
+        found = replace(found, independent=True)
     if found.matched == SAME_ORDER:
         say("the classes of the model have the order of the protocol, as given by `classes`")
     elif found.order != tuple(range(size)):

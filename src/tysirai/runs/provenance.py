@@ -93,8 +93,12 @@ def packages() -> dict[str, str]:
 def environment(device: str) -> dict[str, Any]:
     """Python, library versions, operating system, CPU and the device used. `libraries` is the
     short list of earlier records; `dependencies` has every installed direct dependency, and
-    `packages` every installed package that tysirai depends on, directly or not."""
+    `packages` every installed package that tysirai depends on, directly or not.
+    `weights_from_folders`, only when there are any, names the files that this process read from
+    the folders of the setting `weights`: the repository, the commit and the path in it."""
     import torch
+
+    from tysirai.hosts.pinned import from_folders
 
     record: dict[str, Any] = {
         "python": platform.python_version(),
@@ -105,6 +109,7 @@ def environment(device: str) -> dict[str, Any]:
         "dependencies": dependencies(),
         "packages": packages(),
         "device": device,
+        **({"weights_from_folders": sorted(from_folders)} if from_folders else {}),
     }
     if torch.device(device).type != "cpu":
         from tysirai.devices import device_name, runtime
@@ -190,3 +195,10 @@ def run_parts(record: dict[str, Any]) -> list[dict[str, Any]]:
 def run_codes(record: dict[str, Any]) -> list[dict[str, Any]]:
     """The `code` of each part of a run record (`run_parts`)."""
     return [part.get("code") or {} for part in run_parts(record)]
+
+
+def code_key(part: dict[str, Any]) -> list[Any]:
+    """What tells the code of two parts of a run apart: the sources, not the commit, since most
+    commits do not touch the package (a record without `sources` has its commit only)."""
+    made = part.get("code") or {}
+    return [made.get("sources") or made.get("commit"), made.get("dirty"), part.get("plugins") or []]

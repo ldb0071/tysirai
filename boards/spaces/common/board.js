@@ -63,7 +63,7 @@ function parseJsonl(text) {
   return rows.sort((a, b) => (order(a) === order(b) ? 0 : order(a) < order(b) ? -1 : 1));
 }
 
-/** The rank of a row, or "unranked": too few samples answered, or trained on test images. */
+/** The rank of a row, or "unranked"; the line above the table says why (`notRankedNote`). */
 function rankCell(r) {
   return r.rank === null || r.rank === undefined
     ? { text: "unranked", value: undefined }
@@ -640,12 +640,11 @@ function errorCurves(all, rows, dataset) {
   }));
 }
 
-/** Every second value of the curves (10%, 20%, ...), a row per model. */
+/** Every value of the curves (5%, 10%, ...), a row per model. */
 function curveTable(curves) {
-  const kept = (c) => c.points.filter((_, i) => i % 2 === 1);
   return {
-    headers: ["Model", ...(curves.length ? kept(curves[0]).map((p) => `${p.x}%`) : [])],
-    rows: curves.map((c) => [c.cell, ...kept(c).map((p) => num(p.y))]),
+    headers: ["Model", ...(curves.length ? curves[0].points.map((p) => `${p.x}%`) : [])],
+    rows: curves.map((c) => [c.cell, ...c.points.map((p) => num(p.y))]),
   };
 }
 
@@ -756,11 +755,26 @@ function protocolRefs(board) {
   return board.protocols ? board.protocols.map((p) => p.ref) : [board.protocol.ref];
 }
 
-/** What the leaderboard shows, in one sentence. */
+/** Why a row has no rank (`not_ranked` of the build). */
+const NOT_RANKED = {
+  test_overlap: "may be trained on test images",
+  coverage: "too few samples answered",
+  selected_on_test: "chosen on the test split",
+  shared_samples: "its training data share samples with the test",
+};
+
+/** The rows without a rank, each with its reasons; empty for an edition that does not have them. */
+function notRankedNote(rows) {
+  const named = rows.filter((r) => (r.not_ranked || []).length).map((r) =>
+    `${r.model.split("/").pop()} (${r.not_ranked.map((w) => NOT_RANKED[w] || w).join("; ")})`);
+  return named.length ? ` Not ranked: ${named.join(", ")}.` : "";
+}
+
+/** What the leaderboard shows, and why a row has no rank. */
 function lead(board, rows, edition) {
   const where = edition === LIVE ? "live board" : `snapshot ${edition}`;
   return `${rows.length} models on ${protocolRefs(board).join(", ")}, ranked by ` +
-    `${space().ranking.replace("{n}", String(board.averaged.length))} (${where}).`;
+    `${space().ranking.replace("{n}", String(board.averaged.length))} (${where}).${notRankedNote(rows)}`;
 }
 
 /** How to read the groups and the bars, and with what the rows were made. */

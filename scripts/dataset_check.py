@@ -114,6 +114,12 @@ def _image(data: bytes) -> np.ndarray:
     return np.asarray(ImageOps.exif_transpose(Image.open(io.BytesIO(data))))
 
 
+def _mask(data: bytes) -> str:
+    """A mask as one value that can be compared: its size, its type and its pixels."""
+    pixels = _image(data)
+    return f"{pixels.shape} {pixels.dtype} {hashlib.sha256(pixels.tobytes()).hexdigest()}"
+
+
 def _files(archive: Path) -> Iterator[tuple[str, IO[bytes]]]:
     """The files of a tar archive in its order."""
     with tarfile.open(archive) as tar:
@@ -421,6 +427,22 @@ def _nih(folder: Path) -> Original:
     return Original({"train_val": split("train_val_list.txt"), "test": split("test_list.txt")})
 
 
+def _isic(images: str, masks: str) -> Callable[[Path], Original]:
+    """The test images in one archive, and `<image name>_segmentation.png` in the other."""
+
+    def read(folder: Path) -> Original:
+        photos, truth = ZipFile(folder / images), ZipFile(folder / masks)
+        mask_of = {Path(n).name.lower(): n for n in truth.namelist()}
+        ids = [n for n in photos.namelist() if n.endswith(".jpg")]
+        names = [mask_of.get(f"{Path(n).stem.lower()}_segmentation.png") for n in ids]
+        labels = [_mask(truth.read(name)) if name else None for name in names]
+        return Original(
+            {"test": Split({"mask": labels}, lambda i: {"image": _image(photos.read(ids[i]))}, ids)}
+        )
+
+    return read
+
+
 def _utkface(folder: Path) -> Original:
     """The labels are in the name: `[age]_[gender]_[race]_[date&time].jpg`. A name without
     one of the fields has the age only."""
@@ -438,6 +460,89 @@ def _utkface(folder: Path) -> Original:
         {"all": Split(labels, lambda i: {"image": _image(stream.read(ids[i]))}, ids)},
         {"gender": list(genders), "race": list(races)},
     )
+
+
+def _afad(folder: Path) -> Original:
+    """`AFAD-Full/[age]/[111 male, 112 female]/[photo]-[face].jpg`. The archive of the authors is in
+    pieces, here joined."""
+    stream = _Stream([folder / "AFAD-Full.tar.xz"])
+    ids = [name for name in stream.names() if name.endswith(".jpg")]  # not Thumbs.db
+    parts = [name.split("/") for name in ids]
+    names = [Path(part[3]).stem.split("-") for part in parts]
+    labels = {
+        "age": [int(part[1]) for part in parts],
+        "gender": [{"111": "male", "112": "female"}[part[2]] for part in parts],
+        "photo": [photo for photo, _ in names],
+        "face_number": [int(number) for _, number in names],
+    }
+    return Original({"all": Split(labels, lambda i: {"image": _image(stream.read(ids[i]))}, ids)})
+
+
+def _megaage(name: str) -> Callable[[Path], Original]:
+    """Line n of the three lists of a split is the same photo: its name, its age, and the 70
+    probabilities of its age."""
+
+    def read(folder: Path) -> Original:
+        archive = ZipFile(folder / f"{name}.zip")
+
+        def split(part: str) -> Split:
+            photos, ages, spreads = (
+                archive.read(f"{name}/list/{part}_{kind}.txt").decode().splitlines()
+                for kind in ("name", "age", "dis")
+            )
+            ids = [f"{name}/{part}/{photo.strip()}" for photo in photos]
+            labels = {
+                "age": [int(age) for age in ages],
+                "age_distribution": [[float(x) for x in spread.split()] for spread in spreads],
+            }
+            return Split(labels, lambda i: {"image": _image(archive.read(ids[i]))}, ids)
+
+        return Original({part: split(part) for part in ("train", "test")})
+
+    return read
+
+
+def _uagd(folder: Path) -> Original:
+    """`age_[age]_gender_[0 female, 1 male]_[source]_[32 digits]_bbox_[x1]_[y1]_[x2]_[y2].jpg`."""
+    archive = ZipFile(folder / "uagd_dataset.zip")
+
+    def split(part: str) -> Split:
+        ids = [n for n in archive.namelist() if n.startswith(f"uagd_dataset/{part}/age_")]
+        fields = [Path(n).stem.split("_") for n in ids]
+        labels = {
+            "age": [int(f[1]) for f in fields],
+            "gender": [("female", "male")[int(f[3])] for f in fields],
+            "source": [UAGD_FROM[f[4]] for f in fields],
+            "original": [f[5] for f in fields],
+            "box": [[float(x) for x in f[7:]] for f in fields],
+        }
+        return Split(labels, lambda i: {"image": _image(archive.read(ids[i]))}, ids)
+
+    return Original({part: split(part) for part in ("train", "val")})
+
+
+def _fairface(folder: Path) -> Original:
+    """A row per photo in two lists; an archive has the crops with a margin of 0.25, the other
+    those with 1.25, under the same names."""
+    near, wide = (ZipFile(folder / f"fairface-img-margin{m}-trainval.zip") for m in ("025", "125"))
+
+    def split(part: str) -> Split:
+        with (folder / f"fairface_label_{part}.csv").open(newline="", encoding="utf-8") as file:
+            rows = list(csv.DictReader(file))
+        labels = {
+            "age_group": [row["age"] for row in rows],
+            "gender": [row["gender"].lower() for row in rows],
+            "race": [row["race"] for row in rows],
+            "service_test": [{"True": "yes", "False": "no"}[row["service_test"]] for row in rows],
+        }
+
+        def content(i: int) -> dict[str, np.ndarray | None]:
+            name = rows[i]["file"]
+            return {"image": _image(near.read(name)), "image_wide": _image(wide.read(name))}
+
+        return Split(labels, content, [f"margin025/{row['file']}" for row in rows])
+
+    return Original({part: split(part) for part in ("train", "val")})
 
 
 def _appa_real(folder: Path) -> Original:
@@ -495,6 +600,34 @@ NCT = (
         "md5:2fd1651b4f94ebd818ebf90ad2b6ce06",
     ),
 )
+ISIC_AT = "https://isic-archive.s3.amazonaws.com/challenges"
+ISIC = {
+    "ISIC-2016": (
+        ("2016/ISBI2016_ISIC_Part1_Test_Data.zip", 242932767),
+        ("2016/ISBI2016_ISIC_Part1_Test_GroundTruth.zip", 2376407),
+    ),
+    "ISIC-2017": (
+        ("2017/ISIC-2017_Test_v2_Data.zip", 5826753548),
+        ("2017/ISIC-2017_Test_v2_Part1_GroundTruth.zip", 19120388),
+    ),
+    "ISIC-2018-Task1-2": (
+        ("2018/ISIC2018_Task1-2_Test_Input.zip", 2370457338),
+        ("2018/ISIC2018_Task1_Test_GroundTruth.zip", 9680101),
+    ),
+}
+
+UAGD_FROM = {"utkface": "UTKFace", "agedb": "AgeDB", "appareal": "APPA-REAL"}
+MEGAAGE = {
+    "MegaAge": ("megaage", "mnk4p75hqk6jtbw", 230977266),
+    "MegaAge-Asian": ("megaage_asian", "x0gyfp12tozivjh", 290421152),
+}
+FAIRFACE = {
+    "fairface-img-margin025-trainval.zip": ("1Z1RqRo0_JiavaZw2yzZG6WETdZQ8qX86", 578232678),
+    "fairface-img-margin125-trainval.zip": ("1g7qNOZz9wC7OfOhcPqH1EZ5bk1UFGmlL", 2094293825),
+    "fairface_label_train.csv": ("1i1L3Yqwaio7YSOCj7ftgk8ZZchPG7dmH", 3793020),
+    "fairface_label_val.csv": ("1wOdja-ezstMEp81tX1a-EYkFebev4h7D", 447631),
+}
+
 # by the version, since another one can have other splits; with `#name` that of an alternative
 READERS = {
     "tysirai/CIFAR-10@v1": Reader(
@@ -609,6 +742,51 @@ READERS = {
         _appa_real,
         one_moment="image_face is cut from the same photo by the authors.",
     ),
+    "tysirai/AFAD@v1": Reader(
+        (
+            File(
+                "AFAD-Full.tar.xz",
+                "https://github.com/afad-dataset/tarball",
+                "md5:22ff8bcf4acf6e5911ff75a537d5ba91",
+            ),
+        ),
+        _afad,
+        "The authors give the archive in 46 pieces. The MD5 is that of their `restore.sh`.",
+    ),
+    "tysirai/UAGD@v1": Reader(
+        (
+            File(
+                "uagd_dataset.zip",
+                "https://drive.google.com/uc?id=1-69fWaalamYy_tk9SjxwVetGPr26B58U",
+                size=623405420,
+            ),
+        ),
+        _uagd,
+    ),
+    "tysirai/FairFace@v1": Reader(
+        tuple(
+            File(name, f"https://drive.google.com/uc?id={key}", size=size)
+            for name, (key, size) in FAIRFACE.items()
+        ),
+        _fairface,
+        one_moment="image and image_wide are two crops of the same photo by the authors.",
+    ),
+    **{
+        f"tysirai/{name}@v1": Reader(
+            (File(f"{stem}.zip", f"https://www.dropbox.com/s/{key}/{stem}.zip?dl=1", size=size),),
+            _megaage(stem),
+        )
+        for name, (stem, key, size) in MEGAAGE.items()
+    },
+    **{
+        f"tysirai/{name}@v1": Reader(
+            tuple(File(Path(at).name, f"{ISIC_AT}/{at}", size=size) for at, size in files),
+            _isic(*(Path(at).name for at, _ in files)),
+            "The official page gives no checksum: the sizes are those of its server. "
+            "The copy has the test split only.",
+        )
+        for name, files in ISIC.items()
+    },
 }
 
 
@@ -753,6 +931,8 @@ def compare(
                 ]
                 problems[layer].append(f"{split}: the loader has the classes {other or given}")
             mine, truth = ours[layer][:], theirs.labels[layer]
+            if card.layers[layer].type == "seg.mask":  # the loader gives the path of a file
+                mine = [None if _absent(m) else _mask(Path(m).read_bytes()) for m in mine]
             both = [(i, j) for i, j in pairs if not (_absent(mine[i]) and _absent(truth[j]))]
             wrong = [i for i, j in both
                      if _absent(mine[i]) or _absent(truth[j]) or mine[i] != truth[j]]  # fmt: skip
@@ -836,7 +1016,10 @@ def page(card: DatasetCard, loaded: Mapping[str, Any], seed: int) -> str:
     for split, i in (places[k] for k in sorted(picked.tolist())):
         row, shown = loaded[split][i], []
         for name, value in row.items():
+            if name in card.layers and card.layers[name].type == "seg.mask" and value:
+                value = Image.open(value)
             if isinstance(value, Image.Image):
+                value.thumbnail((768, 768))  # the page shows 192 pixels, a photo can have 6,000
                 buffer = io.BytesIO()
                 value.save(buffer, "PNG")
                 data = base64.b64encode(buffer.getvalue()).decode()

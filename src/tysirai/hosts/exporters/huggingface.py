@@ -39,7 +39,7 @@ import keyword
 import re
 import unicodedata
 from collections.abc import Mapping, Sequence
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
@@ -261,6 +261,7 @@ def board_results(
     repo: str,
     snapshot: str,
     averaged: list[str] | None = None,
+    measured: str | None = None,
 ) -> list[EvalResult]:
     """The `model-index` results of one row of a built board.
 
@@ -272,6 +273,8 @@ def board_results(
     snapshot and the run of its protocol (a board on several protocols has one run each); the
     average cites the runs of the `averaged` protocol refs (default: all). A score the row does
     not have (a test set where the model scored no sample) is left out, not invented.
+    `measured` is the version that the board evaluated, when the page is of a later version with
+    the same files: every result says so.
     """
     from tysirai.eval.metrics.card import cards_named, unit_symbol
 
@@ -285,10 +288,12 @@ def board_results(
         unit = unit_symbol(metric)
         return METRIC_NAMES.get(metric, metric) + (f" ({unit})" if unit else "")
 
+    same = f", measured with {measured}, which has the same files" if measured else ""
+
     def common(run: str) -> dict[str, Any]:
         return {
             "task_type": HUB_TASKS.get(row["task"], row["task"]),
-            "source_name": f"TysirAI {board} board {snapshot}, run {run}",
+            "source_name": f"TysirAI {board} board {snapshot}, run {run}{same}",
             "source_url": f"https://huggingface.co/datasets/{repo}/tree/{snapshot}",
         }
 
@@ -442,6 +447,91 @@ def _schedule(schedule: Schedule) -> str:
     if schedule.restarts:
         parts.append(f"{schedule.restarts} restarts")
     return ", ".join(parts)
+
+
+def read_training(
+    text: bytes, of: tuple[str, str] | None, own: bool = False
+) -> dict[str, Any] | None:
+    """The record in a `training.json` (`record_of_note`), also the one of a trainer when the file
+    is the model's `own`: beside the versions, that one does not say which version it is of. Only
+    `unread`, the reason, for a damaged file: a model is loaded and evaluated without it."""
+    try:
+        note = json.loads(text)
+        if own and "data" in note:
+            return _checked(note)
+        return record_of_note(note, of)
+    except (KeyError, TypeError, AttributeError):
+        return {"unread": f"the {TRAINING_NAME} of the model is not complete"}
+    except ValueError:
+        return {"unread": f"the {TRAINING_NAME} of the model is not valid"}
+
+
+def read_training_file(path: Path, of: tuple[str, str] | None) -> dict[str, Any] | None:
+    """`read_training` of a file in the folder of a model."""
+    try:
+        return read_training(path.read_bytes(), of, own=True)
+    except OSError as exc:  # its text has the local path
+        return {"unread": f"the {TRAINING_NAME} of the model is not read ({type(exc).__name__})"}
+
+
+def _checked(record: dict[str, Any]) -> dict[str, Any]:
+    """`record` with every field that an evaluation reads, or the error of the first bad one."""
+    from tysirai.catalog.selection import split_name
+
+    made = dict(record)
+    for name in ("data", "selected_on"):
+        if not isinstance(splits := record.get(name, []), list):
+            raise TypeError(name)  # an empty object would say: no training data
+        made[name] = [{"ids": None, **split} for split in splits]
+        for split in made[name]:
+            split_name(split["split"])
+            if not isinstance(split["dataset"], str) or not isinstance(split["ids"], str | None):
+                raise TypeError(name)
+    for meaning in (record.get("arrays") or {}).values():
+        if not all(isinstance(meaning.get(k) or {}, dict) for k in ("fields", "sensor")):
+            raise TypeError("arrays")
+    return made
+
+
+def record_of_note(note: Any, of: tuple[str, str] | None) -> dict[str, Any] | None:
+    """A published training record (`TRAINING_SCHEMA`) in the form of the one that a trainer writes
+    (`tysirai.train.recipe.training_data`), without the units of arrays. None for a record that is
+    not `of` this model and version: it says nothing about it. An error for one that is not
+    complete (`read_training`)."""
+    if note.get("schema") != TRAINING_SCHEMA:
+        return None
+    # the Hub ignores the case of a name
+    if of is not None and (note["model"].casefold(), note["version"]) != (
+        of[0].casefold(),
+        of[1],
+    ):
+        return None
+    recipe = note["recipe"]
+    # a field that the recipe file leaves out is not in the record. A probe is fitted on a
+    # trained encoder, and always chooses `C` on its validation; a training only with `select`
+    probe = recipe.get("recipe") == "probe/1"
+    init = "pretrained" if probe else recipe.get("init", "scratch")
+    selects = probe or recipe.get("select") is not None
+    chosen = recipe["data"].get("val", []) if selects else []
+    return _checked({
+        "init": init if isinstance(init, str) else "pretrained",
+        "data": recipe["data"]["train"],
+        "selected_on": chosen,
+    })  # fmt: skip
+
+
+def read_training_note(store: Any, repo: str, version: str) -> dict[str, Any] | None:
+    """The record that `store` keeps beside the versions of `repo`, as `read_training` gives it.
+    None when it has none, and offline."""
+    from tysirai.hosts.base import HostError, NoteReader, unread_note
+
+    if not isinstance(store, NoteReader):
+        return None
+    try:
+        data = store.read_note(repo, TRAINING_NAME)
+        return None if data is None else read_training(data, (repo, version))
+    except (HostError, OSError) as exc:  # the other HTTP errors of the Hub are an OSError
+        return unread_note(exc)
 
 
 def training_section(record: dict[str, Any], card: ModelCard) -> str:

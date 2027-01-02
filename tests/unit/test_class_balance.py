@@ -111,15 +111,22 @@ def test_the_weight_of_a_label_is_its_negatives_over_its_positives() -> None:
     assert ones == {"negative": [3, 2, 1], "positive": [1, 2, 2]}
 
 
+AT = {"scores": "x:y"}
+
+
 def test_the_losses_are_those_of_torch() -> None:
     scores, w = torch.randn(4, 3, generator=torch.Generator().manual_seed(0)), [0.5, 2.0, 4.0]
-    found = make_loss("cross_entropy", None, "x:y", None, 0.1, w)(scores, [0, 2, 1, 1])  # type: ignore[arg-type]
+    found = make_loss("cross_entropy", None, AT, label_smoothing=0.1, class_weight=w)(
+        {"scores": scores}, {"target": [0, 2, 1, 1]}
+    )
     want = F.cross_entropy(
         scores, torch.tensor([0, 2, 1, 1]), weight=torch.tensor(w), label_smoothing=0.1
     )
     torch.testing.assert_close(found, want)
     targets = torch.tensor([[1.0, 0, 1], [0, 0, 1], [1, 1, 0], [0, 1, 0]])
-    found = make_loss("bce", None, "x:y", None, 0.0, w)(scores, targets.tolist())  # type: ignore[arg-type]
+    found = make_loss("bce", None, AT, class_weight=w)(
+        {"scores": scores}, {"target": targets.tolist()}
+    )
     want = F.binary_cross_entropy_with_logits(scores, targets, pos_weight=torch.tensor(w))
     torch.testing.assert_close(found, want)
 
@@ -148,14 +155,14 @@ def test_mixed_rows_take_the_weights(tmp_path: Path, monkeypatch: pytest.MonkeyP
     seen: list[tuple[torch.Tensor, torch.Tensor]] = []
     real = trainer.make_loss
 
-    def watched(*args: Any) -> Any:
-        fn = real(*args)
+    def watched(*args: Any, **settings: Any) -> Any:
+        loss = real(*args, **settings)
 
-        def loss(scores: torch.Tensor, targets: Any) -> torch.Tensor:
+        def see(_: Any, given: tuple[Any, Any]) -> None:
+            scores, targets = given[0]["scores"], given[1]["target"]
             seen.append((scores.detach().clone(), torch.as_tensor(targets).detach().clone()))
-            found: torch.Tensor = fn(scores, targets)
-            return found
 
+        loss.register_forward_pre_hook(see)
         return loss
 
     monkeypatch.setattr(trainer, "make_loss", watched)

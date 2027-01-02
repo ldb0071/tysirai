@@ -197,21 +197,58 @@ class Executor(nn.Module):
         return self.run(inputs)["outputs"]
 
     def run(self, inputs: dict[str, Any]) -> dict[str, Any]:
-        """Run the graph; return `{"outputs": public outputs, "values": extra outputs}`."""
+        """Run the graph; return `{"outputs": public outputs, "values": extra outputs}`.
+
+        An input may be left out when all that reads it ends at optional ports (the texts of an
+        image and text model): the nodes before such a port are skipped, and an optional output
+        that its node does not give then is left out of the public outputs. It is an error when
+        another node or an extra output needs it."""
         missing = set(self.graph.document.inputs) - set(inputs)
         unknown = set(inputs) - set(self.graph.document.inputs)
-        if missing or unknown:
+        skipped = self._skipped(missing) if missing else frozenset()
+        if skipped is None or unknown:
             raise ExecutionError(f"inputs: missing {sorted(missing)}, unknown {sorted(unknown)}")
         values: dict[str, Any] = dict(inputs)
         for ref in self.unread:
-            del values[ref]
+            values.pop(ref, None)
         for name in self.order:
-            self.step(name, values)
+            if name not in skipped:
+                self.step(name, values)
             for ref in self.release[name]:
                 values.pop(ref, None)
-        outputs = {public: values[ref] for public, ref in self.graph.document.outputs.items()}
+        outputs = {
+            public: values[ref]
+            for public, ref in self.graph.document.outputs.items()
+            if ref in values or not missing
+        }
+        if absent := [key for key in self.extra_outputs if key not in values]:
+            raise ExecutionError(f"{absent} cannot be given without the inputs {sorted(missing)}")
         extra = {key: values[key] for key in self.extra_outputs}
         return {"outputs": outputs, "values": extra}
+
+    def _skipped(self, missing: set[str]) -> frozenset[str] | None:
+        """The nodes that cannot run without the inputs `missing`, or None when something that is
+        needed depends on them."""
+        if missing & set(self.unread):
+            return None
+        kept = {*self.graph.document.outputs.values(), *self.extra_outputs}
+        absent: set[str] = set(missing)
+        skipped: set[str] = set()
+        for name in self.order:
+            bound = self.graph.nodes[name]
+            lost = {port for port, ref in bound.inputs.items() if ref in absent}
+            if not lost:
+                continue
+            if all(bound.cls.inputs[port].optional for port in lost):
+                if lost == set(bound.inputs):
+                    return None  # nothing is left for this node
+                continue
+            made = {f"{name}:{port}" for port in bound.outputs}
+            if made & kept or name in self.stand_ins:
+                return None
+            skipped.add(name)
+            absent |= made
+        return frozenset(skipped)
 
     def step(self, name: str, values: dict[str, Any]) -> None:
         """Run one node on `values` (input names and `node:port` keys) and add its outputs."""
@@ -220,13 +257,21 @@ class Executor(nn.Module):
             return
         node = self.node(name)
         bound = self.graph.nodes[name]
-        kwargs = {port: values[ref] for port, ref in bound.inputs.items()}
+        for port, ref in bound.inputs.items():
+            if ref not in values and not bound.cls.inputs[port].optional:
+                raise ExecutionError(
+                    f"node {name!r} needs {ref!r} for its input {port!r}, and it has no value: an "
+                    "input of the graph was left out"
+                )
+        kwargs = {port: values[ref] for port, ref in bound.inputs.items() if ref in values}
         if self.devices:  # a transfer at the link; what a node holds wins after a later `.to()`
             device = _held_on(node) or self.devices.get(name)
             if device is not None:
                 kwargs = {port: _moved(value, device) for port, value in kwargs.items()}
         if self.check_ports:
-            _check_values(name, bound.node_type.name, "input", bound.cls.inputs, kwargs)
+            _check_values(
+                name, bound.node_type.name, "input", bound.cls.inputs, kwargs, bound.cls.ragged
+            )
         try:
             result = node(**kwargs)
         except Exception as exc:
@@ -238,6 +283,8 @@ class Executor(nn.Module):
             raise ExecutionError(f"node {name!r} returned {type(result).__name__}, not a dict")
         for port in node.wanted:
             if port not in result:
+                if bound.outputs[port].optional and len(kwargs) < len(bound.inputs):
+                    continue  # it belongs to an input that was left out
                 raise ExecutionError(f"node {name!r} did not return output {port!r}")
         if self.check_ports:
             _check_values(name, bound.node_type.name, "output", bound.outputs, result)
@@ -265,23 +312,62 @@ def _family(dtype: torch.dtype | str) -> str:
 
 
 def _check_values(
-    name: str, kind: str, side: str, ports: Mapping[str, Port], values: Mapping[str, Any]
+    name: str,
+    kind: str,
+    side: str,
+    ports: Mapping[str, Port],
+    values: Mapping[str, Any],
+    lists: frozenset[str] = frozenset(),
 ) -> None:
-    """Raise `ExecutionError` for a tensor whose rank or dtype does not fit its declared port;
-    other values (lists of clips, texts) are not checked."""
+    """Raise `ExecutionError` for a tensor whose rank or dtype does not fit its declared port, also
+    for each item of a `ragged` output. An input in `Node.ragged` may have a list, which is not
+    checked; other values (texts) are not checked either."""
     for port, value in values.items():
         spec = ports.get(port)
-        if not isinstance(spec, Tensor) or not isinstance(value, torch.Tensor):
+        if not isinstance(spec, Tensor):
             continue
-        rank = len(spec.dims) - (ELLIPSIS in spec.dims)
-        if (ELLIPSIS in spec.dims and value.dim() >= rank) or value.dim() == rank:
-            wrong = spec.dtype is not None and _family(spec.dtype) != _family(value.dtype)
-            if not wrong:
-                continue
-        got = f"shape {tuple(value.shape)}, {str(value.dtype).removeprefix('torch.')}"
-        raise ExecutionError(
-            f"node {name!r} ({kind}): {side} {port!r} is declared {spec.describe()}, got {got}"
-        )
+        where = f"node {name!r} ({kind}): {side} {port!r}"
+        if isinstance(value, torch.Tensor):
+            if not _fits(spec, value):
+                raise ExecutionError(f"{where} is declared {spec.describe()}, got {_got(value)}")
+        elif not isinstance(value, (list, tuple)) or port in lists:
+            continue
+        elif spec.ragged:
+            for i, item in enumerate(value):
+                if not isinstance(item, torch.Tensor):
+                    got = type(item).__name__
+                elif _fits(spec, item, item=True):
+                    continue
+                else:
+                    got = _got(item)
+                raise ExecutionError(
+                    f"{where} is declared {spec.describe()}, got {got} for item {i}"
+                )
+        elif value and all(isinstance(item, torch.Tensor) for item in value):
+            warnings.warn(
+                f"{where} is a list of tensors, and its port is declared for one tensor. An output "
+                "with items of different sizes needs `ragged=True` on its port, and an input that "
+                "takes them needs `Node.ragged`. This is an error from v0.3.0",
+                UserWarning,
+                stacklevel=1,  # of this line: once per node and port
+            )
+
+
+def _fits(spec: Tensor, value: torch.Tensor, *, item: bool = False) -> bool:
+    """Whether the rank and the dtype of `value` are those of the port; for an `item` of a ragged
+    output, whose shape is that of the port without `B`, its dimensions with a number too."""
+    dims = spec.dims[1:] if item else spec.dims
+    if ELLIPSIS in dims:
+        fits = value.dim() >= len(dims) - 1
+    else:
+        fits = value.dim() == len(dims)
+        if fits and item:
+            fits = all(d == n for d, n in zip(dims, value.shape, strict=True) if isinstance(d, int))
+    return fits and (spec.dtype is None or _family(spec.dtype) == _family(value.dtype))
+
+
+def _got(value: torch.Tensor) -> str:
+    return f"shape {tuple(value.shape)}, {str(value.dtype).removeprefix('torch.')}"
 
 
 def _moved(value: Any, device: torch.device) -> Any:

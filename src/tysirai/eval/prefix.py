@@ -28,6 +28,7 @@ from tysirai.data.arrays import ArrayError, read_array, read_rows
 from tysirai.data.broken import SOMEWHERE, Place, broken, raise_named
 from tysirai.data.images import rgb
 from tysirai.data.loaders import SplitSource
+from tysirai.eval.corruptions import Corruption, corrupt
 from tysirai.eval.prefix_cache import PrefixCache, prefix_key
 from tysirai.eval.protocol import Prefix
 from tysirai.runs.store import canonical_hash
@@ -68,9 +69,10 @@ def model_identity(model: GraphModel) -> dict[str, str]:
 
 def read_batch(
     data: Any, start: int, n: int, batch_size: int, media_name: str, array: ArraySpec | None = None,
-    place: Place = SOMEWHERE,
+    place: Place = SOMEWHERE, change: Corruption | None = None,
 ) -> tuple[dict[str, Any], list[Any]]:  # fmt: skip
-    """The rows of one batch and their media, with the images decoded and the arrays read."""
+    """The rows of one batch and their media, with the images decoded, and changed by `change`,
+    and the arrays read."""
     at = slice(start, min(start + batch_size, n))
     try:
         rows = data[at] if array is None else read_rows(data, at, media_name)
@@ -88,8 +90,13 @@ def read_batch(
                 media[i] = rgb(value, str(rows["sample_id"][i]))
             except Exception as exc:
                 broken(exc, rows["sample_id"][i], start + i, place)
+            if change is not None:
+                media[i] = corrupt(media[i], change, str(rows["sample_id"][i]))
+                continue
         elif isinstance(value, dict):
             media[i] = _Clip(value, rows["sample_id"][i], start + i, place)
+        if change is not None:
+            raise EvaluationError(f"corruptions: {media_name} is not an image")
     return rows, media
 
 

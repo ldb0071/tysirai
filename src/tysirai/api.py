@@ -42,9 +42,9 @@ from tysirai.core.model import CONFIG_NAME, META_NAME, WEIGHTS_NAME, GraphModel,
 from tysirai.core.schema import GraphDocument, load_yaml
 from tysirai.hosts import resolver
 from tysirai.hosts.base import FileReader, NotFoundError, Outside, Resolved, Store
-from tysirai.hosts.config import cache_dir, check_publisher
+from tysirai.hosts.config import cache_dir
 from tysirai.hosts.integrity import sha256_file
-from tysirai.hosts.names import COMMIT, LATEST, Ref, RefError, check_version, parse_ref
+from tysirai.hosts.names import COMMIT, Ref, RefError, parse_ref
 from tysirai.hosts.outside import OutsideError, fetch_outside, settings_files, weight_files
 from tysirai.models.cards import (
     BACKENDS,
@@ -94,6 +94,8 @@ def load(
     overrides: Mapping[str, Any] | None = None,
     backend: str | None = None,
     task: str | None = None,
+    classes: Sequence[str] | None = None,
+    templates: Sequence[str] | None = None,
 ) -> GraphModel:
     """Load a model by logical name or address (see the module documentation).
 
@@ -112,13 +114,22 @@ def load(
     `task` is for a model of another library that can do more than one thing: `classification`,
     `features` (the encoder of a classifier) or `generation` (a vision-language model).
     Without it, the settings of the model decide. No code of its repository is run.
+
+    A CLIP or SigLIP model gives `features` of images and texts. With `task="classification"` it
+    scores the `classes`, given as texts. `templates` are the sentences around them, such as
+    `["a photo of a {}."]`, with `{}` in the place of the class; without them the class alone is
+    the text.
     """
-    if (found := find_outside(name, hosts, task=task, stacklevel=3)) is not None:
+    texts = {"classes": classes, "templates": templates}
+    if (found := find_outside(name, hosts, task=task, stacklevel=3, **texts)) is not None:
         if overrides or backend is not None:
             raise ValueError(f"{name}: a model of another library has no overrides and no builds")
-        return _load_outside(found, task)
-    if task is not None:
-        raise ValueError(f"{name}: task is for a model of another library, and this is one of ours")
+        return _load_outside(found, task, **texts)
+    if task is not None or classes is not None or templates is not None:
+        raise ValueError(
+            f"{name}: task, classes and templates are for a model of another library, and this is "
+            "one of ours"
+        )
     folder, resolved, pinned = _fetch(name, hosts, backend, stacklevel=3)
     if resolved is None:
         from tysirai.train.progress import is_checkpoint, load_checkpoint_model
@@ -145,9 +156,23 @@ def load(
         text = (folder / prefix / "generation.json").read_text(encoding="utf-8")
         model.generation = json.loads(text)
     if resolved is not None:
+        if (beside := folder / "training.json").is_file():
+            from tysirai.hosts.exporters.huggingface import read_training_file
+
+            of = (resolved.repo, resolved.version)  # None for the record of another version
+            model.training_record = read_training_file(beside, of)
+        if hosts is not None and model.training_record is None:
+            # only now: the evaluator can ask the configured hosts later, and not these
+            from tysirai.hosts.exporters.huggingface import read_training_note
+
+            store = next((s for s in hosts if s.name == resolved.host), None)
+            if store is not None:  # None for an `hf://` name, which the evaluator can ask
+                note = read_training_note(store, resolved.repo, resolved.version)
+                model.training_record = note or {}
         model.provenance = {
             "name": pinned,
             "host": resolved.host,
+            **({"host_kind": resolved.kind} if resolved.kind else {}),
             "revision": resolved.revision,
             "files": dict(resolved.files),
         }
@@ -186,6 +211,8 @@ def find_outside(
     *,
     task: str | None = None,
     stacklevel: int = 2,
+    classes: Sequence[str] | None = None,
+    templates: Sequence[str] | None = None,
 ) -> OutsideModel | None:
     """The files of a model of another library, or None for a name of a TysirAI model. A model that
     is not supported, or not for `task`, is refused before its weights are downloaded."""
@@ -202,6 +229,8 @@ def find_outside(
         read = [*settings_files(about), *weight_files(about, folder)]
         digests = {rel: sha256_file(folder / rel) for rel in read}
         return OutsideModel(folder, replace(about, sha256=digests), f"file://{folder}")
+    if ref.kind == "package":
+        return None  # such a host serves versions of TysirAI models only
     commit = ref.version if COMMIT.fullmatch(ref.version or "") else None
     if ref.version is not None and commit is None:
         return None
@@ -233,9 +262,10 @@ def find_outside(
                 f"TysirAI write hf://{ref.repo}@v1"
             )
         try:
-            plan(settings, task, weight_files(found, settings))
+            files = weight_files(found, settings)
+            plan(settings, task, files, classes=classes, templates=templates)
         except OutsideModelError as exc:
-            raise OutsideModelError(f"{name}: {exc}") from exc
+            raise type(exc)(f"{name}: {exc}") from exc
 
     folder, about = fetch_outside(ref.repo, commit, check=check)
     pinned = f"{about.repo}@{about.commit}"
@@ -249,7 +279,12 @@ def find_outside(
     return OutsideModel(folder, about, pinned)
 
 
-def _load_outside(found: OutsideModel, task: str | None) -> GraphModel:
+def _load_outside(
+    found: OutsideModel,
+    task: str | None,
+    classes: Sequence[str] | None = None,
+    templates: Sequence[str] | None = None,
+) -> GraphModel:
     """The model of a repository, with its weights outside the graph; that of a local folder has
     them inside, since a graph does not name a folder of this computer."""
     from tysirai.models.outside import OutsideModelError, load_outside
@@ -259,9 +294,12 @@ def _load_outside(found: OutsideModel, task: str | None) -> GraphModel:
     if not local:
         source |= {"repository": about.repo, "commit": about.commit}
     try:
-        model = load_outside(found.folder, source, task, inside=local, texts=found.texts)
+        model = load_outside(
+            found.folder, source, task, inside=local, texts=found.texts,
+            classes=classes, templates=templates,
+        )  # fmt: skip
     except OutsideModelError as exc:
-        raise OutsideModelError(f"{found.name}: {exc}") from exc
+        raise type(exc)(f"{found.name}: {exc}") from exc
     model.loaded_from = found.name
     model.outside = {k: source.get(k) for k in ("host", "repository", "commit")}
     model.outside["license"] = about.license
@@ -308,11 +346,17 @@ def read_config(store: FileReader, resolved: Resolved, backend: str | None = Non
     nested = any(f.startswith(f"{BACKENDS}/") for f in resolved.files)
     if CONFIG_NAME in resolved.files and not nested and backend in (None, "torch"):
         return store.read_file(resolved, CONFIG_NAME)
-    card = None
-    if CARD_NAME in resolved.files:
-        text = store.read_file(resolved, CARD_NAME).decode("utf-8")
-        card = ModelCard.parse(load_yaml(text, CARD_NAME, strict=False), resolved.repo)
-    return store.read_file(resolved, build_prefix(card, backend) + CONFIG_NAME)
+    return store.read_file(
+        resolved, build_prefix(read_card(store, resolved), backend) + CONFIG_NAME
+    )
+
+
+def read_card(store: FileReader, resolved: Resolved) -> ModelCard | None:
+    """The card of a published version, if it has one, read without its weights."""
+    if CARD_NAME not in resolved.files:
+        return None
+    text = store.read_file(resolved, CARD_NAME).decode("utf-8")
+    return ModelCard.parse(load_yaml(text, CARD_NAME, strict=False), resolved.repo)
 
 
 def _published_weights(model: GraphModel, files: Mapping[str, str]) -> str:
@@ -489,23 +533,8 @@ def check_model_files(
 def resolve_ref(ref: Ref, hosts: Sequence[Store] | None = None) -> tuple[Store, Resolved]:
     """The store and version of a hosted reference: an explicit `hf://` address has its own
     host, a logical name is looked up in the configured hosts."""
-    store: Store
-    if ref.kind == "hf":
-        from tysirai.hosts.huggingface import HuggingFaceHost
-
-        if ref.version is not None and ref.version != LATEST:
-            try:
-                check_version(ref.version)
-            except RefError:
-                raise RefError(
-                    f"{ref}: only version tags ('v1', 'v2', ...) of repositories published "
-                    "by TysirAI can be loaded, not other revisions"
-                ) from None
-        assert ref.org is not None
-        check_publisher(ref.org, str(ref))
-        # Explicit addresses have their own cache, apart from the configured hosts.
-        cache = cache_dir() / "addresses" / "hf"
-        store = HuggingFaceHost(f"hf://{ref.org}", ref.org, cache=cache)
+    if ref.kind in ("hf", "package"):
+        store = resolver.address_host(ref, hosts)
         return store, store.resolve(ref.repo, ref.version)
     stores = list(hosts) if hosts is not None else resolver.open_hosts()
     return resolver.resolve(ref.repo, ref.version, stores)

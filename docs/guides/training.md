@@ -182,6 +182,31 @@ has more than 10 times the rows of the smallest and `select.metric` is `accuracy
    multiple of its number of processes.
 4. It does not predict the time or the memory of the run, and it reads `recipe/1` recipes only.
 
+#### Test that a recipe learns
+
+`--check` does not tell if the model can learn. Two options of `tysirai train` test this; both read
+`recipe/1` recipes only.
+
+```bash
+tysirai train recipe.yaml --out runs/crnn-test --overfit 1 --stop-after 500
+tysirai train recipe.yaml --out runs/crnn-nan --detect-anomaly
+```
+
+1. `--overfit N` trains on the rows of the first `N` batches only, again and again, for
+   `--stop-after` steps (default 200), and prints the loss of the first and the last pass over them. A model
+   that cannot learn one batch by heart has an error in its targets, its loss or its learning rate; a
+   loss that does not fall by half gives a warning. The learning rate is constant, after a warmup of at
+   most a tenth of the steps; each image is augmented once; `mixup`, `cutmix` and `class_weight` are
+   left out. It does not find labels that are wrong but always the same: they are learned by heart too.
+   A loss that cannot reach 0, as with label smoothing or a generative model, may give the
+   warning without an error.
+2. `--detect-anomaly` trains as the recipe says, with the anomaly detection of PyTorch: when the backward
+   pass gives a NaN, the run stops and names the operation, and a warning shows the line of the
+   forward pass. A NaN of the forward pass is named by its graph node, as in every run. It is slow, and runs on
+   one process only.
+3. Both skip the validation and write `test.json` with the result in `--out`, and no checkpoint, no
+   model and no `training.json`. Such a folder cannot be resumed.
+
 ### 1.6 Adapters (LoRA)
 
 ```yaml
@@ -414,6 +439,53 @@ schedule: {name: cosine, restarts: 3, warmup_steps: 500}
 3. **`cosine` with `restarts`.** The steps after the warmup are divided into `restarts + 1` equal parts; in each the rate falls from `lr` towards zero, and the next one starts again at `lr`, as in `CosineAnnealingWarmRestarts`.
 4. **Resume.** The rate depends only on the step and the length of the recipe, so a run that was stopped and continued gives the same weights. A field of another schedule is an error.
 
+### 1.14 Compiled nodes
+
+```yaml
+compile: [backbone]                 # graph nodes that torch.compile compiles; default: none
+```
+
+1. **What it does.** Each node in the list is compiled with `torch.compile`, with its default settings and the
+   option `fallback_random`, so a dropout draws the same numbers as without compilation. The work is
+   done at the first step, which takes longer; a batch of another size can start it again.
+2. **The model stays the same.** The names of the weights do not change, and `model/` is a normal saved
+   model that runs without compilation. `train.json` has the list (`compile`), and the version of PyTorch in
+   `environment`.
+3. **Results.** The losses can differ in the last digits from a run without it, since the compiled code may
+   order its operations in another way.
+4. **Resume.** A run can be resumed with another list, also an empty one.
+5. **Errors.** A name that is not a node of the graph, or a node that no output reads, stops the run, and so does a node that cannot be
+   compiled: the error names it. PyTorch needs a C++ compiler for the CPU (on Windows `cl`, in the
+   command prompt of Visual Studio) and Triton for a GPU. `--check` trains one step, so it finds both.
+   It is refused with FSDP2, and `--overfit` and `--detect-anomaly` leave it out.
+
+Measure before you use it. Compiling is meant for a long training on a GPU; on a busy CPU, compiling a ResNet-18 took
+about two minutes at the first step and the next steps were not faster.
+
+### 1.15 Less memory in the backward pass
+
+```yaml
+recompute: [backbone]               # graph nodes whose activations are not kept; default: none
+```
+
+1. **What it does.** A training keeps the activations of the forward pass for the backward pass. For a node in
+   this list they are computed again when the backward pass needs them: less memory, and more time.
+2. **Per block.** For a model of `timm` or `transformers` the switch of the library is used, which works block by
+   block. Another node is computed again as one piece. That helps when the graph has several large nodes, and hardly
+   when one node is nearly the whole model.
+3. **The result is the same.** A dropout draws the same numbers, and the statistics of a batch normalization are
+   updated once per step. So a run can be resumed with another list, and the saved model does not depend on it.
+   `train.json` has the list (`recompute`).
+4. **With other fields.** It works on several GPUs (DDP), with `adapter`, `ema` and `compile`, also on the same node. A node in
+   `freeze`, a name that is not in the graph, a node that no output reads, and FSDP2 are refused.
+
+Measured on one NVIDIA L4, with random images of 224 x 224 and without mixed precision (PyTorch 2.14.1, timm 1.0.32):
+
+| Model | Batch | Peak memory without | Peak memory with | Time of a step without | Time of a step with |
+|---|---|---|---|---|---|
+| ResNet-50 | 64 | 5.29 GB | 2.22 GB | 295 ms | 391 ms |
+| ViT-Base | 32 | 3.97 GB | 1.04 GB | 395 ms | 496 ms |
+
 ## 2. Output folder
 
 | File | Content |
@@ -424,7 +496,7 @@ schedule: {name: cosine, restarts: 3, warmup_steps: 500}
 | `log.jsonl` | one line per step: `step`, `loss`, `lr` |
 | `checkpoints/step-<N>/` | the weights (`model.safetensors`) and the state (`state.pt`: step, optimizer, schedule, random states, those of each process in a run on several; with `ema`, the averaged weights), read with `weights_only=True`. All of them stay, unless the recipe has `checkpoint_keep` (Section 3) |
 | `model/` | the trained model, a normal saved model: evaluate it as `file://<out>/model`. With an `objective`, also `generation.json` (Section 1.8) |
-| `train.json` | model source, steps, framework version, environment (with the full list of `packages`), the thread settings (`threads`, Section 3), the code (`code`: git commit and `dirty`, `null` for a wheel), the packages outside TysirAI that gave a node (`plugins`, as in [`run.json`](evaluation.md), read when the last attempt started) and `attempts`: the start time, the code and the end of each attempt, with the type of an error and not its text; for a graph file, its git blob id (`graph_blob`) and, if it uses [modules](../reference/graph-format.md), the source of each module node (`modules`) |
+| `train.json` | model source, the loss by its registered name and version (`loss`, for example `core.CrossEntropy@1` for `cross_entropy`), steps, framework version, environment (with the full list of `packages`), the thread settings (`threads`, Section 3), the code (`code`: git commit and `dirty`, `null` for a wheel), the packages outside TysirAI that gave a node (`plugins`, as in [`run.json`](evaluation.md), read when the last attempt started) and `attempts`: the start time, the code and the end of each attempt, with the type of an error and not its text; for a graph file, its git blob id (`graph_blob`) and, if it uses [modules](../reference/graph-format.md), the source of each module node (`modules`) |
 | `attempts.jsonl` | two lines per attempt: its start (`started`, `code`) and its end (`finished`, `state`, `from_step`, `step`). `state` is `done`, `stopped` (`--stop-after`), `cancelled` (Ctrl+C, SIGTERM, SIGHUP) or `failed`, with `error`: the type, the first line and the category of the exception (Section 3.3). An attempt without an end was killed (out of memory, power loss). `--resume` prints how the last attempt ended |
 | `error.txt` | the traceback of each failed attempt; it can hold local paths, so do not publish it |
 | `graph.blob` | the git blob id of the graph file when the run started; a resume after the file changed is refused |
@@ -467,8 +539,8 @@ accelerate launch --multi_gpu --num_processes 4 -m tysirai train recipe.yaml --o
 2. The learning rate goes with the global batch: it is the same on one GPU and on several, and for a model without batch normalization or dropout the steps are the same up to floating-point rounding (item 5). A recipe tuned on one GPU runs unchanged when `batch_size` divides evenly over the processes (and over `device_batch_size` times the processes, when set); otherwise the trainer stops with an error before the first step. Use `device_batch_size` when the batch of one process does not fit on its GPU.
 3. The main process writes the log, the checkpoints and the model, and prints the model folder; every process scores the validation rows.
 4. Every process draws its own random numbers (dropout, for example), from the seed plus its process index. A checkpoint keeps the random states of every process, so a run on several processes resumes exactly when it resumes on the same number of processes, each seeing the same GPUs; on another number it continues with a warning, and its random draws differ from those of an uninterrupted run. A process that sees fewer GPUs than when the checkpoint was written restores the random states of the GPUs it has, with a warning.
-5. Batch normalization and dropout depend on how a step is split. Batch normalization computes its statistics on the rows of one forward pass: per process, and per pass with `device_batch_size`; they are not synchronized. Dropout draws its masks from the random numbers of the process that runs the pass, so the rows of a split step get other masks than in one pass. A model with either (CRNN has batch normalization, the `videomae-mlp` head has dropout) gives other steps on several GPUs or with `device_batch_size` than in one pass on one GPU; a model with neither gives the same steps.
-6. DDP runs with `find_unused_parameters=True`, and PyTorch warns about it when every weight has a gradient. The flag stays on purpose: a graph can hold a trainable node that is off the path of the loss, and a wrapped model can skip weights in some steps only (layer drop), which fails under DDP without the flag. Its cost is one more walk of the autograd graph per step.
+5. Batch normalization and dropout depend on how a step is split. Batch normalization computes its statistics on the rows of one forward pass: per process, and per pass with `device_batch_size`. With `sync_batchnorm: true` in the recipe they are those of the rows of all processes in this pass, which helps when each GPU has only a few rows. PyTorch has this on GPUs only; it is refused on the CPU and with FSDP2, and does nothing on one process. It changes the result, so a resume cannot change it, and `train.json` has it. Dropout draws its masks from the random numbers of the process that runs the pass, so the rows of a split step get other masks than in one pass. A model with either (CRNN has batch normalization, the `videomae-mlp` head has dropout) gives other steps on several GPUs or with `device_batch_size` than in one pass on one GPU; a model with neither gives the same steps.
+6. DDP runs with `find_unused_parameters=True`, and PyTorch warns about it when every weight has a gradient. The flag stays on purpose: a graph can hold a trainable node that is off the path of the loss, and a wrapped model can skip weights in some steps only (layer drop), which fails under DDP without the flag. Its cost is one more walk of the autograd graph per step. When you know that every trained weight gets a gradient in every step, `find_unused_weights: false` in the recipe turns it off. If one gets none, the run stops before that step is applied or saved, and names the weight and this field. A resume may change it. Measure before you use it: for a ResNet-50 on two NVIDIA L4, 32 images per GPU, a step took 148 ms with the search and 156 ms without it (PyTorch 2.14.1). There the GPUs were connected with `gloo`; with NCCL, the usual choice, it was not measured.
 7. The processes divide the batches of the validation rows, and the scores are computed once on the predictions of all rows, not as a mean of parts. Every process first takes the buffers of the main process, such as the statistics of a batch normalization, since the saved model has those.
 
 #### 3.1.1 Sharded weights (FSDP2)

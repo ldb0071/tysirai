@@ -650,6 +650,19 @@ class Recipe(_Strict):
     never, and a size such as `20GB` when they also need no more than that. The size is a limit
     for new files: those of an earlier run are read, since they take no more space. The field
     changes the speed and not the steps, so a resume may give another value."""
+    compile: list[str] = Field(default_factory=list)
+    """Graph nodes that `torch.compile` compiles for the training. The checkpoints and the saved
+    model are those of a run without it, so a resume may give another list; the last digits of the
+    losses can differ."""
+    recompute: list[str] = Field(default_factory=list)
+    """Graph nodes whose activations are computed again in the backward pass and not kept: less
+    memory, more time, the same gradients. So a resume may give another list."""
+    sync_batchnorm: bool = False
+    """On several GPUs, the batch normalizations use the rows of all processes. It changes the
+    result, so a resume cannot change it."""
+    find_unused_weights: bool = True
+    """On several processes, look in every step for weights without a gradient. False leaves the
+    search out, and stops the run when there is one; a resume may change it."""
     adapter: Adapter | None = None
     ema: Ema | None = None
 
@@ -764,6 +777,8 @@ class Recipe(_Strict):
             both := sorted(set(self.adapter.nodes) & set(self.freeze))
         ):
             raise ValueError(f"adapter.nodes and freeze both name {both}")
+        if both := sorted(set(self.recompute) & set(self.freeze)):
+            raise ValueError(f"recompute and freeze both name {both}")
         if self.ema is not None and self.adapter is not None:
             # shortcut: the checkpoints of adapters hold them only; add it when a pack needs both
             raise ValueError("ema: not with adapter yet")

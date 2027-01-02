@@ -26,7 +26,9 @@ def test_the_loss_is_that_of_the_smoothed_targets() -> None:
     scores, targets = torch.randn(5, 4, generator=torch.Generator().manual_seed(0)), [0, 3, 1, 1, 2]
     smoothed = 0.9 * torch.eye(4)[targets] + 0.1 / 4
     want = -(smoothed * scores.log_softmax(-1)).sum(-1).mean()
-    got = make_loss("cross_entropy", None, "x:y", None, 0.1)(scores, targets)  # type: ignore[arg-type]
+    got = make_loss("cross_entropy", None, {"scores": "x:y"}, label_smoothing=0.1)(
+        {"scores": scores}, {"target": targets}
+    )
     torch.testing.assert_close(got, want)
 
 

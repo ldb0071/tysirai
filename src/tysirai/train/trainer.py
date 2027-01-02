@@ -66,6 +66,7 @@ import math
 import os
 import pickle
 import random
+import re
 import shutil
 import signal
 import time
@@ -99,19 +100,14 @@ from tysirai.sampling import GENERATION
 from tysirai.signals import kept as kept_signals
 from tysirai.train import attempts, checkpoint
 from tysirai.train.balance import balanced_draws, class_weights, count_classes, empty_classes
-from tysirai.train.losses import (
-    counted,
-    lost_characters,
-    make_loss,
-    target_fault,
-    target_filter,
-)
+from tysirai.train.losses import CTC, Loss, LossError, find_loss, make_loss
 from tysirai.train.objectives import make_objective
 from tysirai.train.recipe import (
     Adapter,
     Objective,
     Pretrained,
     Recipe,
+    Schedule,
     TrainSplit,
     sensitive_media,
     training_data,
@@ -139,6 +135,8 @@ def train(
     seed: int | None = None,
     track: str | None = None,
     workers: int = 0,
+    overfit: int | None = None,
+    detect_anomaly: bool = False,
 ) -> Path:
     """Train the model of `recipe` into the folder `out`; return the folder of the model.
 
@@ -153,6 +151,11 @@ def train(
     read the batches ahead, for each training process; with 0, one thread does. It does not change
     the result, so it is not in the recipe.
 
+    `overfit` and `detect_anomaly` make a test of the recipe: `out` gets `test.json` and no model,
+    no checkpoint and no `training.json`, and `out` is returned. `overfit=N` trains on the first N
+    batches only, `stop_after` steps long (default `OVERFIT_STEPS`), and says how far the loss
+    fell. `detect_anomaly` names the operation of the backward pass that gave the first NaN.
+
     The end of a `recipe/1` run (done, stopped, cancelled or failed, with the error) is recorded
     in `attempts.jsonl` of its folder.
     """
@@ -161,7 +164,7 @@ def train(
         folder = _train(
             recipe, out, attempt, resume=resume, device=device, data=data, val_data=val_data,
             stop_after=stop_after, trust_code=trust_code, progress=progress, seed=seed,
-            track=track, workers=workers,
+            track=track, workers=workers, overfit=overfit, detect_anomaly=detect_anomaly,
         )  # fmt: skip
     except BaseException as exc:
         attempt.end(exc)
@@ -185,8 +188,15 @@ def _train(
     seed: int | None,
     track: str | None,
     workers: int,
+    overfit: int | None,
+    detect_anomaly: bool,
 ) -> Path:
     """`train`, which records how `attempt` ends."""
+    testing = overfit is not None or detect_anomaly
+    if overfit is not None and overfit < 1:
+        raise TrainingError(f"overfit must be 1 or more batches, got {overfit}")
+    if testing and (resume or track is not None):
+        raise TrainingError("a test of a recipe (overfit, detect_anomaly) has no resume or track")
     if track not in (None, "mlflow"):
         raise TrainingError(f"track: expected mlflow, got {track!r}")
     if workers < 0:
@@ -204,6 +214,8 @@ def _train(
             raise TrainingError("--track logs the curves of a recipe/1 recipe only")
         if workers and (is_probe_recipe(recipe) or is_pairs_recipe(recipe)):
             raise TrainingError("--workers reads the batches of a recipe/1 recipe only")
+        if testing and (is_probe_recipe(recipe) or is_pairs_recipe(recipe)):
+            raise TrainingError("overfit and detect_anomaly test a recipe/1 recipe only")
         if is_probe_recipe(recipe):
             if resume or stop_after is not None or data is not None or val_data is not None:
                 raise TrainingError("a probe/1 recipe has no resume, stop_after, data or val_data")
@@ -259,9 +271,13 @@ def _train(
         raise TrainingError(str(exc)) from exc
     array, val_array = spec if of_card else None, spec if val_of_card else None
     out = Path(out)
+    balanced = recipe.data.sample is not None
+    if testing:
+        recipe, val_data = _test_recipe(recipe, overfit, stop_after), None
     if recipe.data.augment is not None and recipe.data.augment.transforms:  # refused before data
         _compose(json.dumps([t.model_dump() for t in recipe.data.augment.transforms]))
     if recipe.seeds is not None:
+        _refuse_test(out)
         for each in recipe.seeds:
             say(f"seed {each}")
             one = recipe.model_copy(update={"seed": each, "seeds": None})
@@ -281,8 +297,10 @@ def _train(
         dataloader_config=DataLoaderConfiguration(split_batches=True),
         # a node off the path of the loss has weights without gradients, and a wrapped model can
         # skip weights in some steps only (layer drop), which no check before training sees; so
-        # the flag is always set, at the cost of one more walk of the autograd graph per step
-        kwargs_handlers=[DistributedDataParallelKwargs(find_unused_parameters=True)],
+        # the flag is set by default, at the cost of one more walk of the autograd graph per step
+        kwargs_handlers=[
+            DistributedDataParallelKwargs(find_unused_parameters=recipe.find_unused_weights)
+        ],
     )
     fsdp = accelerator.distributed_type == DistributedType.FSDP
     main, world, rank = (
@@ -292,6 +310,8 @@ def _train(
     )
     if not main:
         say = lambda message: None  # noqa: E731
+    if detect_anomaly and world > 1:  # an error in one process leaves the others waiting
+        raise TrainingError("detect_anomaly: on one process only; run it without accelerate launch")
     device_batch = device_batch_of(recipe, world)
     micro = recipe.batch_size // (device_batch * world)  # batches accumulated per step
     ckpt_dir = out / "checkpoints"
@@ -314,6 +334,8 @@ def _train(
                 why = ": it has no recorded end (killed, or an older version)"
             say(f"last attempt: {previous['state']}{at}{why}")
         attempt.start(out, code())  # the code of each attempt (#697) and its end (#736)
+        if testing:  # from the start: a test that is stopped is no run either
+            _write_test(out, overfit, detect_anomaly)
 
     torch.manual_seed(recipe.seed)
     checkpoints = checkpoint.newest_first(ckpt_dir) if resume else []
@@ -391,6 +413,9 @@ def _train(
         before = len(rows)
         rows = _filter_targets(rows, model, recipe, input_name, array)
         say(f"filter_targets: kept {len(rows)} of {before} samples")
+    if overfit is not None:
+        rows = _first_batches(rows, recipe, overfit, balanced)
+        say(f"overfit: {recipe.steps} steps on the same {len(rows)} rows")
     frozen = _freeze(model, recipe.freeze)
     if recipe.adapter is not None:
         if fsdp:  # shortcut: no adapters under FSDP2 yet; add them when a pack needs both
@@ -398,6 +423,12 @@ def _train(
                 "adapter: not with FSDP2 yet; train on one or several GPUs with DDP"
             )
         _adapt(model, recipe.adapter)
+    if recipe.sync_batchnorm and world > 1:
+        if fsdp:  # shortcut: not tested with sharded weights; add it when a pack needs both
+            raise TrainingError("sync_batchnorm: not with FSDP2 yet; train with DDP")
+        if accelerator.device.type == "cpu":
+            raise TrainingError("sync_batchnorm: PyTorch has it on GPUs only, not on the CPU")
+        _sync_batchnorm(model, [n for n in model.executor.order if n not in frozen])
     features: dict[str, np.ndarray] | None = None
     rest: list[str] = []
     if frozen:
@@ -428,11 +459,7 @@ def _train(
     total = recipe.steps or batches_per_epoch * (recipe.epochs or 0)
     validated = validation_steps(recipe, batches_per_epoch, total)
     kind = recipe.kind
-    uncertain = None if recipe.loss is None else recipe.loss.uncertain
-    smoothing = 0.0 if recipe.loss is None else recipe.loss.label_smoothing
-    loss_fn = (
-        None if recipe.loss is None else make_loss(kind, model, recipe.scored, uncertain, smoothing)
-    )
+    loss_fn = None if recipe.loss is None else _loss(recipe, model)
     if fsdp and recipe.objective is not None:
         # shortcut: not tested with sharded weights; add it when a pack needs both
         raise TrainingError("objective: not with FSDP2 yet; train with DDP")
@@ -442,6 +469,15 @@ def _train(
     if fsdp and recipe.ema is not None:
         # shortcut: an average of sharded weights is not tested; add it when a pack needs both
         raise TrainingError("ema: not with FSDP2 yet; train with DDP")
+    if fsdp and recipe.compile:
+        # shortcut: not tested with sharded weights; add it when a pack needs both
+        raise TrainingError("compile: not with FSDP2 yet; train with DDP")
+    if fsdp and recipe.recompute:
+        # shortcut: not tested with sharded weights; add it when a pack needs both
+        raise TrainingError("recompute: not with FSDP2 yet; train with DDP")
+    recomputed = _recompute(model, recipe.recompute)
+    if compiled := _compile(model, recipe.compile):
+        say(f"compile: {', '.join(compiled)}; the first step takes longer")
     optimizer, groups = _optimizer(recipe, model)
     lr_factor = _lr_factor(recipe, total)
     schedule = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_factor)
@@ -456,6 +492,15 @@ def _train(
     )
     model, optimizer, schedule = accelerator.prepare(wrapped, optimizer, schedule)
     inner: GraphModel = accelerator.unwrap_model(model).model
+    # without the search DDP leaves the average of the gradients unfinished when a weight has none,
+    # and says so at the next step only: this one would be applied, and maybe saved
+    reached: set[str] = set()
+    expected: list[str] = []
+    if world > 1 and not fsdp and not recipe.find_unused_weights:
+        for name, weight_ in inner.named_parameters():
+            if weight_.requires_grad:
+                expected.append(name)
+                weight_.register_post_accumulate_grad_hook(lambda _, name=name: reached.add(name))
     average = None
     if recipe.data.augment is not None:
         draws = "a new draw in every epoch"
@@ -540,12 +585,13 @@ def _train(
     model.train()
     share = device_batch * micro  # rows of a step for one process
     # bce counts some labels of a row and not others, and class weights give the rows other
-    # shares, so the parts are weighted by what they count (losses.counted). Torch averages mixed
+    # shares, so the parts are weighted by what they count (Loss.count). Torch averages mixed
     # rows over their number, also with class weights: equal parts. The column is read alone,
     # without the images, unless a transform of the dataset (with_transform) may need the others
     custom = getattr(rows, "format", {}).get("type") == "custom"
     rule = None if recipe.loss is None else recipe.loss.class_weight
-    uneven = kind == "bce" or (rule is not None and not recipe.mixes)
+    counts = loss_fn is not None and loss_fn.average == "counted"
+    uneven = counts or (rule is not None and not recipe.mixes)
     sampled = recipe.data.sample is not None
     labels: Any = None
     if sampled:  # read once, for the draws of every epoch
@@ -571,6 +617,7 @@ def _train(
         except Exception as exc:
             say(f"MLflow: {redact_text(str(exc))}; training goes on without the curves")
     failed = stopping = False
+    fell: list[float] = []  # the loss of each step of a test
     limit = None if recipe.checkpoint_minutes is None else 60 * recipe.checkpoint_minutes
     saved_at = time.perf_counter()
     # a transform in code may need the other columns, so its targets are checked at their batch
@@ -650,7 +697,8 @@ def _train(
         return asked_for.result()
 
     try:
-        with opened as lines, kept_signals() as asked:
+        anomalies = torch.autograd.detect_anomaly() if detect_anomaly else contextlib.nullcontext()
+        with opened as lines, kept_signals() as asked, anomalies:
             if workers and in_loop is None and step < end:
                 loader = iter(
                     torch.utils.data.DataLoader(
@@ -725,23 +773,52 @@ def _train(
                                 class_weight = _balance(
                                     recipe, rows, scores.shape[-1], out, restoring, main
                                 )
-                                loss_fn = make_loss(
-                                    kind, inner, recipe.scored, uncertain, smoothing, class_weight
-                                )
+                                if loss_fn is not None:
+                                    loss_fn = _loss(recipe, inner, class_weight)
                             if parents is not None:  # a probability for each class
                                 classes = torch.eye(scores.shape[-1], device=scores.device)
                                 targets = parents @ classes[torch.as_tensor(targets).long()]
-                            loss = scores if loss_fn is None else loss_fn(scores, targets)
-                            if not uneven:  # every sample counts: equal parts
+                            loss = (
+                                scores
+                                if loss_fn is None
+                                else loss_fn({"scores": scores}, {"target": targets})
+                            )
+                            if loss_fn is None or not uneven:  # every sample counts: equal parts
                                 loss = loss / micro
                             else:  # weighted by its share of what the step counts, times the
                                 # processes, since DDP averages the gradients
                                 if start == 0:
-                                    weight = counted(kind, step_labels, uncertain, class_weight)
-                                here = counted(kind, targets, uncertain, class_weight)
+                                    weight = loss_fn.count({"target": step_labels})
+                                here = loss_fn.count({"target": targets})
                                 loss = loss * (here * world / weight if weight else 0.0)
-                        accelerator.backward(loss)
+                        # the second forward pass updates the statistics of a batch norm again
+                        buffers = [b.clone() for node in recomputed for b in node.buffers()]
+                        reached.clear()
+                        try:
+                            accelerator.backward(loss)
+                        except RuntimeError as exc:
+                            operation = re.search(r"Function '(\w+)' returned nan", str(exc))
+                            if not detect_anomaly or operation is None:
+                                raise
+                            if torch.isfinite(loss):  # else the forward pass is named below
+                                raise TrainingError(
+                                    f"step {step + 1}: the backward pass of {operation[1]} gave "
+                                    "the first NaN, from a finite loss; the warning above shows "
+                                    "the line of the forward pass"
+                                ) from exc
+                        for b, once in zip(
+                            (b for node in recomputed for b in node.buffers()), buffers, strict=True
+                        ):
+                            b.copy_(once)
                     total_loss += loss.detach()
+                # each process by itself: where another one lacks a gradient, the backward pass
+                # waits for it, and an exchange here would be taken for a part of the average
+                if missed := [name for name in expected if name not in reached]:
+                    more = f" and {len(missed) - 3} more" if len(missed) > 3 else ""
+                    raise TrainingError(
+                        f"step {step + 1}: no gradient for {', '.join(missed[:3])}{more}; set "
+                        "find_unused_weights: true in the recipe"
+                    )
                 # with the loss, whether a process was asked to end, and whether the main one finds
                 # a checkpoint due: all of them stop and save at the same step
                 flag = total_loss.new_tensor(float(bool(asked)))
@@ -789,6 +866,11 @@ def _train(
                     lines.flush()
                 if tracker is not None:  # a resume logs the steps after its checkpoint again
                     tracker.log(step, {"loss": value, "lr": lr})
+                if testing:
+                    fell.append(value)
+                    if step % max(1, end // 10) == 0 or step == end:
+                        _check_finite(inner, step, accelerator)
+                        say(f"step {step}: loss {value:.4f}")
                 scored = step in validated
                 if scored:  # logged before the checkpoint of the step: a resume cuts it
                     with _gathered(model) if fsdp else contextlib.nullcontext():
@@ -812,7 +894,7 @@ def _train(
                     ))  # fmt: skip
                     if step < total:
                         early = _stop_reason(val_log, recipe, accelerator)
-                if (
+                if not testing and (
                     step % recipe.checkpoint_every == 0
                     or step == end or scored or stopping or due > 0
                 ):  # fmt: skip
@@ -857,6 +939,13 @@ def _train(
                     saved_at = time.perf_counter()
                 if stopping or early is not None:
                     break
+        if testing and not (stopping or asked):
+            if main:
+                _write_test(out, overfit, detect_anomaly, fell, say)
+            return out
+        if testing:
+            say(f"the test was ended by a signal at step {step} of {end}")
+            raise SystemExit(128 + (asked[0] if asked else signal.SIGTERM))
         if stopping or asked:  # every step so far is in the checkpoint
             say(f"ended by a signal at step {step} of {total}, with a checkpoint; "
                 "resume to continue")  # fmt: skip
@@ -920,6 +1009,75 @@ def _train(
             tracker.end("FAILED" if failed else "FINISHED")
 
 
+OVERFIT_STEPS = 200
+"""The length of `overfit` without `stop_after`."""
+TEST_FILE = "test.json"
+"""The file of a folder that holds a test of a recipe, and no run."""
+
+
+def _test_recipe(recipe: Recipe, overfit: int | None, steps: int | None) -> Recipe:
+    """The recipe of a test: no validation, and one seed. To learn the same batches by heart, the
+    rate is constant (the recipe may warm up for longer than the test), each image is augmented
+    once, and nothing mixes the rows or weights the classes, which a few rows may not have."""
+    seeds = recipe.seeds or [recipe.seed]
+    changed: dict[str, Any] = {
+        "seed": seeds[0], "seeds": None, "select": None, "stop_early": None, "freeze_cache": "off",
+        "compile": [],  # a compiled node would hide the operation that gave a NaN
+    }  # fmt: skip
+    data: dict[str, Any] = {"val": []}
+    if overfit is not None:
+        steps = steps or OVERFIT_STEPS
+        warmup = min(recipe.schedule.warmup_steps, steps // 10)
+        changed |= {"steps": steps, "epochs": None, "schedule": Schedule(warmup_steps=warmup)}
+        data["sample"] = None  # the rows are drawn once, in `_first_batches`
+        if recipe.data.augment is not None:
+            once = {"redraw": "per_run", "mixup": None, "cutmix": None}
+            data["augment"] = recipe.data.augment.model_copy(update=once)
+        if recipe.loss is not None:
+            changed["loss"] = recipe.loss.model_copy(update={"class_weight": None})
+    return recipe.model_copy(update={**changed, "data": recipe.data.model_copy(update=data)})
+
+
+def _first_batches(rows: Any, recipe: Recipe, batches: int, balanced: bool) -> Any:
+    """The rows of the first batches of the training: the first rows of a dataset may all be of
+    one class."""
+    count = batches * recipe.batch_size
+    if len(rows) < count:
+        raise TrainingError(f"overfit: {batches} batches need {count} rows, there are {len(rows)}")
+    generator = torch.Generator().manual_seed(_order_seed(recipe, 0))
+    if balanced:
+        order = balanced_draws(list(rows[recipe.data.target]), generator) % len(rows)
+    else:
+        order = torch.randperm(len(rows), generator=generator)
+    return rows.select(order[:count].tolist())
+
+
+def _write_test(
+    out: Path,
+    overfit: int | None,
+    detect_anomaly: bool,
+    losses: list[float] | None = None,
+    say: Callable[[str], None] = lambda message: None,
+) -> None:
+    """Write `test.json`: at the start, and with the result at the end (`done`)."""
+    found: dict[str, Any] = {"overfit": overfit, "detect_anomaly": detect_anomaly}
+    found["done"] = losses is not None
+    if losses is not None:
+        found["steps"] = len(losses)
+        if detect_anomaly:
+            say(f"detect_anomaly: no NaN in the backward passes of {len(losses)} steps")
+    if losses and overfit is not None:
+        first, last = (sum(x) / len(x) for x in (losses[:overfit], losses[-overfit:]))
+        found["loss"] = {"first": first, "last": last}
+        say(f"overfit: the loss went from {first:.4f} to {last:.4f} in {len(losses)} steps")
+        if last > first / 2:
+            say(
+                "warning: the model did not learn these batches by heart: look at the targets, "
+                "the loss and the learning rate, or give more steps (--stop-after)"
+            )
+    (out / TEST_FILE).write_text(json.dumps(found, indent=2) + "\n", encoding="utf-8")
+
+
 def device_batch_of(recipe: Recipe, world: int) -> int:
     """The rows that each of `world` processes puts on its device at once."""
     device_batch = recipe.device_batch_size or recipe.batch_size // world
@@ -936,12 +1094,18 @@ def device_batch_of(recipe: Recipe, world: int) -> int:
     return device_batch
 
 
+def _refuse_test(out: Path) -> None:
+    if (out / TEST_FILE).is_file():
+        raise TrainingError(f"{out} holds a test of a recipe, not a run; give another folder")
+
+
 def check_folder(out: Path, recipe: Recipe, resume: bool) -> None:
     """Refuse a folder that holds another run, or on `resume` a run of another recipe."""
     # the record of an attempt that failed before it wrote anything else is not a run
     records = {attempts.FILE, attempts.ERROR_FILE}
     if not resume and out.exists() and any(p.name not in records for p in out.iterdir()):
         raise TrainingError(f"{out} is not empty; give another folder or resume=True")
+    _refuse_test(out)
     saved = out / "recipe.json"
     if resume and saved.is_file():
         run, recipe = _run_recipe(saved), with_redraw_of(out, recipe)
@@ -955,6 +1119,9 @@ def check_folder(out: Path, recipe: Recipe, resume: bool) -> None:
             one.pop("checkpoint_minutes")  # it changes when the run is saved
             one.pop("checkpoint_keep")  # no step either: a full disk may ask for it (#938)
             one.pop("freeze_cache")  # it changes the speed only (#943)
+            one.pop("compile")  # so does this, up to the last digits (#1100)
+            one.pop("recompute")  # and this (#1098)
+            one.pop("find_unused_weights")  # an error or the same step (#1099)
         changed = sorted(k for k in was.keys() | now.keys() if was.get(k) != now.get(k))
         if changed:
             raise TrainingError(f"resume: the recipe differs from the run in {changed}")
@@ -1010,19 +1177,19 @@ def check_targets(
     row_shape: Callable[[int], Sequence[int]] | None = None,
     what: str = "training",
 ) -> str | None:
-    """Refuse a target that does not fit the loss (`losses.target_fault`): the error has the
+    """Refuse a target that does not fit the loss (`Loss.fault`): the error has the
     first row, by its sample id or its number, and the count of the rows. `shape` is that of the
     loss scores of a batch. Without `data.resize` the frames of a `ctc` model may differ between
     images: `row_shape` then gives the shape for the image of one row. Returns a warning."""
     kind, column = recipe.kind, rows[recipe.data.target]
-    fault = target_fault(kind, model, recipe.scored, shape)
-    bad = [(i, v, why) for i, v in enumerate(column) if (why := fault(v)) is not None]
-    if kind == "ctc" and row_shape is not None:
-        bad = [
-            (i, v, why)
-            for i, v, _ in bad
-            if (why := target_fault(kind, model, recipe.scored, row_shape(i))(v)) is not None
-        ]
+    loss = _loss(recipe, model)
+
+    def fault(value: Any, shape: Sequence[int]) -> str | None:
+        return loss.fault("target", value, {"scores": shape})
+
+    bad = [(i, v, why) for i, v in enumerate(column) if (why := fault(v, shape)) is not None]
+    if isinstance(loss, CTC) and row_shape is not None:
+        bad = [(i, v, why) for i, v, _ in bad if (why := fault(v, row_shape(i))) is not None]
     if bad:
         i, value, why = bad[0]
         names = getattr(rows, "column_names", ())
@@ -1032,7 +1199,7 @@ def check_targets(
             f"{where}: {recipe.data.target} {value!r} does not fit the {kind} loss: {why}; "
             f"{len(bad)} of the {len(rows[recipe.data.target])} {what} rows do not fit"
         )
-    if kind == "ctc" and (lost := lost_characters(model, recipe.scored, column)):
+    if isinstance(loss, CTC) and (lost := loss.lost(column)):
         return (
             f"{lost} of the {len(column)} targets have characters that are not in the alphabet "
             "of the model; the loss leaves them out"
@@ -1091,6 +1258,19 @@ def _balance(
         part.write_text(json.dumps(found) + "\n", encoding="utf-8")
         replace(part, saved)
     return found.get("weights")
+
+
+def _loss(recipe: Recipe, model: GraphModel, class_weight: list[float] | None = None) -> Loss:
+    """The loss of the recipe. `class_weight`: the weights that its rule gave."""
+    made = recipe.loss
+    assert made is not None  # the callers have a target
+    settings = {
+        "uncertain": made.uncertain,
+        "label_smoothing": made.label_smoothing,
+        "class_weight": class_weight,
+    }
+    given = {k: v for k, v in settings.items() if v}  # the recipe refuses those of other losses
+    return make_loss(made.type, model, {"scores": made.logits}, **given)
 
 
 def class_balance(recipe: Recipe, rows: Any, classes: int) -> dict[str, Any]:
@@ -1274,6 +1454,86 @@ def _freeze(model: GraphModel, names: list[str]) -> list[str]:
         node.train = types.MethodType(  # type: ignore[method-assign]
             lambda self, mode=True: torch.nn.Module.train(self, False), node
         )
+    return built
+
+
+def _sync_batchnorm(model: GraphModel, names: list[str]) -> None:
+    """Let the batch normalizations of the nodes `names` use the rows of all processes. The names
+    of the weights stay; the saved model is a fresh one, with the usual layers."""
+    from torch.nn.modules.batchnorm import _BatchNorm
+
+    convert: Callable[[torch.nn.Module], torch.nn.Module]
+    nn = torch.nn
+    known: list[type] = [nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d, nn.SyncBatchNorm]
+    try:  # it knows the batch norms of timm too, which hold an activation
+        from timm.layers import BatchNormAct2d, convert_sync_batchnorm
+
+        convert = convert_sync_batchnorm
+        known.append(BatchNormAct2d)
+    except ImportError:
+        convert = torch.nn.SyncBatchNorm.convert_sync_batchnorm
+    for name in names:
+        node = model.executor.node(name)
+        for module in node.modules():  # another kind would become a plain one
+            if isinstance(module, _BatchNorm) and type(module) not in known:
+                raise TrainingError(
+                    f"sync_batchnorm: {type(module).__name__} of node {name!r} cannot be converted"
+                )
+        convert(node)
+
+
+def _run_nodes(model: GraphModel, names: list[str], field: str) -> list[str]:
+    """The nodes `names` of a recipe `field`, in the order they run; refused when one does not."""
+    unknown = sorted(set(names) - set(model.graph.nodes))
+    if unknown:
+        raise TrainingError(f"{field}: the graph has no node {unknown}")
+    built = [n for n in model.executor.order if n in names]
+    if unread := sorted(set(names) - set(built)):
+        raise TrainingError(f"{field}: no output reads the nodes {unread}")
+    return built
+
+
+def _recompute(model: GraphModel, names: list[str]) -> list[torch.nn.Module]:
+    """Let the nodes `names` compute their activations again in the backward pass: with the switch
+    of `timm` and `transformers`, which works per block, else the node as one piece."""
+
+    def switched(module: Any) -> bool:
+        try:
+            if hasattr(module, "set_grad_checkpointing"):
+                module.set_grad_checkpointing()
+                return True
+            # two names of one method of transformers; the second one is removed in its version 6
+            for name in ("activation_checkpointing_enable", "gradient_checkpointing_enable"):
+                if hasattr(module, name):
+                    getattr(module, name)({"use_reentrant": False})
+                    return True
+        except (AssertionError, ValueError):  # a model that does not support it
+            pass
+        return any([switched(child) for child in module.children()])  # all of them
+
+    def forward(self: torch.nn.Module, **inputs: Any) -> Any:
+        from torch.utils.checkpoint import checkpoint
+
+        return checkpoint(
+            functools.partial(type(self).forward, self), use_reentrant=False, **inputs
+        )
+
+    nodes: list[torch.nn.Module] = [
+        model.executor.node(name) for name in _run_nodes(model, names, "recompute")
+    ]
+    for node in nodes:
+        if not switched(node):
+            node.forward = types.MethodType(forward, node)
+    return nodes
+
+
+def _compile(model: GraphModel, names: list[str]) -> list[str]:
+    """Compile the nodes `names` in place, which keeps the names of their weights. The work is
+    done at the first batch; a copy of the model (`ema`, the saved one) is not compiled."""
+    built = _run_nodes(model, names, "compile")
+    for name in built:
+        # the random numbers of a run without it: else another dropout, and no exact resume
+        model.executor.node(name).compile(options={"fallback_random": True})
     return built
 
 
@@ -1685,6 +1945,7 @@ def _plain(model: GraphModel, recipe: Recipe, weights: dict[str, Any]) -> GraphM
     """An unsharded copy of the training model `model` (its executor also returns the loss
     scores), with the whole `weights`."""
     plain = GraphModel(model.document)
+    plain.keep_components(model)
     plain.executor = Executor(plain.graph, extra_outputs=recipe.read_outputs)
     plain.load_state_dict(weights)
     return plain
@@ -1800,12 +2061,10 @@ def _filter_targets(
     """The rows whose target fits the frames of the loss scores of their own image. With
     `data.resize` every image gives the same count, measured on the first one; without it the
     count is measured once per input size, so each image is decoded."""
-    checks: dict[int, Callable[[str], bool]] = {}
-
-    def fits(target: str, frames: int) -> bool:
-        if frames not in checks:
-            checks[frames] = target_filter(recipe.kind, model, recipe.scored, frames)
-        return checks[frames](target)
+    loss = _loss(recipe, model)
+    if not isinstance(loss, CTC):
+        raise LossError("data.filter_targets applies to the ctc loss only")
+    fits = loss.reads_text
 
     seen: dict[tuple[int, ...], int] = {}
 
@@ -2852,6 +3111,7 @@ def _finish(
     from tysirai.runs.provenance import code, environment
 
     final = GraphModel(model.document)
+    final.keep_components(model)
     _copy_nodes(model.executor, final.executor)
     folder = final.save_pretrained(out / "model")
     record: dict[str, Any] = {
@@ -2859,6 +3119,8 @@ def _finish(
         "init": recipe.init
         if isinstance(recipe.init, str)
         else recipe.init.model_dump(by_alias=True),
+        # the name with its version: a changed formula is a new one
+        **({} if recipe.loss is None else {"loss": {"type": find_loss(recipe.loss.type).name}}),
         "steps": steps,
         **({} if early is None else {"stopped_early": early}),
         "tysirai": __version__,
@@ -2880,6 +3142,12 @@ def _finish(
         record["param_groups"] = groups
     if recipe.epochs is not None:
         record["epochs"] = recipe.epochs
+    if recipe.compile:  # the version of PyTorch is in `environment`
+        record["compile"] = recipe.compile
+    if recipe.recompute:
+        record["recompute"] = recipe.recompute
+    if recipe.sync_batchnorm:
+        record["sync_batchnorm"] = True
     if recipe.ema is not None:  # the saved weights are the averaged ones
         record["ema"] = recipe.ema.model_dump()
     if selected is not None:

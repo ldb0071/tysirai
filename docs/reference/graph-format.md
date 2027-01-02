@@ -67,6 +67,19 @@ Node classes declare their ports; the document only binds them.
 - Two ports can be bound when the kinds match, the ranks match (`...` matches any rank),
   dimensions known on both sides are equal, dtypes agree, and the tag required by the consumer
   is the tag of the producer.
+- An output whose items have different sizes (the points of each scan) is marked on its port,
+  `Tensor("B", "N", "F", ragged=True)`. Its value is a list with one tensor per item, each with
+  the shape of the port without `B`. It can be bound only to an input that the node class names
+  in `ragged`, or be an output of the graph; every other binding is refused when the graph is
+  checked, also inside a stack. `ragged="maybe"` is for a node that gives one tensor when the
+  items have one size, and a list otherwise (`array.Prepare@1`): the binding is accepted. The
+  mark is part of the node class, so `graph/1` and the hash of a graph do not change. An
+  evaluation checks each item, and warns about a list on a port without the mark; this is an
+  error from v0.3.0. A network with such a value inside is not exported.
+- An input port with `optional=True` need not be bound. In eager mode, an input of the graph may
+  also be left out of a call when everything that reads it ends at such ports: the nodes before
+  the port are skipped, and an optional output that the node then does not give is left out. Any
+  other missing input is an error.
 - `B` counts units of work: `sample`, `face`, `patch`, `tile`, `frame`, `step`, `token`, and the
   units that a package adds with `tysirai.core.types.register_unit(name)`, before the node
   classes and input types that use them. Units must match on every binding; only `split` and `merge` nodes change them. A node that declares
@@ -142,7 +155,8 @@ stream.set_param("det", "max_size", 480)  # applied before the next step of "det
    an executor of its own. Inside an executor, nodes run in order with direct values. An
    executor reads only from earlier executors.
 2. **Links.** Between executors, each value goes through a link with the policy of its
-   producer key (`node:port`, or the name of a graph input) in `runtime.edges`. `FIFO` (the
+   producer key (`node:port`, or the name of a graph input; in a pipeline file also the output of
+   a source, as `video:images`) in `runtime.edges`. `FIFO` (the
    default, size `max` or 8) waits when full and loses nothing. `LIFO` (size `max` or 1) keeps
    the newest items, drops the older ones and counts them (`stream.dropped()`); a `LIFO` key
    must be read by one executor only, since two readers would drop different items and a node
@@ -238,7 +252,8 @@ with Server(model, device="cuda", edges=batch) as server:
    up to the numerics of a larger batch. Requests of different sizes can share a batch; the
    nodes then run once per size.
 2. Placement: `runtime.placement` of the graph, with `place` on top, as `tysirai run` does
-   (Section 7.2); without a placement, `device` moves the whole model.
+   (Section 7.2); without a placement, `device` moves the whole model. The inputs of each
+   request go to the device of the model.
    The server puts the model in evaluation mode (`eval`), as `tysirai run` does: dropout is
    off and batch normalization uses its running statistics, so a request does not change
    the answer to the others in its batch.
@@ -254,13 +269,12 @@ with Server(model, device="cuda", edges=batch) as server:
    read it (a tensor, or a list of tensors where the graph accepts ragged items; its number
    of dimensions, its fixed sizes and its dtype; text as a list of strings; a chat as a list
    of conversations, each a list of messages with a `role`) and refuses a malformed request
-   with `ValueError`, so it never enters the stream. A node error fails every request in the
-   stream at that time, the valid requests batched with it included, each with its own
-   `ExecutionError` that names no other request (the error goes to the log of `tysirai.runtime.serve.server`); the server
-   waits for the threads of that stream to stop and starts a new stream for the next ones.
-   The items of a failed batch are not retried one by one, since a retry would run a
-   stateful node twice on the same items. A result that cannot be copied fails its request
-   only. `close` answers the queued requests, then stops; a `submit` that races with `close`
+   with `ValueError`, so it never enters the stream. So are inputs with different batch sizes
+   that one node reads row by row. A node error fails its request only, with an
+   `ExecutionError` that gives the reason (also in the log of `tysirai.runtime.serve.server`);
+   the other requests go on. When a batch fails, its requests run again one by one, and only
+   those that fail alone get the error; this is safe, since the nodes of a batch are rowwise.
+   A result that cannot be copied fails its request only. `close` answers the queued requests, then stops; a `submit` that races with `close`
    is either queued before it or refused.
 6. `server.batched()` gives the batches of the `BATCH` links, as in `stream`.
    `scripts/serve_benchmark.py` measures a stack with N clients against one client in eager.
@@ -292,7 +306,7 @@ with Server(model, device="cuda", edges=batch) as server:
 | `config.json` | the graph document, current schema version |
 | `model.safetensors` | the weights |
 | files of nodes | what a node writes with `save_files`, for example a network in the format of another framework |
-| `tysirai.json` | framework version, schema version, node types used, SHA-256 of the other files |
+| `tysirai.json` | framework version, schema version, node types used, SHA-256 of the other files, and for a stack its `components` (Section 9) |
 
 `GraphModel.from_pretrained(folder)` checks every checksum before reading, and never loads
 pickle files. Like `tysirai.load`, it allows only registered node types and plain `torch.nn`
@@ -303,7 +317,8 @@ graph that you trust.
 
 A node class can keep files of its own in the folder with two methods: `save_files(folder)`
 writes them and returns their names, and `load_files(folder)` reads them after the weights. A
-name is a path inside the folder (`params/weights.npz`): an absolute path, `..`, a backslash, a
+node that `fetches` writes the files that it needs beside its weights with `save_all_files(folder)`,
+which `save_pretrained(full=True)` calls. A name is a path inside the folder (`params/weights.npz`): an absolute path, `..`, a backslash, a
 link that leads outside and the names of our own files (the table above, `tysirai_card.yaml`,
 `training.json`, `generation.json`, `layers.json`, `manifest.json`, `README.md`, `LICENSE`) are
 refused, and so is a file that two nodes write. A stack and a probe copy these files with the weights. A recipe cannot train a model
@@ -329,7 +344,7 @@ A stack attaches published components into one model. A node of type `graph` nam
 1. `tysirai.build(document, slots={"detector": "..."})` loads each component with `tysirai.load` (same `trust_code` rule) and fills or replaces the slots of the document.
 2. The components are inlined: the nodes of `det` become `det__<node>`, so the executor and the checks see one flat graph. A component whose ports do not fit the stack (types or semantic tags) is refused when the flat graph is built.
 3. Each component keeps its weights, copied into its inlined nodes; `model.components` lists the model of each component. A node that fetches its own weights on first use (`age.MiVOLO@1`) does not hold them in the state dict, so a saved stack with it still needs that repository or the cache.
-4. `save_pretrained` writes the flat graph and all the weights, so a saved stack loads, runs and hashes like any model.
+4. `save_pretrained` writes the flat graph and all the weights, so a saved stack loads, runs and hashes like any model. `components` in `tysirai.json` keeps, for each component, its `model`, its `slot` and its `provenance` (host, revision, SHA-256 of the files), and a loaded stack has them again in `model.components` and `model.component_provenance`. A component from a local folder is written as `local` with the SHA-256 of its files, never with its path. `changed: true` says that its weights in the stack are not those of the component any more, for example after a training. A stack inside a stack has one entry, and its own components are in the files of its version.
 5. The public params of a component are exposed as `<node>.<param>`; a stack param with the same name is refused. The `args` of a component node set them (`"args": {"crop_size": 112}`): an unknown name is an error, and so is a value that the weights of the component do not fit.
 6. The `runtime` section of a stack is kept when it is flattened. A producer key in `edges` or `taps` that reads a component output (`det:face:boxes`) becomes the inlined node that produces it (`det__yunet:boxes`); a `placement` key that names a component places all its inlined nodes (Section 7.2); `runtime.nodes` cannot name a component. The `runtime` sections of the components are not read.
 7. `tysirai validate` checks a stack with the same rules, except the fit of the weights: it reads the graph of each component and no weight. A component that cannot be read (offline, or not found) is an error of the command, not an invalid graph.

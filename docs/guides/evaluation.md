@@ -37,6 +37,23 @@ graph, so their runs are never taken for runs of the published model on the whol
 board refuses them). The run record keeps the published name and lists the overrides
 (`model.overrides`).
 
+With `--corruptions corruptions/basic@v1` (`corruptions=` in Python) the model is also scored on
+changed copies of the test images: noise, blur, JPEG compression, less contrast and less light, at
+the levels 1, 3 and 5. The command prints the primary metric for every change and level, and the
+mean loss against the images as they are:
+
+```bash
+tysirai evaluate tysirai/CRNN-STR@v1 --protocol str/benchmark@v1 --corruptions corruptions/basic@v1
+```
+
+It takes one pass over the data for every change and level, 15 more than usual. The passes are
+stored one by one as `predictions/<dataset>@<change>-<level>.jsonl`, so an interrupted run goes on
+after the last saved batch, and `--limit` and `--shard` work as usual. `tysirai runs score` gives
+other metrics for the changed images too. This is a run of its own too:
+`run.json` names the set (`corruptions`), and a board of the protocol never takes it. The changes
+are described in [Protocols](../reference/protocols.md), Section 18; a protocol that names them has
+its own board.
+
 With `--check`, `evaluate` finds before a long run what would stop it, and writes no run: the
 device, the protocol against its dataset cards, the local copies, the model, whether the store
 already has the run, the training data of the model against the test samples, and one batch of each
@@ -57,7 +74,7 @@ A run is identified by a hash of:
    the variant that was read (a derived copy such as `crops-2021` is named in the run), and the
    SHA-256 of the files of the split;
 4. the limit, and the version of TysirAI. Between two releases `main` has a development version
-   (`0.2.0.dev0`), so its runs never carry the version of a release. The runs of v0.1.7 and the
+   (`0.2.1.dev0`), so its runs never carry the version of a release. The runs of v0.1.7 and the
    ones made from `main` right after it both say `0.1.7`: the commit in `run.json` (`code`) tells
    them apart.
 
@@ -78,14 +95,14 @@ source files of the package were changed (`dirty`), when TysirAI runs from a git
 a changed checkout, prints a warning: remove the run from the store to evaluate the new code. A
 leaderboard does not take a run made from a changed checkout, in any of its shards or attempts.
 
-A node or a metric can come from a package outside TysirAI (a plugin, or a class named by its
-import path with `--trust-code`). `run.json` then has `plugins`, one entry per such package that
-the run used: its `nodes` and `metrics`, the `version` of its distribution (`null` for a module
+A node, a metric or a set of corruptions can come from a package outside TysirAI (a plugin, or a
+class named by its import path with `--trust-code`). `run.json` then has `plugins`, one entry per
+such package that the run used: its `nodes`, `metrics` and `corruptions`, the `version` of its distribution (`null` for a module
 without one) and the `sha256` of its Python files. When these files changed since the stored run
 was made, a reuse prints a warning, also with TysirAI installed from PyPI. Three limits:
 
 1. The name of the package is not recorded, as a run folder is published as it is and the name
-   may be private. The names of the registered node types and of the metrics are recorded.
+   may be private. The names of the registered node types, the metrics and the sets are recorded.
 2. The hash covers the package that gives the node, not the other packages that it imports.
 3. A run made before this field existed has nothing to compare, so its reuse prints nothing.
 
@@ -108,6 +125,24 @@ chose the model (`selected_on` of the record: the validation splits of a recipe 
 the `val` splits of a probe), `leak_check` is `selected`: the score is not a test score, and a
 board shows the overlap of such a run as unknown. A record written by v0.1.7 or earlier does not
 name these splits.
+
+A published model is checked in the same way by the `training.json` of its repository, in addition
+to its card: the file of the loaded version, or the record beside the versions
+([training](training.md)) when it is of the loaded version. What the training started from is then
+taken from the card. Without such a record, and offline for a record beside the versions, only the
+card is used. When the host cannot be reached, the evaluation goes on and `leak_check` is
+`unknown` with this reason. The record beside the versions does not have the units of arrays.
+
+The components of a stack are checked in the same way, each by its own card and record, and a
+message starts with the name of the component (`component det: ...`). Four points:
+
+1. A stack without a card is `checked` when each component is, and all its weights are in them.
+2. When the card of the stack names its training data, what is not known of a component is not
+   listed. A component that was trained on the test samples is refused all the same.
+3. A saved stack does not have the records of its components. Those of a published component are
+   read from its host; a component from a local folder is `unknown`.
+4. An oracle has no training data, so it is not checked. The units of arrays are not compared for
+   a component.
 
 For a model trained on numeric arrays, `training.json` also has `arrays`: the unit and the missing
 value of the training data, or the unit of each field of a lidar scan, and the sensor when the model
@@ -143,7 +178,8 @@ never a score.
 <store>/<id>/metrics.json              scores per dataset and averages per group; `cut`, the cut answers
                                        per dataset, for a VLM that marks them; `answer_mass`,
                                        how much probability the counted answers of a VLM hold
-<store>/<id>/predictions/<name>.jsonl  sample_id, prediction, label; `cut` when the answer was cut
+<store>/<id>/predictions/<name>.jsonl  sample_id, prediction, label; `cut` when the answer was cut;
+                                       `<name>@<change>-<level>.jsonl` for the changed images
 <store>/<id>/models/<hash>.json        another model that reused the run: name, provenance
 ```
 
@@ -172,7 +208,11 @@ the Python and library versions, the operating system, the processor and the GPU
 extras (`transformers`, `opencv-python-headless`, `scikit-learn`, ...), and `packages` the
 version of every installed package that TysirAI depends on, directly or not (`numpy`,
 `safetensors`, ...). A package that TysirAI does not depend on, a package of your own for
-example, is not named. Neither field is part of the run id.
+example, is not named. `weights_from_folders` is there only when a file of weights came from a
+folder of the setting `weights` ([Datasets](data.md), Section 3): it has the repository, the
+commit and the path in the repository, never the folder. It names every such file that the
+process has read, so a run of a second model in the same process also names those of the first.
+None of these fields is part of the run id.
 
 Complexity is measured once per model and kept in `<store>/.complexity/`: parameters, bytes of
 the weights, and the FLOPs of one forward pass on the first sample of the protocol, kept per
@@ -359,11 +399,14 @@ tysirai compare 0f3a9c2b1d4e5f60 7b8c9d0e1f2a3b4c 5d6e7f8091a2b3c4 --latex compa
 6. Missing answers are treated as on the boards: a per-sample metric leaves the sample out (a
    text metric scores it), and a classification metric fills it as its card says.
 7. `differences` lists the versions and settings that are not the same in all the runs, with the
-   values of each run: the version of TysirAI, the limit, the metric card, the overrides and
-   oracles of the model, the device, batch size, dtype and autocast, the commit and `dirty`, Python, the system,
-   the GPU and its runtime, and the packages. The command also names them in a note on stderr.
+   values of each run: the version of TysirAI, the limit, the metric card, the prefix graph of the
+   protocol (`unknown` for a run from a prediction file, which does not say how its images were
+   prepared), the overrides and oracles of the model, the device, batch size, dtype and autocast,
+   the commit and `dirty`, Python, the system, the GPU and its runtime, and the packages. The command also names them in a note on stderr.
    They refuse nothing and change no number: you decide whether a difference matters. A run
-   made in shards or in several attempts can have several values. A value that a record does not
+   made in shards or in several attempts can have several values. A prediction file is also
+   scored on the images in which the prefix of the other run found nothing, so the two values can
+   be over different images. A value that a record does not
    have is `unknown` and always listed; when a record has no full package list (older runs),
    only the short list `libraries` is compared.
 
@@ -463,6 +506,11 @@ protocol by name, before the first image, and the scores are put in the order of
 4. A model without names (many models of `timm`) needs a number for every class, or
    `--classes same-order`, which says that its classes have the order of the protocol. Nothing can
    check that, so a line repeats it. It is refused when the names of the model show another order.
+
+5. A CLIP or SigLIP model has no classes, and takes those of the protocol as texts. Then
+   `--classes` is a file from the class of the protocol to its text, and `--template` gives the text
+   around it ([Other libraries](other-libraries.md), Section 1.2). `classes` of `run.json` has
+   `independent: true` for SigLIP, whose probabilities do not sum to 1.
 
 `--check` does this matching too. The order is part of the id of the run. `run.json` has two more
 fields in `model`: `source` (the host, the repository, the commit, the SHA-256 of the weights, the

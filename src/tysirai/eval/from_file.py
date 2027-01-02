@@ -168,6 +168,11 @@ def score_file(
             [f"{protocol.ref} is a {protocol.family} protocol; a file is scored on "
              f"single-label classification and text protocols"]
         )  # fmt: skip
+    if protocol.corruptions is not None:
+        raise FileScoringError(
+            [f"{protocol.ref} scores changed images too (corruptions), and a file has one "
+             "prediction per sample"]
+        )  # fmt: skip
     listed = list(catalogs) if catalogs else None
     benchmark = [
         f"{entry.name}: {p}"
@@ -234,7 +239,7 @@ def score_file(
         counts: dict[str, dict[str, int]] = {}
         for entry, srcs in sources:
             data = _read_all(srcs, registry)
-            problem = groups_problem(protocol, srcs[0].card.layers, data)
+            problem = groups_problem(protocol, {*srcs[0].card.layers, *entry.fields}, data)
             if problem is not None:
                 raise FileScoringError([f"{entry.name}: {problem}"])
             data = data.select_columns(

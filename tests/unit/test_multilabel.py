@@ -68,8 +68,9 @@ def test_bce_counts_the_labels_as_the_recipe_says() -> None:
         assert torch.equal(torch.isnan(t[:, 2]), torch.tensor([np.isnan(last)] * 2))
         if not np.isnan(last):
             assert t[:, 2].tolist() == [last, last]
+    bce = make_loss("bce", None, {"scores": "x:y"})
     scores = torch.tensor([[2.0, -1.0, 0.5], [0.3, 1.5, -0.5]], requires_grad=True)
-    loss = make_loss("bce", None, "x:y")(scores, targets)  # type: ignore[arg-type]
+    loss = bce({"scores": scores}, {"target": targets})
     counted = torch.tensor([[2.0, -1.0], [1.5, 0.0]])[[0, 0, 1], [0, 1, 0]]
     expected = torch.nn.functional.binary_cross_entropy_with_logits(
         counted, torch.tensor([1.0, 0.0, 1.0])
@@ -77,10 +78,10 @@ def test_bce_counts_the_labels_as_the_recipe_says() -> None:
     assert torch.allclose(loss, expected)
     loss.backward()
     assert scores.grad is not None and scores.grad[1, 0] == 0  # a missing label: no gradient
-    nothing = make_loss("bce", None, "x:y")(scores, [[None, -1, -1]] * 2)  # type: ignore[arg-type]
+    nothing = bce({"scores": scores}, {"target": [[None, -1, -1]] * 2})
     assert float(nothing.detach()) == 0.0 and nothing.requires_grad
     with pytest.raises(LossError, match="bce: scores"):
-        make_loss("bce", None, "x:y")(scores, [[1, 0]] * 2)  # type: ignore[arg-type]
+        bce({"scores": scores}, {"target": [[1, 0]] * 2})
     with pytest.raises(LossError, match="one list of labels"):
         multilabel_targets([[1, 0], [1]])
 

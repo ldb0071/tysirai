@@ -5,8 +5,8 @@ A saved model is a folder with:
 - `config.json`: the graph document (current schema version);
 - `model.safetensors`: the weights;
 - the files of the nodes that keep some of their own (`Node.save_files`);
-- `tysirai.json`: framework version, schema version, node types used, and the SHA-256 of
-  the other files.
+- `tysirai.json`: framework version, schema version, node types used, the SHA-256 of the
+  other files, and for a stack the record of its components.
 
 Pickle files are never loaded. Hosts (Hugging Face and others) publish this same folder.
 
@@ -27,10 +27,11 @@ import os
 import re
 import tempfile
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+import torch
 from safetensors.torch import load_model, save_model
 from torch import nn
 
@@ -50,6 +51,8 @@ OUR_FILES = frozenset(
      "tysirai_card.draft.yaml"}
 )  # fmt: skip
 """Names in a model folder that no node can take, in lower case."""
+SEP = "__"
+"""Between the name of a component of a stack and the names of its inlined nodes (`det__yunet`)."""
 _TORCH_CLASS = re.compile(r"torch\.nn\.[A-Z][A-Za-z0-9]*")
 
 
@@ -70,6 +73,51 @@ class Slot:
     name: str
     type: str
     semantic: str | None = None
+
+
+ORIGIN = (
+    "card", "loaded_from", "provenance", "training_record", "checkpoint", "export", "outside",
+    "components", "component_provenance", "component_records",
+)  # fmt: skip
+"""The attributes of a `GraphModel` that say where it is from."""
+
+
+@dataclass
+class ComponentRecord:
+    """What a saved stack says of a component beside its model and provenance."""
+
+    slot: str | None = None
+    """The slot that gave its source."""
+    files: dict[str, str] = field(default_factory=dict)
+    """For a local folder: the SHA-256 of its files."""
+    weights: str | None = None
+    """Hash of its weights in the stack when this was built or loaded; not written."""
+    changed: bool = False
+    """Its weights are not those of the component any more."""
+    origin: Any = field(default=None, repr=False, compare=False)
+    """What the leak check reads of the component: its `ORIGIN` attributes, without the weights.
+    Set by `compose`, else by the first evaluation; not written."""
+
+
+def read_components(
+    entries: Any,
+) -> tuple[dict[str, str], dict[str, dict[str, Any]], dict[str, ComponentRecord]]:
+    """`components`, `component_provenance` and `component_records` of a model, from the
+    `components` of its `tysirai.json`."""
+    if not isinstance(entries, dict) or not all(
+        isinstance(e, dict)
+        and isinstance(e.get("model"), str)
+        and isinstance(e.get("slot", ""), str)
+        and all(isinstance(e.get(k, {}), dict) for k in ("provenance", "files"))
+        for e in entries.values()
+    ):
+        raise IntegrityError(f"{META_NAME}: 'components' is not a record of components")
+    records = {
+        n: ComponentRecord(e.get("slot"), e.get("files", {}), changed=bool(e.get("changed")))
+        for n, e in entries.items()
+    }
+    given = {n: e["provenance"] for n, e in entries.items() if "provenance" in e}
+    return {n: e["model"] for n, e in entries.items()}, given, records
 
 
 class GraphModel(nn.Module):
@@ -95,9 +143,17 @@ class GraphModel(nn.Module):
         """Nodes that a slot of `compose` replaced by an oracle (`tysirai.nodes.oracle`)."""
         self.component_provenance: dict[str, dict[str, Any]] = {}
         """Sub-graph node name to the `provenance` of its published component, for a stack."""
+        self.component_records: dict[str, ComponentRecord] = {}
+        """Sub-graph node name to the rest of its record, for a stack."""
+        self.saved_files: dict[str, str] = {}
+        """SHA-256 of the files of the folder this model was loaded from (`from_pretrained`)."""
         self.checkpoint: dict[str, Any] | None = None
         """For the model of a training checkpoint: its `step`, and the `training` splits for the
         leak check (`tysirai.train.progress`)."""
+        self.training_record: dict[str, Any] | None = None
+        """For a published model: the splits that trained and chose it (`training.json`), for the
+        leak check. Set by `tysirai.load` from a file of the version, else by the first
+        evaluation from the host; empty when there is none."""
         self.export: dict[str, str] | None = None
         """For a model whose network runs from an exported file (`models.export.load_export`):
         the `format`, the `sha256` of the file and the `engine` that runs it."""
@@ -169,7 +225,7 @@ class GraphModel(nn.Module):
         source = self._with_weights() if full else self
         folder = Path(path)
         folder.mkdir(parents=True, exist_ok=True)
-        extra = self._save_node_files(folder)
+        extra = self._save_node_files(folder, full=full)
         (folder / CONFIG_NAME).write_text(source._pinned_json(), encoding="utf-8", newline="\n")
         save_model(source.executor, str(folder / WEIGHTS_NAME))
         meta = {
@@ -178,6 +234,7 @@ class GraphModel(nn.Module):
             "schema": CURRENT_SCHEMA,
             "nodes": sorted({n.node_type.name for n in self.graph.nodes.values()}),
             "files": {n: _sha256(folder / n) for n in (CONFIG_NAME, WEIGHTS_NAME, *extra)},
+            **({"components": self._component_entries()} if self.components else {}),
         }
         (folder / META_NAME).write_text(
             json.dumps(meta, indent=2) + "\n", encoding="utf-8", newline="\n"
@@ -188,12 +245,75 @@ class GraphModel(nn.Module):
             write_draft(folder, self.outside)
         return folder
 
-    def _save_node_files(self, folder: Path) -> list[str]:
+    def keep_components(self, source: GraphModel) -> None:
+        """Take the record of the components of `source`, whose nodes this model has too."""
+        self.components = dict(source.components)
+        self.component_provenance = dict(source.component_provenance)
+        self.component_records = dict(source.component_records)
+
+    def component_weights(self) -> dict[str, str]:
+        """A hash of the weights of each component, from its nodes in this graph."""
+        hashes = {name: hashlib.sha256() for name in self.components}
+        for node in sorted(self.executor.keys):
+            owners = [name for name in hashes if node.startswith(f"{name}{SEP}")]
+            if not owners:
+                continue
+            h = hashes[max(owners, key=len)]  # `a__b` owns `a__b__n`, not `a`
+            for name, tensor in sorted(self.executor.node(node).state_dict().items()):
+                t = tensor.detach().to("cpu").contiguous()
+                h.update(f"{node}.{name}|{t.dtype}|{tuple(t.shape)}\n".encode())
+                h.update(t.reshape(-1).view(torch.uint8).numpy())
+        return {name: h.hexdigest() for name, h in hashes.items()}
+
+    def changed_components(self) -> set[str]:
+        """The components whose weights are not those that they came with."""
+        now, found = self.component_weights(), self.component_records
+        return {
+            name
+            for name, record in found.items()
+            if record.changed or record.weights not in (None, now.get(name))
+        }
+
+    def _component_entries(self) -> dict[str, dict[str, Any]]:
+        """The `components` of `tysirai.json`. The path of a local folder is not written, since
+        the file is made to be published."""
+        changed = self.changed_components()
+        entries = {}
+        for name, model in self.components.items():
+            record = self.component_records.get(name, ComponentRecord())
+            provenance = self.component_provenance.get(name)
+            hosted = provenance is not None or model.startswith("oracle:")
+            entry: dict[str, Any] = {"model": model if hosted else "local"}
+            if record.slot is not None:
+                entry["slot"] = record.slot
+            if provenance is not None:
+                entry["provenance"] = provenance
+            if record.files:
+                entry["files"] = record.files
+            if name in changed:
+                entry["changed"] = True
+            entries[name] = entry
+        return entries
+
+    def _read_components(self, entries: Any) -> None:
+        """Fill the record of the components from `tysirai.json`. The oracles are not restored:
+        an evaluation refuses a saved graph that asks for the ground truth."""
+        found = read_components(entries)
+        nodes = self.document.nodes
+        for name in entries:
+            if name not in nodes and not any(n.startswith(f"{name}{SEP}") for n in nodes):
+                raise IntegrityError(f"{META_NAME}: the graph has no nodes of component {name!r}")
+        self.components, self.component_provenance, self.component_records = found
+        for name, value in self.component_weights().items():
+            self.component_records[name].weights = value
+
+    def _save_node_files(self, folder: Path, *, full: bool = False) -> list[str]:
         """Let each node write its files; return their names, each checked as a load does."""
         names: list[str] = []
         written: set[str] = set()
         for node in self.executor.keys:
-            for name in self.executor.node(node).save_files(folder):
+            made = self.executor.node(node)
+            for name in made.save_all_files(folder) if full else made.save_files(folder):
                 check_node_file(folder, name)
                 place = os.path.realpath(folder / name).casefold()  # also through a link
                 if place in written:
@@ -281,6 +401,9 @@ class GraphModel(nn.Module):
             raise RuntimeError(f"{exc}\n{'; '.join(hints)}") from exc
         for name in model.executor.keys:
             model.executor.node(name).load_files(folder)
+        model.saved_files = dict(meta["files"])
+        if "components" in meta:
+            model._read_components(meta["components"])
         model.overrides = dict(overrides or {})
         return model.eval()
 

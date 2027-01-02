@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -104,6 +104,17 @@ def _column(records: Records, key: str) -> list[Any]:
     return [r[key] for r in records]
 
 
+def _scores_and_labels(records: Iterable[dict[str, Any]]) -> tuple[list[Any], list[Any]]:
+    """The scores of each sample and its label, in one pass over the records. The scores are kept
+    as an array: a list of numbers takes four times the memory (#1223)."""
+    scores, labels = [], []
+    for r in records:
+        given = r["prediction"]
+        scores.append(None if given is None else np.asarray(given, dtype=np.float64))
+        labels.append(r["label"])
+    return scores, labels
+
+
 def _text(p: Protocol, e: DatasetEntry, r: Records) -> Any:
     return p.score(e, _column(r, "prediction"), _column(r, "label"))
 
@@ -124,17 +135,17 @@ def _binary(p: Protocol, e: DatasetEntry, r: Records, clusters: Clusters = None)
 
 
 def _multilabel(p: Protocol, e: DatasetEntry, r: Records, clusters: Clusters = None) -> Any:
-    return p.score_multilabel(_column(r, "prediction"), _column(r, "label"), clusters)
+    return p.score_multilabel(*_scores_and_labels(r), clusters)
 
 
 def _multiclass(p: Protocol, e: DatasetEntry, r: Records, clusters: Clusters = None) -> Any:
     if not p.prefix_found:
-        return p.score_multiclass(_column(r, "prediction"), _column(r, "label"), clusters)
+        return p.score_multiclass(*_scores_and_labels(r), clusters)
     kept = np.array([x.get("found", True) for x in r], dtype=bool)
-    rows = [x for x, keep in zip(r, kept, strict=True) if keep]
+    rows = (x for x in r if x.get("found", True))
     if clusters is not None:  # numbered again: the interval counts the clusters that are left
         clusters = np.unique(clusters[kept], return_inverse=True)[1]
-    scores = p.score_multiclass(_column(rows, "prediction"), _column(rows, "label"), clusters)
+    scores = p.score_multiclass(*_scores_and_labels(rows), clusters)
     scores.total, scores.no_face = len(kept), int((~kept).sum())
     return scores
 
@@ -267,8 +278,8 @@ class Grouped:
 
 def groups_problem(protocol: Protocol, layers: Collection[str], data: Any) -> str | None:
     """Why the samples of `data` cannot be split into the groups of the protocol: a layer that
-    the card (its `layers`) or the copy does not have, or a value that names no group. Asked
-    before a model runs."""
+    `layers` (those of the card, and the fields that the protocol makes) or the copy does not
+    have, or a value that names no group. Asked before a model runs."""
     for layer in protocol.group_layers:
         if layer not in layers or layer not in data.column_names:
             return f"the dataset has no layer {layer!r} (groups_by)"
@@ -416,21 +427,22 @@ def score_records(
     records: Records,
     *,
     cluster: Cluster | ClusterList | Literal["card"] | None = "card",
+    interval: bool = True,
 ) -> tuple[Any, str]:
     """The scores of one dataset from its prediction records, and the line of the log. `cluster` is
     the cluster of the dataset card, for the interval; by default the card is read from the
-    catalogs."""
+    catalogs. Without `interval`, the scores alone: no interval and no groups."""
     scorer = SCORERS[protocol.family]
     if cluster == "card":
-        cluster = _card_cluster(entry) if scorer.interval else None
-    scores = _score(protocol, entry, records, cluster)
+        cluster = _card_cluster(entry) if scorer.interval and interval else None
+    scores = _score(protocol, entry, records, cluster, interval)
     if protocol.family == "text":  # the line of the STR runs since 0.1.0, kept as it is
         line = f"word accuracy {100 * scores.word_accuracy:.2f} ({scores.n})"
     else:
         value = scores.get(protocol.primary)
         shown = "none" if value is None else format(value, scorer.digits)
         line = f"{protocol.primary} {shown} ({scorer.counted(scores, records)})"
-    if protocol.groups_by and len(records):
+    if protocol.groups_by and interval and len(records):
         # shortcut: the records of the dataset are in memory while its groups are scored
         kept = list(records)
         found = {
@@ -446,10 +458,13 @@ def _score(
     entry: DatasetEntry,
     records: Records,
     cluster: Cluster | ClusterList | None,
+    interval: bool = True,
 ) -> Any:
     """The scores of some records of a dataset: all of them, or those of a group."""
     scorer = SCORERS[protocol.family]
-    if scorer.interval:
+    if scorer.interval and not interval:  # one cluster of all samples: no family draws from it
+        scores = scorer.score(protocol, entry, records, np.zeros(len(records), dtype=int))
+    elif scorer.interval:
         unit, clusters = _clusters(entry, records, cluster)
         scores = scorer.score(protocol, entry, records, clusters)
         if scores.interval is not None and scores.interval[0] == scores.interval[1]:

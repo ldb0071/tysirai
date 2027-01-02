@@ -14,7 +14,7 @@ import inspect
 import json
 import math
 import typing
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +22,15 @@ import torch
 
 from tysirai.core.model import CONFIG_NAME, META_NAME, GraphModel
 
-__all__ = ["TASKS", "OutsideModelError", "is_outside", "load_outside", "plan", "write_draft"]
+__all__ = [
+    "TASKS",
+    "NeedsClassesError",
+    "OutsideModelError",
+    "is_outside",
+    "load_outside",
+    "plan",
+    "write_draft",
+]
 
 TASKS = ("classification", "features", "generation")
 IMAGES = "preprocessor_config.json"
@@ -30,6 +38,10 @@ IMAGES = "preprocessor_config.json"
 
 class OutsideModelError(ValueError):
     """A model of another library that cannot be loaded, with the reason."""
+
+
+class NeedsClassesError(OutsideModelError):
+    """A zero-shot classification without its classes."""
 
 
 def is_outside(folder: Path) -> bool:
@@ -41,13 +53,18 @@ def is_outside(folder: Path) -> bool:
 
 
 def plan(
-    folder: Path, task: str | None = None, weights: Collection[str] = ()
+    folder: Path,
+    task: str | None = None,
+    weights: Collection[str] = (),
+    *,
+    classes: Sequence[str] | None = None,
+    templates: Sequence[str] | None = None,
 ) -> tuple[str, str, dict[str, Any], dict[str, Any]]:
     """The library, the task, the settings and the node that prepares the images, from the settings
     files and the names of the files with the `weights`. A model that is not supported is an error
     here, before its weights are needed."""
     from tysirai.hosts.outside import PICKLE
-    from tysirai.nodes.library import check_settings
+    from tysirai.nodes.library import check_settings, check_texts
 
     settings = _read(folder / CONFIG_NAME)
     if (folder / "adapter_config.json").exists():  # transformers would fetch its base model
@@ -56,6 +73,20 @@ def plan(
         )
     library = "timm" if "architecture" in settings else "transformers"
     task = _task(library, settings, task)
+    if task == "classification" and _image_text(settings):
+        if classes is None:
+            raise NeedsClassesError(
+                f"a {settings['model_type']} model has no classes of its own: give them, "
+                "tysirai.load(name, task='classification', classes=['cat', 'dog'])"
+            )
+        try:
+            check_texts(classes, ["{}"] if templates is None else templates)
+        except ValueError as exc:
+            raise OutsideModelError(str(exc)) from exc
+    elif classes is not None or templates is not None:
+        raise OutsideModelError(
+            "classes and templates are for task='classification' of a CLIP or SigLIP model"
+        )
     if task == "generation":
         if PICKLE in weights:
             raise OutsideModelError(
@@ -83,14 +114,28 @@ def load_outside(
     *,
     inside: bool = False,
     texts: Mapping[str, str] | None = None,
+    classes: Sequence[str] | None = None,
+    templates: Sequence[str] | None = None,
 ) -> GraphModel:
     """The model in `folder`. `source` is what its network node records about where it comes from;
     with `inside` the weights become weights of the graph. `texts` has the SHA-256 of the settings
-    files, which a vision-language model reads beside its weights."""
-    library, task, settings, images = plan(folder, task, source["files"])
+    files, which a model that reads texts needs beside its weights. `classes` and
+    `templates` are the texts of a zero-shot classification."""
+    from tysirai.hosts.outside import INDEX
+
+    library, task, settings, images = plan(
+        folder, task, source["files"], classes=classes, templates=templates
+    )
     if task == "generation":
         return _generation(folder, source, settings, images, texts or {})
     args: dict[str, Any] = {"library": library, "settings": settings, "source": dict(source)}
+    if _image_text(settings):
+        read = {k: v for k, v in (texts or {}).items() if k not in (IMAGES, INDEX)}
+        args["source"]["files"] = {**read, **source["files"]}
+        if task == "features":
+            return _built("cls.LibraryImageText@1", args, images, folder, inside)
+        args |= {"classes": [*(classes or ())], "templates": [*(templates or ["{}"])]}
+        return _built("cls.LibraryZeroShot@1", args, images, folder, inside)
     if task == "classification":
         return _built("cls.LibraryClassifier@1", args, images, folder, inside)
     for pool in ("pooler",) if library == "timm" else ("pooler", "token"):
@@ -197,19 +242,23 @@ def _built(
     from tysirai.models.safety import UnsafeCheckpointError
     from tysirai.nodes.library import LibraryEncoder, MissingWeightsError
 
+    inputs, reads = {"images": "image"}, {"pixels": "prepare:pixels"}
     outputs = {"features": "model:features"}
-    if kind != "cls.LibraryEncoder@1":
+    if kind == "cls.LibraryImageText@1":
+        inputs["texts"], reads["texts"] = "text", "texts"
+        outputs = {"images": "model:images", "texts": "model:texts"}
+    elif kind != "cls.LibraryEncoder@1":
         outputs = {f"cls:{name}": f"model:{name}" for name in ("logits", "probs", "label")}
     made = GraphModel(
         {
             "schema": "graph/1",
-            "inputs": {"images": "image"},
+            "inputs": inputs,
             "nodes": {
                 "prepare": {"inputs": {"images": "images"}, **images},
                 "model": {
                     "type": kind,
                     "args": {**args, "weights": "inside" if inside else "source"},
-                    "inputs": {"pixels": "prepare:pixels"},
+                    "inputs": reads,
                 },
             },
             "outputs": outputs,
@@ -228,7 +277,8 @@ def _built(
     if isinstance(node, LibraryEncoder) and not node.has_pool():
         raise _Pooler
     with torch.inference_mode():  # one image that is not square, as most are
-        made(images=torch.randint(0, 256, (1, 3, 120, 160), dtype=torch.uint8))
+        image = torch.randint(0, 256, (1, 3, 120, 160), dtype=torch.uint8)
+        made(images=image, **({"texts": ["a", "a b"]} if "texts" in inputs else {}))
     return made
 
 
@@ -280,10 +330,12 @@ def _tasks(library: str, settings: Mapping[str, Any]) -> list[str]:
             f"{kind!r}.{own}"
         )
     config = CONFIG_MAPPING[kind]
+    named = [str(a) for a in settings.get("architectures") or ()]
+    if _image_text(settings):
+        return ["features", "classification"]
     if config in MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING:
         return ["generation"]
     fits = ["features"] if config in MODEL_MAPPING and _encodes(MODEL_MAPPING[config]) else []
-    named = [str(a) for a in settings.get("architectures") or ()]
     if config in MODEL_FOR_IMAGE_CLASSIFICATION_MAPPING and any(
         "ForImageClassification" in name for name in named
     ):
@@ -294,6 +346,17 @@ def _tasks(library: str, settings: Mapping[str, Any]) -> list[str]:
             "one vector of features for an image"
         )
     return fits
+
+
+def _image_text(settings: Mapping[str, Any]) -> bool:
+    """Whether this is a CLIP or SigLIP model with both of its encoders, and not a classifier that
+    was made from one."""
+    from tysirai.nodes.library import IMAGE_TEXT
+
+    named = [str(a) for a in settings.get("architectures") or ()]
+    return settings.get("model_type") in IMAGE_TEXT and not any(
+        "ForImageClassification" in name for name in named
+    )
 
 
 def _encodes(made: Any) -> bool:

@@ -221,6 +221,17 @@ def test_a_model_without_the_detection_outputs(env: dict[str, Any]) -> None:
         )
 
 
+def test_the_boxes_are_scored_on_changed_images(env: dict[str, Any]) -> None:
+    run = evaluate(
+        GraphModel(MODEL), Protocol.parse(PROTOCOL), device="cpu", catalogs=env["catalogs"],
+        store=env["store"], corruptions="corruptions/basic@v1",
+    )  # fmt: skip
+    for name in run.metrics["datasets"]:
+        found = run.metrics["corruptions"]["datasets"][name]
+        assert {len(levels) for levels in found["scores"].values()} == {3}
+        assert found["mean"][run.metrics["corruptions"]["primary"]] is not None
+
+
 def test_an_image_without_a_face(env: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
     """Its false alarm lowers `coco_ap50`; `ap` leaves it out, and the run says so (#964)."""
     monkeypatch.setitem(IMAGES, "b.png", (90, [], []))
