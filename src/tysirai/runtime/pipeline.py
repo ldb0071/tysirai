@@ -580,12 +580,15 @@ def run(
                 # every image port of the source, also those only sinks read
                 types = getattr(source, "types", {})
                 images = {port for port, kind in types.items() if kind == "image"}
-                queues = [runner.edges[k] for k, kind in kinds.items() if kind == "image"]
-                if queues and all(spec.policy not in ("LIFO", "CONSTANT") for spec in queues):
+                small = {k for k, kind in kinds.items() if kind != "image"}
+                links = {k for keys in runner.reads.values() for k in keys} - small
+                lossless = [k for k in links if runner.holds(k)]
+                if not any(k in kinds for k in lossless):  # no camera waits for the graph
+                    lossless = [k for k in lossless if k in runner.edges]
+                elif len(lossless) == len(links):
                     images = set()  # no frame is dropped: the queues bound those that wait
                 # else a frame can still wait in the queues that drop nothing, one after the other
-                small = {k for k, kind in kinds.items() if kind != "image"}
-                limit = KEPT + sum(runner.holds(k) for k in runner.edges if k not in small)
+                limit = KEPT + sum(runner.holds(k) for k in lossless)
                 _streamed(
                     runner, source, graph_inputs, deliver, counts, commands, images, context,
                     stop, limit,

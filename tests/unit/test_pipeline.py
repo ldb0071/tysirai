@@ -7,6 +7,7 @@ import json
 import os
 import threading
 import time
+import weakref
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -745,6 +746,17 @@ class Numbered(SlowValue):
     inputs: ClassVar[dict[str, Port]] = {**SlowValue.inputs, "frames": Tensor("B", dtype="int64")}
 
 
+@register_node("pipetest.Index@1")
+class Index(Node):
+    """The frame index as a feature; reads no image."""
+
+    inputs: ClassVar[dict[str, Port]] = {"frames": Tensor("B", dtype="int64")}
+    outputs: ClassVar[dict[str, Port]] = SlowValue.outputs
+
+    def forward(self, **inputs: Any) -> dict[str, Any]:
+        return {"y": inputs["frames"].float()[:, None]}
+
+
 def slow(edges: dict[str, Any] | None = None, sources: int = 1) -> dict[str, Any]:
     """A source, a slow node and a sink that reads both; `sources`: 2 adds a second camera."""
     cam = {"type": "pipetest.Frames@1", "args": {}}
@@ -805,13 +817,96 @@ def test_a_frame_keeps_its_image_when_only_the_other_camera_drops_frames(
         assert v["image"] is not None and int(v["image"][0, 0, 0, 0]) == int(v["y"][0, 0])
 
 
+@register_source("pipetest.Many@1")
+class Many(Frames):
+    """Like `Frames`, a frame each millisecond; counts the images that are still in memory."""
+
+    alive: ClassVar[list[weakref.ref[torch.Tensor]]] = []
+    most: ClassVar[int] = 0
+
+    def __iter__(self):  # type: ignore[no-untyped-def]
+        Many.alive, Many.most = [], 0
+        for i in range(self.n):
+            image = torch.full((1, 3, 2, 2), i % 256, dtype=torch.uint8)
+            item = {"images": image, "frames": torch.tensor([i])}
+            del image
+            Many.alive = [ref for ref in Many.alive if ref() is not None]
+            Many.alive.append(weakref.ref(item["images"]))
+            Many.most = max(Many.most, len(Many.alive))
+            yield item
+            del item
+            time.sleep(0.001)
+
+
+@register_node("pipetest.AtOnce@1")
+class AtOnce(Node):
+    """The value of each image, at once."""
+
+    inputs: ClassVar[dict[str, Port]] = SlowValue.inputs
+    outputs: ClassVar[dict[str, Port]] = SlowValue.outputs
+
+    def forward(self, **inputs: Any) -> dict[str, Any]:
+        return {"y": inputs["images"].float().mean(dim=(2, 3))}
+
+
+@register_node("pipetest.Later@1")
+class Later(Node):
+    """Its input, after `delay` seconds."""
+
+    inputs: ClassVar[dict[str, Port]] = {"x": Tensor("B", "D")}
+    outputs: ClassVar[dict[str, Port]] = SlowValue.outputs
+
+    def __init__(self, delay: float = 0.0) -> None:
+        super().__init__()
+        self.delay = delay
+
+    def forward(self, **inputs: Any) -> dict[str, Any]:
+        time.sleep(self.delay)
+        return {"y": inputs["x"]}
+
+
+def test_images_are_freed_when_a_link_inside_the_graph_drops_frames(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The camera never waits: the link before the slow node drops what comes too early."""
+    monkeypatch.setattr(pipeline, "KEPT", 12)
+    Collect.seen.clear()
+    d = slow({"cam:images": {"max": 5}, "fast:y": {"policy": "LIFO", "max": 1}})
+    d["nodes"] |= {
+        "cam": {"type": "pipetest.Many@1", "args": {"n": 300}},
+        "fast": {"type": "pipetest.AtOnce@1", "inputs": {"images": "cam:images"}},
+        "value": {"type": "pipetest.Later@1", "args": {"delay": 0.5}, "inputs": {"x": "fast:y"}},
+    }
+    counts = pipeline.run(d, stream=True, device="cpu")
+    assert counts["skipped"] > 200
+    assert Many.most < 60
+
+
+def test_a_frame_keeps_its_image_in_a_long_row_of_nodes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The links without a setting hold frames too, before the slow node at the end."""
+    monkeypatch.setattr(pipeline, "KEPT", 12)
+    Collect.seen.clear()
+    d = slow({"cam:images": {"max": 5}, "left:images": {"policy": "LIFO", "max": 1}}, 2)
+    d["nodes"]["cam"] = d["nodes"]["left"] = {"type": "pipetest.Many@1", "args": {"n": 120}}
+    d["nodes"]["step0"] = {"type": "pipetest.AtOnce@1", "inputs": {"images": "cam:images"}}
+    for i in range(1, 9):
+        d["nodes"][f"step{i}"] = {"type": "pipetest.Later@1", "inputs": {"x": f"step{i - 1}:y"}}
+    last = {"type": "pipetest.Later@1", "args": {"delay": 0.02}, "inputs": {"x": "step8:y"}}
+    d["nodes"]["value"] = last
+    d["nodes"]["other"] = {"type": "pipetest.AtOnce@1", "inputs": {"images": "left:images"}}
+    pipeline.run(d, stream=True, device="cpu")
+    assert len(Collect.seen) > 1
+    for v in Collect.seen:
+        assert v["image"] is not None and int(v["image"][0, 0, 0, 0]) == int(v["y"][0, 0])
+
+
 @pytest.mark.parametrize(
     ("edges", "more"),
     [
         ({}, 0),  # LIFO
         ({"value:y": {"max": 100}}, 100),
         ({"cam:images": {"max": 200}, "value:y": {"max": 100}}, 300),
-        ({"cam:images": {"policy": "BATCH", "max": 10}}, 30),
+        ({"cam:images": {"policy": "BATCH", "max": 10}}, 38),  # and 8 of `value:y`
         ({"cam:frames": {"max": 500}}, 0),  # no image
     ],
 )
@@ -826,6 +921,16 @@ def test_the_queues_that_drop_nothing_count_for_the_images_that_wait(
     d["nodes"]["value"] = {"type": "pipetest.Numbered@1", "inputs": reads}
     pipeline.run(d, stream=True, device="cpu")
     assert seen == [pipeline.KEPT + more]
+
+
+def test_images_that_only_a_sink_reads_are_freed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The queue of the frame index holds 4096 items: it does not bound the images."""
+    seen: list[Any] = []
+    monkeypatch.setattr(pipeline, "_streamed", lambda *args: seen.append((args[6], args[9])))
+    d = slow()
+    d["nodes"]["value"] = {"type": "pipetest.Index@1", "inputs": {"frames": "cam:frames"}}
+    pipeline.run(d, stream=True, device="cpu")
+    assert seen == [({"images"}, pipeline.KEPT)]
 
 
 def test_an_image_input_without_settings_keeps_the_newest_frame() -> None:
