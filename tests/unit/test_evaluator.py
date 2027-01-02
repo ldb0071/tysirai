@@ -19,6 +19,7 @@ from packaging.version import Version
 from torch import nn
 from typer.testing import CliRunner
 
+import tysirai
 from tysirai.catalog import benchmarks
 from tysirai.catalog.cards import DatasetCard
 from tysirai.catalog.names import Names
@@ -31,6 +32,7 @@ from tysirai.core.types import Port, Tensor, Text
 from tysirai.eval import evaluator
 from tysirai.eval.evaluator import EvaluationError, evaluate, model_identity
 from tysirai.eval.protocol import Protocol, ProtocolError
+from tysirai.hosts.base import HostError
 from tysirai.hosts.integrity import sha256_file
 from tysirai.models.cards import TrainingData
 from tysirai.runs.store import RunError, RunStore, check_run, merge_runs
@@ -1573,6 +1575,263 @@ def test_a_trained_folder_is_checked_by_its_training_record(env: dict[str, Any])
     trained_on("a")  # the whole scored split
     with pytest.raises(EvaluationError, match="split a is the training data of the model"):
         run(env, store=RunStore(env["tmp"] / "s3"))
+
+
+def test_a_published_model_is_checked_by_the_record_of_its_repository(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1181: `training.json` beside the versions, as `scripts/training_cards.py` writes it."""
+    note: dict[str, Any] = {}
+    asked: list[str] = []
+    failure: list[Exception] = []
+    stores: list[Path] = []
+
+    class Host:
+        name = "hub"
+
+        def read_note(self, repo: str, rel: str) -> bytes | None:
+            asked.append(f"{repo}/{rel}")
+            if failure:
+                raise failure[0]
+            return json.dumps(note).encode() if note else None
+
+    monkeypatch.setattr("tysirai.hosts.resolver.open_hosts", lambda: [Host()])
+    model = env["model"]
+    model.loaded_from = "lab/Toy@v2"
+    model.provenance = {"name": "lab/Toy@v2", "host": "hub", "revision": "r", "files": {}}
+    model.card = model_card("lab/Web@v1")
+
+    def leaks() -> dict[str, Any]:
+        model.training_record = None  # a model loaded again, and no stored run
+        stores.append(env["tmp"] / f"s{len(stores)}")
+        return run(env, store=RunStore(stores[-1])).record["leak_check"]
+
+    def checked(train: str, val: str | None = None, **changed: Any) -> dict[str, Any]:
+        def split(name: str) -> list[dict[str, Any]]:
+            return [{"dataset": "lab/Toy-STR@v1", "split": name, "ids": None}]
+
+        data = {"train": split(train), "val": split(val) if val else []}
+        recipe = {"recipe": "probe/1", "data": data, "select": "accuracy"} | changed
+        note.update(schema="training-record/1", model="lab/Toy", version="v2", recipe=recipe)
+        return leaks()
+
+    plain = leaks()  # no record: as the card says
+    assert plain["A"]["status"] == "unknown" and asked == ["lab/Toy/training.json"]
+    assert checked("train") == plain  # the card names the data of the encoder
+    found = checked("train", val="a")
+    assert found["A"]["status"] == "selected" and found["B"] == plain["B"]
+    assert "selected on split a" in found["A"]["reasons"][0]
+    training = {"recipe": "recipe/1", "select": None}
+    assert checked("train", val="a", **training) == plain  # it chose nothing
+    del note["recipe"]["select"]  # the record has the recipe as it is in its file
+    model.card = None
+    assert leaks()["A"] == {"status": "checked"}  # `init` is scratch by default
+    note["recipe"]["recipe"] = "probe/1"  # `select` has a default: `C` was chosen on split a
+    assert leaks()["A"]["status"] == "selected"
+    model.card = SimpleNamespace(lineage=SimpleNamespace(training_data=[]))
+    said: list[str] = []
+    local = PermissionError(13, "Permission denied", "/home/someone/.cache/note")
+    for error, why in ((HostError("the host is busy"), "host is busy"), (local, "PermissionError")):
+        failure[:] = [error]
+        model.training_record = None
+        made = run(env, store=RunStore(env["tmp"] / f"f{len(asked)}"), progress=said.append)
+        found = made.record["leak_check"]["A"]
+        assert found["status"] == "unknown" and why in found["reasons"][0]
+        assert sum(why in line for line in said) == 2  # one line per dataset
+        assert "someone" not in json.dumps(made.record)  # no local path in a published run
+    failure.clear()
+    model.card = model_card("lab/Web@v1")
+    with pytest.raises(EvaluationError, match="split a is the training data of the model"):
+        checked("a")
+    note["version"] = "v1"  # the record of another version
+    assert leaks() == plain
+    note.update(version="v2", recipe={})
+    assert "not complete" in leaks()["A"]["reasons"][0]
+    training = {"recipe": {"data": {"train": [{"dataset": "lab/Toy-STR@v1", "split": "a"}]}}}
+    note.update(model="LAB/toy", **training)  # the Hub ignores the case of a name
+    with pytest.raises(EvaluationError, match="split a is the training data of the model"):
+        leaks()
+
+    folder = env["tmp"] / "copy"  # a local copy of the repository, with its card and the record
+    folder.mkdir()
+    (folder / "training.json").write_text(json.dumps(note), encoding="utf-8")
+    model.loaded_from = "file://" + folder.as_posix()
+    used = model.card.lineage
+    model.card = SimpleNamespace(name="lab/Toy", version="v2", lineage=used)
+    with pytest.raises(EvaluationError, match="split a is the training data of the model"):
+        leaks()
+    model.card = SimpleNamespace(name="lab/Toy", version="v1", lineage=used)
+    assert leaks() == plain
+    for damaged in ("{", '{"data": [{}]}'):
+        (folder / "training.json").write_text(damaged, encoding="utf-8")
+        found = leaks()["A"]
+        assert found["status"] == "unknown" and "training.json of the model" in found["reasons"][0]
+
+
+@register_node("evaltest.Keeps@1")
+class Keeps(Node):
+    """Gives the labels as they are, and keeps a tensor that is saved but is no parameter."""
+
+    inputs: ClassVar[dict[str, Port]] = {"labels": Text("B", semantic="text")}
+    outputs: ClassVar[dict[str, Port]] = {"labels": Text("B", semantic="text")}
+
+    def __init__(self, persistent: bool) -> None:
+        super().__init__()
+        self.register_buffer("kept", torch.ones(1), persistent=persistent)
+
+    def forward(self, **inputs: Any) -> dict[str, Any]:
+        return {"labels": inputs["labels"]}
+
+
+def test_the_weights_of_a_stack_outside_its_components_are_not_known(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1181: a saved tensor and the weights that a node fetches are weights too. A component
+    that was changed before it was put into the stack stays a changed one."""
+    from tysirai.core.compose import compose
+    from tysirai.eval.evaluator import _leak_check, resolve_sources
+
+    folder = GraphModel(GRAPH).save_pretrained(env["tmp"] / "reader")
+    (folder / "training.json").write_text('{"data": []}', encoding="utf-8")
+
+    def stack(source: str, persistent: bool = False) -> dict[str, Any]:
+        read = {"type": "graph", "source": source, "inputs": {"images": "images"}}
+        keep = {
+            "type": "evaltest.Keeps@1",
+            "args": {"persistent": persistent},
+            "inputs": {"labels": "read:text:labels"},
+        }
+        nodes = {"read": read, "keep": keep}
+        return {**GRAPH, "nodes": nodes, "outputs": {"text:labels": "keep:labels"}}
+
+    srcs = resolve_sources(env["protocol"], Registry(), env["catalogs"])[0][1]
+
+    def leaks(model: Any) -> dict[str, Any]:
+        return _leak_check(model, srcs, Names())
+
+    source = "file://" + folder.as_posix()
+    none = {"status": "unknown", "reasons": ["the model has no card"]}
+    assert leaks(tysirai.build(stack(source))) == {"status": "checked"}
+    assert leaks(tysirai.build(stack(source, persistent=True))) == none
+    with monkeypatch.context() as patch:
+        patch.setattr(Keeps, "fetches", True)
+        assert leaks(tysirai.build(stack(source))) == none
+
+    inner = tysirai.build(stack(source))
+    with torch.no_grad():
+        inner.executor.node("read__reader").shift.add_(0.01)
+    (why,) = leaks(compose(stack("lab/Inner@v1"), lambda _: inner))["reasons"]
+    assert why.startswith("component read.read: its weights were changed")
+    assert inner.component_records["read"].changed is False  # the model given is as it was
+
+
+def test_the_components_of_a_stack_are_checked(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1181: by their own records, each with the name of the component."""
+    folder = GraphModel(GRAPH).save_pretrained(env["tmp"] / "reader")
+
+    def trained(split: str, chosen: list[str]) -> None:
+        def splits(names: list[str]) -> list[dict[str, Any]]:
+            return [{"dataset": "lab/Toy-STR@v1", "split": n, "ids": None} for n in names]
+
+        record = {"init": "scratch", "data": splits([split]), "selected_on": splits(chosen)}
+        (folder / "training.json").write_text(json.dumps(record), encoding="utf-8")
+
+    def stack(source: str, nodes: dict[str, Any] | None = None) -> dict[str, Any]:
+        read = {"type": "graph", "source": source, "inputs": {"images": "images"}}
+        out = {"text:labels": "read:text:labels"}
+        return {**GRAPH, "nodes": {"read": read, **(nodes or {})}, "outputs": out}
+
+    def leaks(model: Any) -> dict[str, Any]:
+        store = RunStore(env["tmp"] / f"s{len(list(env['tmp'].glob('s*')))}")
+        env["model"] = model
+        return run(env, store=store).record["leak_check"]
+
+    source = "file://" + folder.as_posix()
+    outer = tysirai.build(stack(source)).save_pretrained(env["tmp"] / "outer")
+    nested = "file://" + outer.as_posix()
+    trained("train", [])
+    assert leaks(tysirai.build(stack(source))) == {n: {"status": "checked"} for n in "AB"}
+    trained("train", ["a"])
+    found = leaks(tysirai.build(stack(source)))
+    why = "component read: the model was selected on split a, which is scored here"
+    assert found == {"A": {"status": "selected", "reasons": [why]}, "B": {"status": "checked"}}
+    trained("a", [])
+    with pytest.raises(EvaluationError, match="component read: A: split a is the training data"):
+        leaks(tysirai.build(stack(source)))
+    (folder / "training.json").unlink()
+    found = leaks(tysirai.build(stack(source)))
+    assert found["A"]["reasons"] == ["component read: the model has no card"]
+
+    # saved: the record of a local component is not in the file, that of a published one is read
+    kept = "it was a local model when the stack was saved; its training data is not kept"
+    assert leaks(tysirai.load(nested))["A"]["reasons"] == [f"component read: {kept}"]
+    found = leaks(tysirai.build(stack(nested)))
+    assert found["A"]["reasons"] == [f"component read.read: {kept}"]
+    model = tysirai.load(nested)
+    model.card = SimpleNamespace(lineage=SimpleNamespace(training_data=[]))
+    assert leaks(model)["A"] == {"status": "checked"}  # the card speaks for the whole stack
+    model = tysirai.load(nested)
+    model.component_records["read"].changed = True
+    assert "weights were changed" in leaks(model)["A"]["reasons"][1]
+    trained("train", [])
+    model = tysirai.build(stack(source))  # trained further in memory: nothing was written
+    with torch.no_grad():
+        model.executor.node("read__reader").shift.add_(0.01)
+    (why,) = leaks(model)["A"]["reasons"]
+    assert why.startswith("component read: its weights were changed")
+
+    def published() -> Any:
+        model = tysirai.load(nested)
+        given = {"name": "lab/Toy@v2", "host": "hub", "revision": "r", "files": {}}
+        model.component_provenance["read"] = given
+        return model
+
+    note = {"data": {"train": [{"dataset": "lab/Toy-STR@v1", "split": "a"}]}}
+    record = {"schema": "training-record/1", "model": "lab/Toy", "version": "v2", "recipe": note}
+    host = SimpleNamespace(
+        name="hub", read_file=lambda resolved, rel: resolved.files[rel],
+        read_note=lambda *_: json.dumps(record).encode(),
+    )  # fmt: skip
+    files: dict[str, bytes] = {}
+    version = SimpleNamespace(repo="lab/Toy", version="v2", files=files)
+    monkeypatch.setattr("tysirai.hosts.resolver.open_hosts", lambda: [host])
+    monkeypatch.setattr("tysirai.api.resolve_ref", lambda *_: (host, version))
+    card = model_card("lab/Web@v1")
+    card.backends, card.backend = None, lambda _: "torch"  # its files are at the root
+    monkeypatch.setattr("tysirai.api.read_card", lambda *_: card)
+    with pytest.raises(EvaluationError, match="component read: A: split a is the training data"):
+        leaks(published())
+    record["version"] = "v1"  # of another version: only the card is left
+    found = leaks(published())["A"]["reasons"]
+    assert len(found) == 1 and found[0].startswith("component read: trained on lab/Web@v1")
+
+    own = {"data": [{"dataset": "lab/Toy-STR@v1", "split": "a", "ids": None}]}
+    files["training.json"] = json.dumps(own).encode()  # in the version, as `tysirai train` writes
+    with pytest.raises(EvaluationError, match="component read: A: split a is the training data"):
+        leaks(published())
+    del files["training.json"]
+    files["tysirai.json"] = (outer / "tysirai.json").read_bytes()  # it is a stack too
+    model = tysirai.build(stack(nested)).save_pretrained(env["tmp"] / "deep")
+
+    def deep() -> Any:
+        given = {"name": "lab/Toy@v2", "host": "hub", "revision": "r", "files": {}}
+        made = tysirai.load("file://" + model.as_posix())
+        made.component_provenance["read"] = given
+        return made
+
+    assert leaks(deep())["A"]["reasons"] == found  # its card names the training data of the whole
+    monkeypatch.setattr("tysirai.api.read_card", lambda *_: None)
+    assert f"component read.read: {kept}" in leaks(deep())["A"]["reasons"]
+    files.clear()
+
+    def busy(*_: Any) -> Any:
+        raise HostError("the host is busy")
+
+    monkeypatch.setattr("tysirai.api.resolve_ref", busy)
+    (why,) = leaks(published())["A"]["reasons"]
+    assert why.startswith("component read: ") and "the host is busy" in why
 
 
 @register_node("evaltest.CutReader@1")

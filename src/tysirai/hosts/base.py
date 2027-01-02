@@ -49,6 +49,8 @@ class Resolved:
     """Revision of the host (for example a git commit), kept as extra information."""
     files: dict[str, str] = field(default_factory=dict)
     """SHA-256 of every file, when the host records them."""
+    kind: str | None = None
+    """Kind of the host, when it comes from a package (`tysirai.hosts.kinds`)."""
 
 
 @runtime_checkable
@@ -88,6 +90,13 @@ class NoteReader(Protocol):
     def read_note(self, repo: str, rel: str) -> bytes | None:
         """The content of the file `rel` beside the latest version of `repo`, None if absent."""
         ...
+
+
+def unread_note(exc: Exception) -> dict[str, str]:
+    """What the leak check says when a host cannot be asked for the training record. The run is
+    published: the text of an `OSError` may have a local path, with the user name."""
+    why = str(exc).partition("\n")[0] if isinstance(exc, HostError) else type(exc).__name__
+    return {"unread": f"the record of its training could not be read from the host ({why})"}
 
 
 @dataclass(frozen=True)

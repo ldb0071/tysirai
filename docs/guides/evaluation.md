@@ -126,6 +126,24 @@ the `val` splits of a probe), `leak_check` is `selected`: the score is not a tes
 board shows the overlap of such a run as unknown. A record written by v0.1.7 or earlier does not
 name these splits.
 
+A published model is checked in the same way by the `training.json` of its repository, in addition
+to its card: the file of the loaded version, or the record beside the versions
+([training](training.md)) when it is of the loaded version. What the training started from is then
+taken from the card. Without such a record, and offline for a record beside the versions, only the
+card is used. When the host cannot be reached, the evaluation goes on and `leak_check` is
+`unknown` with this reason. The record beside the versions does not have the units of arrays.
+
+The components of a stack are checked in the same way, each by its own card and record, and a
+message starts with the name of the component (`component det: ...`). Four points:
+
+1. A stack without a card is `checked` when each component is, and all its weights are in them.
+2. When the card of the stack names its training data, what is not known of a component is not
+   listed. A component that was trained on the test samples is refused all the same.
+3. A saved stack does not have the records of its components. Those of a published component are
+   read from its host; a component from a local folder is `unknown`.
+4. An oracle has no training data, so it is not checked. The units of arrays are not compared for
+   a component.
+
 For a model trained on numeric arrays, `training.json` also has `arrays`: the unit and the missing
 value of the training data, or the unit of each field of a lidar scan, and the sensor when the model
 converts scans to range images. A test set with another unit, missing value or sensor is refused
@@ -190,7 +208,11 @@ the Python and library versions, the operating system, the processor and the GPU
 extras (`transformers`, `opencv-python-headless`, `scikit-learn`, ...), and `packages` the
 version of every installed package that TysirAI depends on, directly or not (`numpy`,
 `safetensors`, ...). A package that TysirAI does not depend on, a package of your own for
-example, is not named. Neither field is part of the run id.
+example, is not named. `weights_from_folders` is there only when a file of weights came from a
+folder of the setting `weights` ([Datasets](data.md), Section 3): it has the repository, the
+commit and the path in the repository, never the folder. It names every such file that the
+process has read, so a run of a second model in the same process also names those of the first.
+None of these fields is part of the run id.
 
 Complexity is measured once per model and kept in `<store>/.complexity/`: parameters, bytes of
 the weights, and the FLOPs of one forward pass on the first sample of the protocol, kept per

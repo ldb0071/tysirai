@@ -77,6 +77,70 @@ def test_load_by_name_matches_a_local_load(
     assert partial.provenance is not None and "weights" not in partial.provenance
 
 
+def test_the_training_record_of_a_version_is_read(store: FilesystemHost, saved: Path) -> None:
+    assert load("tysirai/toy@v1", hosts=[store]).training_record == {}  # this host has none
+    (saved / "training.json").write_text('{"data": []}', encoding="utf-8")
+    store.publish(saved, "tysirai/toy", "v2")
+    read = load("tysirai/toy@v2", hosts=[store]).training_record
+    assert read == {"data": [], "selected_on": []}
+    note = {"schema": "training-record/1", "model": "tysirai/toy", "version": "v2"}
+    (saved / "training.json").write_text(json.dumps(note), encoding="utf-8")
+    store.publish(saved, "tysirai/toy", "v3")
+    assert load("tysirai/toy@v3", hosts=[store]).training_record == {}  # asked at the host
+    (saved / "training.json").write_text("{", encoding="utf-8")
+    store.publish(saved, "tysirai/toy", "v4")  # damaged: the model is loaded without it
+    damaged = load("tysirai/toy@v4", hosts=[store]).training_record
+    assert damaged == {"unread": "the training.json of the model is not valid"}
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        {"data": [{}]},
+        {"data": [{"dataset": "lab/Toy@v1"}]},
+        {"data": [{"dataset": None, "split": "a"}]},
+        {"data": [{"dataset": "lab/Toy@v1", "split": 1}]},
+        {"data": [{"dataset": "lab/Toy@v1", "split": "a", "ids": ["1"]}]},
+        {"data": [{"dataset": "lab/Toy@v1", "split": "a?part=none"}]},
+        {"data": None},
+        {"data": {}},
+        {"data": ""},
+        {"data": [], "selected_on": {}},
+        {"data": [], "selected_on": [{}]},
+        {"data": [], "arrays": {"depth": 1}},
+        {"data": [], "arrays": {"depth": {"sensor": 1}}},
+        {"data": [], "arrays": [1]},
+    ],
+)
+def test_a_field_that_the_evaluator_reads_is_checked(part: dict[str, object]) -> None:
+    from tysirai.hosts.exporters.huggingface import read_training
+
+    assert read_training(json.dumps(part).encode(), None) is None  # of no known version
+
+    found = read_training(json.dumps(part).encode(), None, own=True)
+    assert found is not None and list(found) == ["unread"]
+    if "arrays" not in part:
+        data = {"train": part["data"], "val": part.get("selected_on", [])}
+        note = {"schema": "training-record/1", "model": "a", "version": "v1"}
+        recipe = {"recipe": "recipe/1", "select": {"metric": "mae"}, "data": data}
+        found = read_training(json.dumps({**note, "recipe": recipe}).encode(), ("a", "v1"))
+        assert found is not None and list(found) == ["unread"]
+
+
+def test_the_record_beside_the_versions_is_read_from_the_given_host(
+    store: FilesystemHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1181: the evaluator could not ask a host that is not in the configuration."""
+    data = {"train": [{"dataset": "lab/Toy@v1", "split": "train"}]}
+    note = {"schema": "training-record/1", "model": "tysirai/toy", "version": "v1"}
+    note["recipe"] = {"recipe": "recipe/1", "data": data}
+    read = lambda self, repo, rel: json.dumps(note).encode()  # noqa: E731
+    monkeypatch.setattr(FilesystemHost, "read_note", read, raising=False)
+    record = load("tysirai/toy@v1", hosts=[store]).training_record
+    assert record is not None and record["init"] == "scratch"
+    assert record["data"] == [{"dataset": "lab/Toy@v1", "split": "train", "ids": None}]
+
+
 def test_package_level_functions() -> None:
     assert tysirai.load is load and tysirai.fetch is fetch
     with pytest.raises(AttributeError):
@@ -165,6 +229,9 @@ def test_hf_address(
         model = load("hf://lab/toy")
     assert model.loaded_from == "hf://lab/toy@v1"
     assert (tmp_path / "cache" / "addresses" / "hf" / "lab" / "toy" / "v1").is_dir()
+    other = FilesystemHost("lab", str(tmp_path / "other"), cache=tmp_path / "c3")
+    # not one of these hosts: the evaluator asks the Hub for its training record (#1181)
+    assert load("hf://lab/toy@v1", hosts=[other]).training_record is None
 
 
 @pytest.fixture

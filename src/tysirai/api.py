@@ -42,9 +42,9 @@ from tysirai.core.model import CONFIG_NAME, META_NAME, WEIGHTS_NAME, GraphModel,
 from tysirai.core.schema import GraphDocument, load_yaml
 from tysirai.hosts import resolver
 from tysirai.hosts.base import FileReader, NotFoundError, Outside, Resolved, Store
-from tysirai.hosts.config import cache_dir, check_publisher
+from tysirai.hosts.config import cache_dir
 from tysirai.hosts.integrity import sha256_file
-from tysirai.hosts.names import COMMIT, LATEST, Ref, RefError, check_version, parse_ref
+from tysirai.hosts.names import COMMIT, Ref, RefError, parse_ref
 from tysirai.hosts.outside import OutsideError, fetch_outside, settings_files, weight_files
 from tysirai.models.cards import (
     BACKENDS,
@@ -145,9 +145,23 @@ def load(
         text = (folder / prefix / "generation.json").read_text(encoding="utf-8")
         model.generation = json.loads(text)
     if resolved is not None:
+        if (beside := folder / "training.json").is_file():
+            from tysirai.hosts.exporters.huggingface import read_training_file
+
+            of = (resolved.repo, resolved.version)  # None for the record of another version
+            model.training_record = read_training_file(beside, of)
+        if hosts is not None and model.training_record is None:
+            # only now: the evaluator can ask the configured hosts later, and not these
+            from tysirai.hosts.exporters.huggingface import read_training_note
+
+            store = next((s for s in hosts if s.name == resolved.host), None)
+            if store is not None:  # None for an `hf://` name, which the evaluator can ask
+                note = read_training_note(store, resolved.repo, resolved.version)
+                model.training_record = note or {}
         model.provenance = {
             "name": pinned,
             "host": resolved.host,
+            **({"host_kind": resolved.kind} if resolved.kind else {}),
             "revision": resolved.revision,
             "files": dict(resolved.files),
         }
@@ -202,6 +216,8 @@ def find_outside(
         read = [*settings_files(about), *weight_files(about, folder)]
         digests = {rel: sha256_file(folder / rel) for rel in read}
         return OutsideModel(folder, replace(about, sha256=digests), f"file://{folder}")
+    if ref.kind == "package":
+        return None  # such a host serves versions of TysirAI models only
     commit = ref.version if COMMIT.fullmatch(ref.version or "") else None
     if ref.version is not None and commit is None:
         return None
@@ -308,11 +324,17 @@ def read_config(store: FileReader, resolved: Resolved, backend: str | None = Non
     nested = any(f.startswith(f"{BACKENDS}/") for f in resolved.files)
     if CONFIG_NAME in resolved.files and not nested and backend in (None, "torch"):
         return store.read_file(resolved, CONFIG_NAME)
-    card = None
-    if CARD_NAME in resolved.files:
-        text = store.read_file(resolved, CARD_NAME).decode("utf-8")
-        card = ModelCard.parse(load_yaml(text, CARD_NAME, strict=False), resolved.repo)
-    return store.read_file(resolved, build_prefix(card, backend) + CONFIG_NAME)
+    return store.read_file(
+        resolved, build_prefix(read_card(store, resolved), backend) + CONFIG_NAME
+    )
+
+
+def read_card(store: FileReader, resolved: Resolved) -> ModelCard | None:
+    """The card of a published version, if it has one, read without its weights."""
+    if CARD_NAME not in resolved.files:
+        return None
+    text = store.read_file(resolved, CARD_NAME).decode("utf-8")
+    return ModelCard.parse(load_yaml(text, CARD_NAME, strict=False), resolved.repo)
 
 
 def _published_weights(model: GraphModel, files: Mapping[str, str]) -> str:
@@ -489,23 +511,8 @@ def check_model_files(
 def resolve_ref(ref: Ref, hosts: Sequence[Store] | None = None) -> tuple[Store, Resolved]:
     """The store and version of a hosted reference: an explicit `hf://` address has its own
     host, a logical name is looked up in the configured hosts."""
-    store: Store
-    if ref.kind == "hf":
-        from tysirai.hosts.huggingface import HuggingFaceHost
-
-        if ref.version is not None and ref.version != LATEST:
-            try:
-                check_version(ref.version)
-            except RefError:
-                raise RefError(
-                    f"{ref}: only version tags ('v1', 'v2', ...) of repositories published "
-                    "by TysirAI can be loaded, not other revisions"
-                ) from None
-        assert ref.org is not None
-        check_publisher(ref.org, str(ref))
-        # Explicit addresses have their own cache, apart from the configured hosts.
-        cache = cache_dir() / "addresses" / "hf"
-        store = HuggingFaceHost(f"hf://{ref.org}", ref.org, cache=cache)
+    if ref.kind in ("hf", "package"):
+        store = resolver.address_host(ref, hosts)
         return store, store.resolve(ref.repo, ref.version)
     stores = list(hosts) if hosts is not None else resolver.open_hosts()
     return resolver.resolve(ref.repo, ref.version, stores)
