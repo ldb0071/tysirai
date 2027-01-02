@@ -84,6 +84,24 @@ function cellNode(cell, header, name) {
   return td;
 }
 
+const still = () => globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+
+/** Where each row of a table is, by its text. */
+function placesOf(container) {
+  const rows = [...container.querySelectorAll("tbody tr")];
+  return new Map(rows.map((tr) => [tr.textContent, tr.getBoundingClientRect().top]));
+}
+
+/** Slide the rows of a sorted table from their earlier places, so the eye can follow a model. */
+function slideFrom(before, container) {
+  container.dataset.sorted = "1";  // the bars are not drawn from zero again
+  if (still()) return;
+  for (const tr of container.querySelectorAll("tbody tr")) {
+    const by = before.get(tr.textContent) - tr.getBoundingClientRect().top;
+    if (by) tr.animate([{ transform: `translateY(${by}px)` }, { transform: "none" }], { duration: 350, easing: "ease-out" });
+  }
+}
+
 /** A table with headers that sort it when clicked (numbers high to low, text A to Z). */
 function drawTable(container, data) {
   const rows = [...data.rows];
@@ -125,7 +143,9 @@ function drawTable(container, data) {
     button.addEventListener("click", () => {
       const same = state.sort && state.sort.container === container.id && state.sort.header === h;
       state.sort = { container: container.id, header: h, reverse: same ? !state.sort.reverse : false };
+      const before = placesOf(container);
       drawTable(container, data);
+      slideFrom(before, container);
       for (const b of container.querySelectorAll("button.sort")) {
         if (b.textContent === h) b.focus();  // keep the focus on the header just used
       }
@@ -146,7 +166,7 @@ function drawTable(container, data) {
   const ties = data.ties && (!active || active === "Rank" || active === data.ties)
     ? data.headers.indexOf(data.ties) : -1;
   rows.forEach((r, n) => {
-    const tr = body.appendChild(el("tr"));
+    const tr = body.appendChild(el("tr", { style: `--row: ${Math.min(n, 20)}` }));
     if (ties >= 0) {
       if (r[ties].value === 1) tr.setAttribute("class", "leaders");
       else if (n && r[ties].text !== rows[n - 1][ties].text) tr.setAttribute("class", "next-group");
@@ -173,8 +193,10 @@ function factsNode(facts) {
 }
 
 /** The card of a model (B.modelCards): what its row of the table has, without a wide table. */
-function modelCard(card) {
-  const node = el("article", { class: `model-card ${typeClass(card.type)}${card.leads ? " leads" : ""}` });
+function modelCard(card, n) {
+  const node = el("article", {
+    class: `model-card ${typeClass(card.type)}${card.leads ? " leads" : ""}`, style: `--row: ${Math.min(n, 20)}`,
+  });
   node.appendChild(el("span", { class: "card-rank" }, card.rank.value === undefined ? card.rank.text : `#${card.rank.text}`));
   const name = node.appendChild(el("h3"));
   name.appendChild(el("a", { href: card.name.href, target: "_blank", rel: "noopener" }, card.name.text));
@@ -200,7 +222,7 @@ function drawLeaderboard() {
   const data = B.table(state.board, shown(), state.every);
   drawTable($("board-table"), data);
   const cards = B.modelCards(state.board, state.rows, shown(), state.every);
-  $("board-cards").replaceChildren(...cards.map((card) => modelCard(card)));
+  $("board-cards").replaceChildren(...cards.map(modelCard));
   $("board-table").hidden = state.view === "cards";
   $("board-cards").hidden = state.view !== "cards";
   // the note of a mark (dagger, double dagger) is shown when a row has the mark
@@ -507,8 +529,14 @@ function clearBoard() {
   drawSamples();  // hides the views of the earlier board
 }
 
+/** Whether results are on their way: an empty table then shows that it is loading. */
+function busy(on) {
+  $("board-table").setAttribute("aria-busy", String(on));
+}
+
 async function load(edition, request = ++state.request, note = "") {
   $("status").textContent = "Loading...";
+  busy(true);
   try {
     const { sha } = await fetchOk(B.revisionUrl(edition), (r) => r.json());
     if (!latest(request)) return;
@@ -521,10 +549,13 @@ async function load(edition, request = ++state.request, note = "") {
     if (!latest(request)) return;
     Object.assign(state, { edition, board, rows: B.parseJsonl(results), space: B.space(), samples });
     $("status").textContent = note;
+    busy(false);
+    delete $("board-table").dataset.sorted;
     drawAll();
     remember();
   } catch (error) {
     if (!latest(request)) return;
+    busy(false);
     if (state.space === B.space()) {
       $("edition").value = state.edition;
       $("status").textContent = `${edition} could not be loaded (${error.message}); showing ${state.edition}.`;
@@ -544,6 +575,7 @@ async function loadEditions() {
   let note = "";
   $("edition").disabled = true;
   $("status").textContent = "Loading...";
+  busy(true);
   try {
     const refs = await fetchOk(B.refsUrl(), (r) => r.json());
     names = B.editions((refs.tags || []).map((t) => t.name));

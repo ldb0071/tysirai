@@ -146,6 +146,7 @@ const sort = (name) => table().children[0].children[0].children
   assert.strictEqual(els["board-cards"].children.length, 4);
   view("table");
   assert.deepStrictEqual([els["board-table"].hidden, els["board-cards"].hidden], [false, true]);
+  assert.strictEqual(els["board-table"]["aria-busy"], "false");  // the results are in
   const [svg] = els.plot.children.filter((c) => c.tag === "svg");
   const names = svg.children.filter((c) => /^label/.test(c.class));
   assert.strictEqual(svg.children.filter((c) => /^dot /.test(c.class)).length, 4);
