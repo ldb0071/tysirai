@@ -462,6 +462,30 @@ compile: [backbone]                 # graph nodes that torch.compile compiles; d
 Measure before you use it. Compiling is meant for a long training on a GPU; on a busy CPU, compiling a ResNet-18 took
 about two minutes at the first step and the next steps were not faster.
 
+### 1.15 Less memory in the backward pass
+
+```yaml
+recompute: [backbone]               # graph nodes whose activations are not kept; default: none
+```
+
+1. **What it does.** A training keeps the activations of the forward pass for the backward pass. For a node in
+   this list they are computed again when the backward pass needs them: less memory, and more time.
+2. **Per block.** For a model of `timm` or `transformers` the switch of the library is used, which works block by
+   block. Another node is computed again as one piece. That helps when the graph has several large nodes, and hardly
+   when one node is nearly the whole model.
+3. **The result is the same.** A dropout draws the same numbers, and the statistics of a batch normalization are
+   updated once per step. So a run can be resumed with another list, and the saved model does not depend on it.
+   `train.json` has the list (`recompute`).
+4. **With other fields.** It works on several GPUs (DDP), with `adapter`, `ema` and `compile`, also on the same node. A node in
+   `freeze`, a name that is not in the graph, a node that no output reads, and FSDP2 are refused.
+
+Measured on one NVIDIA L4, with random images of 224 x 224 and without mixed precision (PyTorch 2.14.1, timm 1.0.32):
+
+| Model | Batch | Peak memory without | Peak memory with | Time of a step without | Time of a step with |
+|---|---|---|---|---|---|
+| ResNet-50 | 64 | 5.29 GB | 2.22 GB | 295 ms | 391 ms |
+| ViT-Base | 32 | 3.97 GB | 1.04 GB | 395 ms | 496 ms |
+
 ## 2. Output folder
 
 | File | Content |
