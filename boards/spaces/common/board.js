@@ -312,22 +312,26 @@ function ciCell(row) {
   return { text: `${low.toFixed(2)} to ${high.toFixed(2)}`, value: low };
 }
 
-/** The bar of a score: where the score (`at`) and the ends of its interval are, from 0 to 1. The
- * bar starts at zero, so its length is the score; it is full at 100%, or, for a value without a
- * percent such as an error in years, at the highest value of the rows. */
-function barOf(row, rows) {
+/** The bar of a score: where the score (`at`) and the ends of its interval are, from 0 to 1.
+ * A full bar is the best end of an interval on the whole board (`all`), so a board where the best
+ * model scores 55% still shows the differences. The bar starts at zero; where lower is better (an
+ * error in years), its length is the best value divided by the value, so longer is better too. */
+function barOf(row, all) {
   if (row.primary === null || row.primary === undefined) return undefined;
+  const lower = space().lowerIsBetter;
   const ends = (r) => (Array.isArray(r.ci) ? [...r.ci, r.primary] : [r.primary]);
-  const top = space().percent === false ? Math.max(...rows.flatMap(ends)) : 1;
-  const part = (v) => Math.min(1, Math.max(0, v / (top || 1)));
-  const [low, high] = Array.isArray(row.ci) ? row.ci : [row.primary, row.primary];
-  return { low: part(low), high: part(high), at: part(row.primary) };
+  const values = all.filter((r) => r.primary !== null && r.primary !== undefined).flatMap(ends);
+  const best = lower ? Math.min(...values) : Math.max(...values);
+  const part = (v) => Math.min(1, Math.max(0, (lower ? best / v : v / best) || 0));
+  const [least, most] = Array.isArray(row.ci) ? row.ci : [row.primary, row.primary];
+  const [low, high] = lower ? [part(most), part(least)] : [part(least), part(most)];
+  return { low, high, at: part(row.primary) };
 }
 
 /** The leaderboard: headers and rows of cells ({text, href?, value?}); fractions in percent.
  * Boards with statistics (board-results/2) add the rank group and the interval of the average.
  * `score` names the column that ranks the board, `ties` the one of the groups (null: none). */
-function table(board, rows, everyDataset) {
+function table(board, rows, everyDataset, all = rows) {
   const groups = groupOrder(rows);
   const datasets = everyDataset ? datasetOrder(board, rows) : [];
   const ci = ciHeader(board, rows);
@@ -352,7 +356,7 @@ function table(board, rows, everyDataset) {
       rankCell(r),
       ...(ci ? [{ text: group === null ? "" : String(group), value: group ?? undefined }] : []),
       modelCell(r),
-      { ...num(asShown(r.primary)), bar: barOf(r, rows) },
+      { ...num(asShown(r.primary)), bar: barOf(r, all) },
       ...(ci ? [ciCell(r)] : []),
       ...(typed ? [{ text: typeTitle(typeOf(r)), type: typeOf(r) }] : []),
       ...(sized ? [inputCell(r)] : []),
@@ -392,7 +396,7 @@ const CARD_MORE = ["Input", "Paper", "License", "Training data", "Counted answer
  * interval, how far it is from the first row of the board `all`, then the other values (`facts`)
  * and the details (`more`) as [title, cell]; an empty value is left out. */
 function modelCards(board, all, rows, everyDataset) {
-  const { headers, rows: cells, score } = table(board, rows, everyDataset);
+  const { headers, rows: cells, score } = table(board, rows, everyDataset, all);
   const ci = ciHeader(board, rows);
   return cells.map((own, i) => {
     const row = rows[i];
@@ -612,7 +616,8 @@ function summary(board, rows, edition) {
   const groups = ciHeader(board, rows)
     ? " Rows in one group do not differ significantly from the first row of the group (paired bootstrap): "
       + "a line separates the groups, and the first one is in blue. "
-      + "The light end of a bar is the interval of the score."
+      + "A full bar is the best score of the board, and its light end is the interval."
+      + (space().lowerIsBetter ? " A lower value gives a longer bar." : "")
     : "";
   return (
     `${rows.length} models on ${protocolRefs(board).join(", ")}, ranked by ` +

@@ -29,18 +29,26 @@ const t = B.table(board, three, false);
 const first = ["Rank", "Group", "Model", "Accuracy", "95% CI", "Type"];
 assert.deepStrictEqual(t.headers.slice(0, 6), first);
 assert.deepStrictEqual([t.ties, t.score], ["Group", "Accuracy"]);
-// the bar of a score starts at 0 and ends at 100%, so its length is the score
+// the bar of a score starts at 0; a full bar is the best end of an interval on the board
 const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} is not ${b}`);
 const bars = t.rows.map((r) => r[3].bar);
 assert.deepStrictEqual(bars[0], { low: 0.8, high: 1, at: 0.9 });
 assert.deepStrictEqual(bars[2], { low: 0.5, high: 0.5, at: 0.5 });  // no interval
 assert.deepStrictEqual(t.rows[0][4], { text: "80.00 to 100.00", value: 80 });
-// an error in years has no 100%: the longest bar is the highest value of the board
-globalThis.SPACE.percent = false;
+// a best score of 60% fills the bar too
+const weak = [row(1, 0.5, [0.4, 0.6]), row(2, 0.3, [0.2, 0.36])];
+const [top, under] = B.table(board, weak, false).rows.map((r) => r[3].bar);
+assert.strictEqual(top.high, 1);
+near(top.at, 0.5 / 0.6);
+near(under.at, 0.5);
+// a filter does not change the scale: it is the one of the whole board
+assert.deepStrictEqual(B.table(board, [weak[1]], false, weak).rows[0][3].bar, under);
+// for an error in years the smallest is the best, so its bar is the longest
 globalThis.SPACE.lowerIsBetter = true;
-const years = B.table(board, [row(1, 4, [3, 5]), row(2, 8, [6, 10])], false);
-assert.deepStrictEqual(years.rows.map((r) => r[3].bar.at), [0.4, 0.8]);
-delete globalThis.SPACE.percent;
+const [young, old] = B.table(board, [row(1, 4, [3, 5]), row(2, 8, [6, 10])], false)
+  .rows.map((r) => r[3].bar);
+assert.deepStrictEqual(young, { low: 0.6, high: 1, at: 0.75 });
+assert.deepStrictEqual([old.low, old.at, old.high], [0.3, 0.375, 0.5]);
 delete globalThis.SPACE.lowerIsBetter;
 const plain = B.table({ averaged: ["X"] }, [{ ...row(1, 0.9), rank_group: undefined }], false);
 assert.strictEqual(plain.ties, null);  // a board without statistics has no groups

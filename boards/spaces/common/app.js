@@ -219,7 +219,7 @@ function modelCard(card, n) {
 function drawLeaderboard() {
   if (!state.board) return;  // no board loaded: the controls change nothing
   $("caption").textContent = B.summary(state.board, shown(), state.edition);
-  const data = B.table(state.board, shown(), state.every);
+  const data = B.table(state.board, shown(), state.every, state.rows);
   drawTable($("board-table"), data);
   const cards = B.modelCards(state.board, state.rows, shown(), state.every);
   $("board-cards").replaceChildren(...cards.map(modelCard));
