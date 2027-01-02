@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import shutil
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -445,6 +447,20 @@ def test_the_command_line(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     assert result.exit_code == 0, result.output
     assert (tmp_path / "run" / "model" / "config.json").is_file()
     assert callable(tysirai.train)  # tysirai.train(recipe, out) is the same function
+    test = [
+        "train",
+        str(path),
+        "--out",
+        str(tmp_path / "test"),
+        "--device",
+        "cpu",
+        "--overfit",
+        "1",
+    ]
+    result = CliRunner().invoke(app, [*test, "--stop-after", "3"])  # #1101
+    assert result.exit_code == 0 and "in 3 steps" in result.output, result.output
+    assert not (tmp_path / "test" / "model").exists()
+    assert CliRunner().invoke(app, [*test, "--check"]).exit_code == 2
 
 
 @register_node("traintest.Classes@1")
@@ -711,6 +727,181 @@ def test_a_nan_loss_names_the_node_and_the_rows(tmp_path: Path) -> None:
     assert message.startswith("step 1: the loss is nan") and "node 'cols' (traintest." in message
     rows = message.split("its rows: ")[1].split(", ")
     assert len(rows) == 4 and all(0 <= int(r) < 16 for r in rows)  # the batch, by row number
+
+
+@pytest.fixture
+def compiled(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """`Module.compile` with a backend that runs the graphs as they are and counts the calls: no
+    C++ compiler is needed."""
+    made: list[int] = []
+
+    def backend(graph: Any, examples: Any) -> Any:
+        def run(*args: Any) -> Any:
+            made.append(1)
+            return graph(*args)
+
+        return run
+
+    real = torch.nn.Module.compile
+    monkeypatch.setattr(torch.nn.Module, "compile", lambda self, **_: real(self, backend=backend))
+    return made
+
+
+def test_a_compiled_run_goes_on_without_it_and_the_other_way_round(
+    tmp_path: Path, compiled: list[int]
+) -> None:
+    """#1100: the names and the values of the weights are those of a run without `compile`."""
+    fields = {"steps": 12, "checkpoint_every": 100, "ema": {"decay": 0.9}}
+    plain = _recipe(tmp_path, **fields)
+    fast = _recipe(tmp_path, **fields, compile=["cols"])
+    want = GraphModel.from_pretrained(train(plain, tmp_path / "whole", data=_data(), device="cpu"))
+    assert not compiled
+    for name, first, then in (("a", fast, plain), ("b", plain, fast)):
+        out = tmp_path / name
+        train(first, out, data=_data(), device="cpu", stop_after=5)
+        before = len(compiled)
+        folder = train(then, out, data=_data(), device="cpu", resume=True)
+        assert (len(compiled) > before) == (then is fast)
+        assert _losses(out) == pytest.approx(_losses(tmp_path / "whole"), rel=1e-5)
+        got = GraphModel.from_pretrained(folder).state_dict()
+        assert list(got) == list(want.state_dict())
+        for key, value in want.state_dict().items():
+            torch.testing.assert_close(got[key], value, rtol=1e-4, atol=1e-5)
+        record = json.loads((out / "train.json").read_text(encoding="utf-8"))
+        assert record.get("compile") == (["cols"] if then is fast else None)
+        assert record["environment"]["libraries"]["torch"] == torch.__version__
+
+
+@pytest.mark.skipif(
+    shutil.which("cl" if os.name == "nt" else "g++") is None, reason="needs a C++ compiler"
+)
+def test_the_real_compiler_gives_the_same_model(tmp_path: Path) -> None:
+    """The dropout of the node too: the default of the compiler draws other random numbers."""
+    models = []
+    for name, nodes in (("plain", []), ("compiled", ["cols"])):
+        recipe = _recipe(tmp_path, steps=12, checkpoint_every=100, compile=nodes)
+        models.append(train(recipe, tmp_path / name, data=_data(), device="cpu"))
+    assert _losses(tmp_path / "compiled") == pytest.approx(_losses(tmp_path / "plain"), rel=1e-5)
+    plain, compiled = (GraphModel.from_pretrained(m).state_dict() for m in models)
+    for key, value in plain.items():
+        torch.testing.assert_close(compiled[key], value, rtol=1e-4, atol=1e-5)
+
+
+def test_a_node_that_cannot_be_compiled_is_named(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(TrainingError, match=r"compile: the graph has no node \['none'\]"):
+        train(_recipe(tmp_path, compile=["none"]), tmp_path / "a", data=_data(), device="cpu")
+    spare = {**GRAPH, "nodes": {**GRAPH["nodes"], "spare": GRAPH["nodes"]["cols"]}}
+    (tmp_path / "spare.json").write_text(json.dumps(spare), encoding="utf-8")
+    unread = _recipe(tmp_path, model=str(tmp_path / "spare.json"), compile=["cols", "spare"])
+    with pytest.raises(TrainingError, match=r"no output reads the nodes \['spare'\]"):
+        train(unread, tmp_path / "d", data=_data(), device="cpu")
+
+    def broken(graph: Any, examples: Any) -> Any:
+        raise RuntimeError("no compiler")
+
+    real = torch.nn.Module.compile
+    monkeypatch.setattr(torch.nn.Module, "compile", lambda self, **_: real(self, backend=broken))
+    recipe = _recipe(tmp_path, compile=["cols"], ema={"decay": 0.9})
+    with pytest.raises(RuntimeError, match=r"(?s)node 'cols' .* failed: .*no compiler"):
+        train(recipe, tmp_path / "b", data=_data(), device="cpu")
+    # a test of the recipe does not compile
+    train(recipe, tmp_path / "c", data=_data(), device="cpu", overfit=1, stop_after=2)
+
+
+@register_node("traintest.NanGrad@1")
+class NanGrad(Columns):
+    """Columns whose backward pass gives a NaN while the loss is finite: 0 times infinity."""
+
+    def forward(self, **inputs: Any) -> dict[str, Any]:
+        logits = super().forward(**inputs)["logits"]
+        return {"logits": logits + (logits * 0).sqrt() * 0}
+
+
+def _written(out: Path) -> set[str]:
+    return {p.name for p in out.iterdir()}
+
+
+@pytest.mark.parametrize("batches", [1, 2])
+def test_overfit_tells_right_targets_from_wrong_ones(tmp_path: Path, batches: int) -> None:
+    """#1101: wrong targets are those that the images do not decide: the same image has several."""
+    recipe = _recipe(tmp_path, seeds=[3, 4], schedule={"name": "cosine", "warmup_steps": 5000})
+    rows, found = _data(), {}
+    wrong = datasets.Dataset.from_dict(
+        {"image": [rows[0]["image"]] * 16, "text": rows["text"]}
+    ).cast_column("image", datasets.Image())
+    for name, data in (("right", rows), ("wrong", wrong)):
+        said: list[str] = []
+        out = tmp_path / name
+        assert (
+            train(recipe, out, data=data, device="cpu", overfit=batches, progress=said.append)
+            == out
+        )
+        found[name] = json.loads((out / "test.json").read_text(encoding="utf-8"))
+        assert found[name]["done"] and found[name]["steps"] == len(_losses(out)) == 200
+        assert any("did not learn" in line for line in said) == (name == "wrong")
+        assert not _written(out) & {"model", "checkpoints", "train.json", "val.jsonl"}
+    assert found["right"]["loss"]["last"] < 0.25 * found["right"]["loss"]["first"]
+    for one in (recipe, _recipe(tmp_path)):  # with several seeds and with one
+        with pytest.raises(TrainingError, match="holds a test of a recipe"):
+            train(one, tmp_path / "right", data=rows, device="cpu", resume=True)
+
+
+def test_overfit_reads_the_rows_of_the_first_batches(tmp_path: Path) -> None:
+    from tysirai.train.trainer import _first_batches
+
+    rows = datasets.Dataset.from_dict({"text": ["a"] * 60 + ["b"] * 4, "n": list(range(64))})
+    recipe = _recipe(tmp_path, batch_size=32)
+    order = torch.randperm(64, generator=torch.Generator().manual_seed(0))
+    assert _first_batches(rows, recipe, 1, False)["n"] == order[:32].tolist()
+    assert _first_batches(rows, recipe, 1, True)["text"].count("b") > 8  # data.sample: balanced
+    with pytest.raises(TrainingError, match="3 batches need 96 rows, there are 64"):
+        _first_batches(rows, recipe, 3, False)
+
+
+def test_detect_anomaly_names_the_operation(tmp_path: Path) -> None:
+    graph = json.loads(json.dumps(GRAPH))
+    graph["nodes"]["cols"]["type"] = "traintest.NanGrad@1"
+    recipe = _recipe(tmp_path)
+    (tmp_path / "graph.json").write_text(json.dumps(graph), encoding="utf-8")
+    with (
+        pytest.warns(UserWarning, match="SqrtBackward0"),
+        pytest.raises(TrainingError, match=r"step 1: the backward pass of SqrtBackward0"),
+    ):
+        train(recipe, tmp_path / "nan", data=_data(), device="cpu", detect_anomaly=True)
+    test = json.loads((tmp_path / "nan" / "test.json").read_text(encoding="utf-8"))
+    assert test == {"overfit": None, "detect_anomaly": True, "done": False}
+    assert not torch.is_anomaly_enabled()
+
+    graph["nodes"]["cols"]["type"] = "traintest.NanColumns@1"  # of the forward pass: as in a run
+    (tmp_path / "graph.json").write_text(json.dumps(graph), encoding="utf-8")
+    with pytest.raises(TrainingError, match="node 'cols'"), pytest.warns(UserWarning):
+        train(recipe, tmp_path / "forward", data=_data(), device="cpu", detect_anomaly=True)
+
+    (tmp_path / "graph.json").write_text(json.dumps(GRAPH), encoding="utf-8")
+    plain = train(recipe, tmp_path / "plain", data=_data(), device="cpu", stop_after=4)
+    out = train(
+        recipe, tmp_path / "ok", data=_data(), device="cpu", stop_after=4, detect_anomaly=True
+    )
+    assert _losses(out) == _losses(plain)  # the training of the recipe
+    assert "model" not in _written(out) and "checkpoints" not in _written(out)
+
+
+@pytest.mark.parametrize(
+    ("given", "error"),
+    [
+        ({"overfit": 0}, "1 or more"),
+        ({"overfit": 1, "resume": True}, "no resume or track"),
+        ({"detect_anomaly": True, "track": "mlflow"}, "no resume or track"),
+        ({"overfit": 5}, "5 batches need 20 rows, there are 16"),
+    ],
+)
+def test_a_test_that_cannot_run_is_refused(
+    tmp_path: Path, given: dict[str, Any], error: str
+) -> None:
+    with pytest.raises(TrainingError, match=error):
+        train(_recipe(tmp_path), tmp_path / "run", data=_data(), device="cpu", **given)
 
 
 def test_a_checkpoint_in_the_middle_that_is_held_does_not_stop_the_run(

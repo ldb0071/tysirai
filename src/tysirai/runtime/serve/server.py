@@ -7,11 +7,13 @@ graph format) gathers the items of several requests, runs the node once, and spl
 back per request, so a GPU node runs batches across clients.
 
 1. Placement: `runtime.placement` of the graph, with `place` on top, as `tysirai run` does.
+   Without one, the model goes to `device`, and the inputs of each request to the device of
+   the model.
 2. Limits: at most `max_pending` requests are in the server (queued, running, or cancelled
    but still queued); `submit` waits for a free place up to `wait` seconds, then raises
    `Busy`. A `timeout` bounds the whole request, the wait for a place included: a request
    that has not started when it expires fails with `TimeoutError` and is not run; a result
-   that comes later is dropped and the request fails the same way.
+   or an error that comes later is dropped and the request fails the same way.
 3. Every request gets its own answer: `LIFO` links, which drop items, and `CONSTANT` links,
    which give the value of one request to the next ones, are refused. Result tensors are
    copied per request, so a result shares no memory with another request's.
@@ -19,14 +21,14 @@ back per request, so a GPU node runs batches across clients.
    read it (a tensor, or a list of tensors where the graph accepts ragged items; its number
    of dimensions, its fixed sizes and its dtype; text as a list of strings; a chat as a list
    of conversations, each a list of messages with a `role`) and refuses a malformed request
-   with `ValueError`, before it enters the stream. A node error fails the requests in the
-   stream at that time, each with its own `ExecutionError` that names no other request (the
-   error itself goes to the log of this module); the server waits for the threads of that
-   stream to stop, then starts a new stream for the next requests. The items of a failed
-   batch are not retried one by one: a retry would run a stateful node twice on the same
-   items, and the node threads of the stream have stopped by then. A result that cannot be
-   copied fails its request only. If the server thread stops on another error, the server
-   closes and fails every request left.
+   with `ValueError`, before it enters the stream; so are inputs with different batch sizes
+   that one node reads row by row. A node error fails its request only, with an
+   `ExecutionError`: the nodes after it skip the request, and the others go on. When a batch
+   fails, its requests run again one by one, and only those that fail alone get an error; the
+   nodes of a batch are rowwise, so they keep no state that a second run would change. A
+   result that cannot be copied fails its request only. An error of the stream itself fails
+   the requests in it, and the server starts a new stream for the next ones. If the server
+   thread stops on another error, the server closes and fails every request left.
 5. The graph runs in inference mode and the model is put in evaluation mode (`eval`): a
    server computes no gradients, dropout is off and batch normalization uses its running
    statistics, so the answer to one request does not depend on the others in its batch.
@@ -66,7 +68,7 @@ from typing import Any
 
 import torch
 
-from tysirai.core.executor import ExecutionError
+from tysirai.core.executor import ExecutionError, _moved
 from tysirai.core.schema.runtime import EdgeSpec
 from tysirai.core.types import ELLIPSIS, Chat, Port, Tensor, Text
 from tysirai.runtime.stream import StreamExecutor
@@ -193,6 +195,11 @@ class Server:
             model.executor.place({k: as_device(v) for k, v in placement.items()}, default=device)
         elif device is not None:
             model.to(device)
+        held = {t.device for t in (*model.parameters(), *model.buffers())}
+        self.device = device or (held.pop() if len(held) == 1 else None)
+        """Where the inputs go; None: they stay where they are."""
+        if model.executor.devices:  # each placed node moves its own inputs
+            self.device = None
         model.eval()  # dropout and batch normalization would mix the requests of a batch
         self.names = set(model.document.inputs)
         graph, built = model.graph, set(model.executor.order)
@@ -206,6 +213,17 @@ class Server:
                 if node in built:
                     cls = graph.nodes[node].cls
                     self.ports[name].append((cls.inputs[port], port in cls.ragged))
+        self.alike: dict[str, list[str]] = {}
+        """Node to the graph inputs that it reads row by row: they have one batch size."""
+        for node in model.executor.order:
+            bound = graph.nodes[node]
+            rows = {
+                ref for port, ref in bound.inputs.items()
+                if ref in self.names and port not in bound.cls.item_inputs
+                and getattr(bound.cls.inputs[port], "dims", ())[:1] == ("B",)
+            }  # fmt: skip
+            if len(rows) > 1 and bound.cls.kind != "merge":  # a merge reads parents and children
+                self.alike[node] = sorted(rows)
         self._queue: queue.Queue[Any] = queue.Queue()
         self._places = threading.BoundedSemaphore(max_pending)  # requests not answered yet
         self.max_pending = max_pending
@@ -235,6 +253,10 @@ class Server:
         for name, value in inputs.items():
             for port, ragged in self.ports[name]:
                 _check_input(name, port, ragged, value)
+        for node, names in self.alike.items():
+            sizes = {name: len(inputs[name]) for name in names}
+            if len(set(sizes.values())) > 1:
+                raise ValueError(f"inputs: node {node!r} reads different batch sizes: {sizes}")
         # lists are copied, so a list changed after `submit` is not the one checked, and a
         # tuple of strings becomes a list, the only sequence a `BATCH` link merges; tensors
         # are not copied (memory): see item 9
@@ -270,8 +292,11 @@ class Server:
     def _settle(
         self, request: _Request, result: Any = None, error: BaseException | None = None
     ) -> None:
-        """Free the place of a request, then answer it (unless its client cancelled it). The
-        place is freed first, so the callbacks of the future can submit again."""
+        """Free the place of a request, then answer it (unless its client cancelled it); after
+        its timeout the answer is always a `TimeoutError`. The place is freed first, so the
+        callbacks of the future can submit again."""
+        if request.late() and not isinstance(error, TimeoutError):
+            error = TimeoutError("the request timed out")
         if request.held:
             request.held = False
             self._places.release()
@@ -335,23 +360,27 @@ class Server:
         while not stopped[0]:
             started = self._started = {}  # by `seq`, the number of the item in the stream
             done = self._done = threading.Event()  # set: the source takes no more requests
-            items = self.stream.run_indexed(self._requests(started, stopped, done))
+
+            def failed(seq: int, exc: Exception, started: dict[int, _Request] = started) -> None:
+                log.error("a request failed: %s", exc)
+                message = f"a node failed while this request was in the stream: {exc}"
+                # a new error: `exc` holds the values of the nodes in its traceback
+                self._settle(started.pop(seq), error=ExecutionError(message))
+
+            items = self.stream.run_indexed(self._requests(started, stopped, done), failed=failed)
             try:
                 for seq, outputs in items:
                     request = started[seq]
-                    late = TimeoutError("the request timed out")
-                    if request.late():
-                        self._settle(request, error=late)
+                    if request.late():  # its result is not copied
+                        self._settle(request)
                     else:
                         try:
                             result = _owned(outputs)
                         except Exception as exc:  # out of memory: this request fails, not the rest
                             error = RuntimeError(f"the result could not be copied ({exc})")
                             self._settle(request, error=error)
-                        else:  # the copy may have taken the rest of its time
-                            self._settle(
-                                request, error=late if request.late() else None, result=result
-                            )
+                        else:
+                            self._settle(request, result)
                     del started[seq]
             except ExecutionError as exc:  # fail this stream's requests; serve the next ones
                 done.set()
@@ -395,5 +424,16 @@ class Server:
             if request.late():
                 self._settle(request, error=TimeoutError("the request timed out in the queue"))
                 continue
+            try:  # without room on the device, only this request fails
+                inputs = request.inputs if self.device is None else _moved(
+                    request.inputs, self.device
+                )  # fmt: skip
+            except Exception as exc:
+                error = RuntimeError(f"the inputs could not be moved to {self.device} ({exc})")
+                self._settle(request, error=error)
+                continue
+            if request.late():  # the move took the rest of its time
+                self._settle(request)
+                continue
             started[next(numbers)] = request
-            yield request.inputs
+            yield inputs

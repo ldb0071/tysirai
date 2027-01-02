@@ -9,6 +9,8 @@ tysirai export tysirai/CRNN-STR@v1 --to layers --blocks   # and blocks.safetenso
 
 The network is the part of the graph that [the export](../guides/export.md) takes: the nodes before it (resizing, normalization) and after it (decoding to text) stay in Python, and `python` names them.
 
+A new version of a model on the Hub has its list in `backends/torch/`, made by `scripts/model_builds.py`. When the list cannot be made, the version is published without it, and the model card says why (`layers` of the PyTorch build). Versions published before are not changed: make their list with the command.
+
 ## 1. The check
 
 The network is built again from the file and the weights alone, and takes the place of the nodes of the model on its fidelity set. Labels and text must be equal. The largest difference that passes for a floating-point output is `atol + rtol * |expected|`, with 1e-4 for both, or the tolerance of the card when it is larger; `--atol` and `--rtol` change it. `check` in the file has these values and the largest difference that was found. When an output differs, or PyTorch cannot export the network, nothing is written and the command gives the reason.
@@ -159,7 +161,7 @@ The weights of `lstm` and `gru` (`params`) are, for each layer and direction: th
 
 ## 6. What it does not have
 
-1. A network whose steps depend on the image, such as the decoder of PARSeq, is refused by PyTorch. The command gives the reason.
+1. A network whose steps depend on the image, such as the decoders of MAERec, DAN and CLIP4STR, is refused. The command gives the reason.
 2. A model that runs outside PyTorch, and a node that prepares its images itself inside the network (`age.ImageClassifier@1`, `age.MiVOLO@1`), are refused.
 3. A weight of another repository that is changed at loading in a way that the node does not describe is refused with its name.
 4. The VLMs, and a translation to another framework.

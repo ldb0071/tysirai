@@ -112,6 +112,7 @@
    "--allow-withdrawn",
    "--batch-size",
    "--check",
+   "--corruptions",
    "--datasets",
    "--device",
    "--json",
@@ -436,7 +437,8 @@
    "*datasets",
    "*overrides",
    "*shard",
-   "*samples"
+   "*samples",
+   "*corruptions"
   ],
   "fetch": [
    "name",
@@ -519,7 +521,8 @@
    "*trust_code",
    "*datasets",
    "*overrides",
-   "*allow_withdrawn"
+   "*allow_withdrawn",
+   "*corruptions"
   ],
   "check_training": [
    "recipe",
@@ -617,6 +620,7 @@
    "*shard",
    "*allow_withdrawn",
    "*samples",
+   "*corruptions",
    "*progress"
   ],
   "evaluate_checkpoints": [

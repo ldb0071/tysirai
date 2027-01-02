@@ -83,6 +83,8 @@ from tysirai.catalog.source import (
 )
 from tysirai.catalog.tiers import CatalogError, Found, find_card
 from tysirai.core.schema import load_yaml
+from tysirai.eval.corruptions import LEVELS, may_move
+from tysirai.eval.corruptions import SET as CORRUPTION_SET
 from tysirai.eval.metrics.card import MetricCard, card_for, in_family
 from tysirai.eval.metrics.classification import BinaryScores
 from tysirai.eval.metrics.detection import DetectionScores
@@ -155,7 +157,7 @@ def pack_card(family: str, name: str) -> MetricCard | None:
 ADDED_FIELDS = (
     "target_std", "prefix", "clip", "age_groups", "classes", "detection", "verification",
     "binary", "multilabel", "vqa", "multiclass", "by_layers",
-    "generation", "folds", "sensitive_inputs", "groups_by", "min_group",
+    "generation", "folds", "sensitive_inputs", "groups_by", "min_group", "corruptions",
 )  # fmt: skip
 """Fields added after `protocol/1` (tysirai 0.0.5); a new field joins this list, so that the
 identity of a protocol that does not use it does not change (`Protocol.identity`)."""
@@ -425,6 +427,28 @@ class Generation(_Strict):
     """Without it, the values of the samples themselves are compared."""
 
 
+class Corruptions(_Strict):
+    """Changed copies of the test images that are scored next to the images as they are
+    (`tysirai.eval.corruptions`)."""
+
+    set: Annotated[str, Field(pattern=f"^{CORRUPTION_SET}$")]
+    """A set of changes with its version, for example `corruptions/basic@v1`."""
+    levels: list[Annotated[int, Field(ge=1, le=LEVELS)]] = Field(default=[1, 3, 5], min_length=1)
+
+    @model_validator(mode="after")
+    def _increase(self) -> Corruptions:
+        if self.levels != sorted(set(self.levels)):
+            raise ValueError("levels: the levels must increase")
+        return self
+
+
+_CORRUPTIBLE = (
+    "text", "number", "binary", "multilabel", "multiclass", "detection", "segmentation",
+)  # fmt: skip
+"""The families whose test images can be changed. shortcut: not `vqa`, which also reads questions;
+add it when somebody needs it."""
+
+
 class Trials(_Strict):
     """The trials file of one dataset: a CSV with the header `left,right,label` (and optional
     columns), one trial per row, `label` 1 for a positive trial and 0 for a negative one."""
@@ -559,6 +583,9 @@ class Protocol(_Strict):
     min_group: int = Field(default=100, ge=1)
     """A group with fewer samples is reported, and left out of the worst group, the gap and the
     mean: its score is mostly chance."""
+    corruptions: Corruptions | None = None
+    """The scores on changed images, next to the usual ones; the primary metric and the ranking
+    are those of the images as they are."""
     groups: dict[str, Group] = Field(min_length=1)
     datasets: list[DatasetEntry] = Field(min_length=1)
     notes: list[Line] = Field(default_factory=list)
@@ -603,6 +630,8 @@ class Protocol(_Strict):
             problems.append("detection: detection metrics need `detection`, no prefix and no clip")
         elif kinds == {False} and self.detection is not None:
             problems.append("detection: only for the detection metrics (ap, coco_ap)")
+        if self.corruptions is not None and self.family not in _CORRUPTIBLE:
+            problems.append(f"corruptions: not for a {self.family} protocol")
         if self.text and self.prefix is not None:
             problems.append("prefix: text protocols do not run a prefix yet")
         if self.text and (self.clip or self.age_groups or self.target_std):
@@ -926,8 +955,20 @@ class Protocol(_Strict):
         return data
 
     def check_datasets(self, catalogs: list[Path] | None = None) -> list[str]:
-        """Problems of the datasets against their cards: card, split, target and inputs."""
+        """Problems of the datasets against their cards: card, split, target and inputs. A set of
+        changes that is not installed, or that may move the boxes or masks, is one too."""
         problems = []
+        if self.corruptions is not None:
+            name = self.corruptions.set
+            try:
+                if may_move(name) and self.family in ("detection", "segmentation"):
+                    problems.append(
+                        f"corruptions: {name} may move the content of an image, and the labels of "
+                        f"a {self.family} protocol do not follow; a set that never does is "
+                        "registered with moves=False"
+                    )
+            except LookupError as exc:
+                problems.append(f"corruptions: {exc.args[0]}")
         for entry in self.datasets:
             try:
                 card = find_card(entry.dataset, catalogs).card
@@ -958,6 +999,14 @@ class Protocol(_Strict):
             missing = sorted(self.media - set(card.samples.media) - others)
             if missing:
                 problems.append(f"{entry.name}: {card.name} has no media {missing}")
+            if self.corruptions is not None:
+                kinds = {m: card.samples.media.get(m, "image") for m in sorted(self.media - others)}
+                problems.extend(
+                    f"{entry.name}: corruptions: {m} of {card.name} is {kind!r}, and only images "
+                    "are changed"
+                    for m, kind in kinds.items()
+                    if kind != "image"
+                )
             for name, media in self.inputs.items():
                 what = self._unread(card.samples.media.get(media), entry.fields.get(media))
                 if what is not None:
@@ -1170,6 +1219,22 @@ class Protocol(_Strict):
         kept = [d for d in self.datasets if d.name in set(names)]
         groups = {k: g for k, g in self.groups.items() if any(d.group == k for d in kept)}
         return self.model_copy(update={"datasets": kept, "groups": groups})
+
+    def corrupted(self, name: str) -> Protocol:
+        """The protocol with the changes of the set `name` at the default levels; a protocol that
+        names this set keeps its own levels. Its identity differs from that of the protocol, so
+        its runs are never taken for runs of the protocol."""
+        if self.corruptions is not None and self.corruptions.set == name:
+            return self
+        if self.family not in _CORRUPTIBLE:
+            raise ProtocolError([f"corruptions: not for a {self.family} protocol"], self.ref)
+        try:
+            given = Corruptions(set=name)
+        except ValidationError:
+            raise ProtocolError(
+                [f"corruptions: {name!r} is not a set, for example corruptions/basic@v1"], self.ref
+            ) from None
+        return self.model_copy(update={"corruptions": given})
 
     def averages(
         self,
@@ -1467,8 +1532,18 @@ def protocol_of(source: ProtocolSource) -> Protocol:
 _ENTRY_FIELDS = {
     "title", "task", "status", "old_names", "data", "inputs", "target", "target_std", "prediction",
     "preprocessing", "clip", "classes", "detection", "metrics", "primary", "score", "notes",
-    "allow_sensitive",
+    "allow_sensitive", "groups_by", "min_group",
 }  # fmt: skip
+
+
+def entry_groups(entry: Mapping[str, Any]) -> list[str]:
+    """The layers in `groups_by` of an entry, whose form is not checked yet."""
+    named = entry.get("groups_by")
+    found: list[Any] = []
+    for group in named if isinstance(named, list) else []:
+        layers = group.get("layer") if isinstance(group, dict) else None
+        found += layers if isinstance(layers, list) else [layers]
+    return [layer for layer in found if isinstance(layer, str)]
 
 
 def _of_dataset(source: ProtocolSource) -> Protocol:
@@ -1515,7 +1590,7 @@ def _of_dataset(source: ProtocolSource) -> Protocol:
     else:
         if found:
             entry["sensitive_inputs"] = found
-    labels = [entry.get("target"), entry.get("target_std"), *by]
+    labels = [entry.get("target"), entry.get("target_std"), *by, *entry_groups(entry)]
     used = [n for n in labels if isinstance(n, str)] + [
         n for k, n in inputs.items() if k not in made
     ]

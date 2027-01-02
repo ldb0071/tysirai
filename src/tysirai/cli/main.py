@@ -1054,6 +1054,13 @@ def evaluate_command(
             "by `tysirai sample` with the settings of the protocol are scored."
         ),
     ] = None,
+    corruptions: Annotated[
+        str | None,
+        typer.Option(
+            help="Also score the model on changed images (noise, blur, JPEG, less contrast, less "
+            "light): a set, e.g. corruptions/basic@v1. One pass per change and level."
+        ),
+    ] = None,
     task: Annotated[
         str | None,
         typer.Option(
@@ -1087,6 +1094,7 @@ def evaluate_command(
                     name, one, device=device, batch_size=batch_size, limit=limit,
                     trust_code=trust_code, datasets=names, overrides=overrides or None,
                     allow_withdrawn=allow_withdrawn, backend=backend, task=task, classes=given,
+                    corruptions=corruptions,
                 )
             ]  # fmt: skip
             _print_checks(checks, as_json)
@@ -1096,6 +1104,7 @@ def evaluate_command(
                 trust_code=trust_code, progress=say,
                 datasets=names, overrides=overrides or None, shard=part,
                 allow_withdrawn=allow_withdrawn, samples=samples, backend=backend, task=task,
+                corruptions=corruptions,
                 classes=given,
             )
             for one in targets
@@ -1152,6 +1161,11 @@ def _show_scores(result: dict[str, Any]) -> None:
     for group, values in averages.items():
         table.add_row(escape(group), *(_score(m, values[m]) if m in values else "" for m in shown))
     console.print(table)
+    if "corruptions" in result["metrics"]:
+        from tysirai.eval.corruptions import table as corruption_table
+
+        for line in corruption_table(result["metrics"]):
+            console.print(escape(line), soft_wrap=True)
     reused = " (reused)" if result["reused"] else ""
     console.print(f"run {result['id']}{reused}: {escape(result['path'])}")
 
@@ -1382,6 +1396,11 @@ def export_command(
     diffs = ", ".join(f"{k} {v:.3g}" for k, v in check["max_abs_diff"].items())
     if check["equal"]:
         console.print(f"same outputs on the {check['samples']} samples of the fidelity set")
+        for key in check.get("differ", ()):  # the text or the class hides it
+            console.print(
+                f"[yellow]warning:[/yellow] {escape(key)} of the network differs by up to "
+                f"{check['max_abs_diff'][key]:.3g}, more than the tolerance"
+            )
     else:
         differ = ", ".join(r["name"] for r in check["outputs"] if not r["ok"])
         console.print(
@@ -1389,6 +1408,13 @@ def export_command(
             f"{precision} may: measure the score with tysirai evaluate"
         )
     console.print(f"network outputs, max |diff|: {escape(diffs)}")
+    if network := manifest.get("network"):
+        console.print(f"in the file: {network[0]} to {network[-1]}")
+    for one in manifest.get("weights_of", ()):
+        console.print(
+            f"weights of {one['node']}: a copy of {one['repository']}@{one['commit'][:8]}, license "
+            f"{escape(str(one['license'] or 'not known'))}, which also holds for this file"
+        )
     console.print(f"left in Python: before {python['before']}, after {python['after']}")
     console.print(f"written: {escape(result['file'])}")
 
@@ -1449,10 +1475,28 @@ def train_command(
         ),
     ] = False,
     as_json: Annotated[bool, typer.Option("--json", help="With --check: as JSON.")] = False,
+    overfit: Annotated[
+        int | None,
+        typer.Option(
+            min=1,
+            help="A test: train on the first N batches only, again and again, and say how far the "
+            "loss fell. 200 steps, or --stop-after; no model is written.",
+        ),
+    ] = None,
+    detect_anomaly: Annotated[
+        bool,
+        typer.Option(
+            "--detect-anomaly",
+            help="A test: name the operation of the backward pass that gave the first NaN. Slow; "
+            "no model is written.",
+        ),
+    ] = False,
 ) -> None:
     """Train the model of a recipe (needs the train extra); the model is written to OUT/model."""
     if as_json and not check:
         _fail(service.UsageError("--json shows the result of --check"))
+    if check and (overfit is not None or detect_anomaly):
+        _fail(service.UsageError("--check trains nothing: leave out --overfit, --detect-anomaly"))
     try:
         if check:
             checks = service.check_training(
@@ -1464,7 +1508,7 @@ def train_command(
             recipe, out, resume=resume, device=device, stop_after=stop_after,
             trust_code=trust_code, progress=lambda m: errors.print(escape(m)), seed=seed,
             track=track, workers=workers, allow_withdrawn=allow_withdrawn,
-            overrides=_fields(fields or []),
+            overrides=_fields(fields or []), overfit=overfit, detect_anomaly=detect_anomaly,
         )  # fmt: skip
     except ServiceError as exc:
         _fail(exc)

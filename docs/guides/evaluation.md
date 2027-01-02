@@ -37,6 +37,23 @@ graph, so their runs are never taken for runs of the published model on the whol
 board refuses them). The run record keeps the published name and lists the overrides
 (`model.overrides`).
 
+With `--corruptions corruptions/basic@v1` (`corruptions=` in Python) the model is also scored on
+changed copies of the test images: noise, blur, JPEG compression, less contrast and less light, at
+the levels 1, 3 and 5. The command prints the primary metric for every change and level, and the
+mean loss against the images as they are:
+
+```bash
+tysirai evaluate tysirai/CRNN-STR@v1 --protocol str/benchmark@v1 --corruptions corruptions/basic@v1
+```
+
+It takes one pass over the data for every change and level, 15 more than usual. The passes are
+stored one by one as `predictions/<dataset>@<change>-<level>.jsonl`, so an interrupted run goes on
+after the last saved batch, and `--limit` and `--shard` work as usual. `tysirai runs score` gives
+other metrics for the changed images too. This is a run of its own too:
+`run.json` names the set (`corruptions`), and a board of the protocol never takes it. The changes
+are described in [Protocols](../reference/protocols.md), Section 18; a protocol that names them has
+its own board.
+
 With `--check`, `evaluate` finds before a long run what would stop it, and writes no run: the
 device, the protocol against its dataset cards, the local copies, the model, whether the store
 already has the run, the training data of the model against the test samples, and one batch of each
@@ -57,7 +74,7 @@ A run is identified by a hash of:
    the variant that was read (a derived copy such as `crops-2021` is named in the run), and the
    SHA-256 of the files of the split;
 4. the limit, and the version of TysirAI. Between two releases `main` has a development version
-   (`0.2.0.dev0`), so its runs never carry the version of a release. The runs of v0.1.7 and the
+   (`0.2.1.dev0`), so its runs never carry the version of a release. The runs of v0.1.7 and the
    ones made from `main` right after it both say `0.1.7`: the commit in `run.json` (`code`) tells
    them apart.
 
@@ -78,14 +95,14 @@ source files of the package were changed (`dirty`), when TysirAI runs from a git
 a changed checkout, prints a warning: remove the run from the store to evaluate the new code. A
 leaderboard does not take a run made from a changed checkout, in any of its shards or attempts.
 
-A node or a metric can come from a package outside TysirAI (a plugin, or a class named by its
-import path with `--trust-code`). `run.json` then has `plugins`, one entry per such package that
-the run used: its `nodes` and `metrics`, the `version` of its distribution (`null` for a module
+A node, a metric or a set of corruptions can come from a package outside TysirAI (a plugin, or a
+class named by its import path with `--trust-code`). `run.json` then has `plugins`, one entry per
+such package that the run used: its `nodes`, `metrics` and `corruptions`, the `version` of its distribution (`null` for a module
 without one) and the `sha256` of its Python files. When these files changed since the stored run
 was made, a reuse prints a warning, also with TysirAI installed from PyPI. Three limits:
 
 1. The name of the package is not recorded, as a run folder is published as it is and the name
-   may be private. The names of the registered node types and of the metrics are recorded.
+   may be private. The names of the registered node types, the metrics and the sets are recorded.
 2. The hash covers the package that gives the node, not the other packages that it imports.
 3. A run made before this field existed has nothing to compare, so its reuse prints nothing.
 
@@ -143,7 +160,8 @@ never a score.
 <store>/<id>/metrics.json              scores per dataset and averages per group; `cut`, the cut answers
                                        per dataset, for a VLM that marks them; `answer_mass`,
                                        how much probability the counted answers of a VLM hold
-<store>/<id>/predictions/<name>.jsonl  sample_id, prediction, label; `cut` when the answer was cut
+<store>/<id>/predictions/<name>.jsonl  sample_id, prediction, label; `cut` when the answer was cut;
+                                       `<name>@<change>-<level>.jsonl` for the changed images
 <store>/<id>/models/<hash>.json        another model that reused the run: name, provenance
 ```
 

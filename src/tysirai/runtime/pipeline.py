@@ -279,8 +279,33 @@ def split(raw: Mapping[str, Any]) -> Pipeline:
     graph["inputs"] = {key: types[key] for key in inputs}
     graph["nodes"] = nodes
     graph["outputs"] = {**dict(raw.get("outputs", {})), **{v: k for k, v in outputs.items()}}
+    runtime = raw.get("runtime")
+    edges = runtime.get("edges") if isinstance(runtime, dict) else None
+    if isinstance(runtime, dict) and isinstance(edges, dict):  # else the graph schema refuses it
+        graph["runtime"] = {**runtime, "edges": _source_edges(edges, pipeline, kinds)}
     pipeline.graph, pipeline.outputs = graph, outputs
     return pipeline
+
+
+def _source_edges(
+    edges: Mapping[str, Any], pipeline: Pipeline, kinds: Mapping[str, Any]
+) -> dict[str, Any]:
+    """`runtime.edges` with the port of a source (`cam:images`) as its graph input."""
+    found: dict[str, Any] = {}
+    for ref, spec in edges.items():
+        # a key that is no text, such as a number in YAML, goes on to the error of the schema
+        producer, _, out = ref.partition(":") if isinstance(ref, str) else ("", "", "")
+        key = ref
+        if producer in kinds and out:
+            kind, key = kinds[producer], pipeline.key(producer, out)
+            if out not in kind.types and out not in getattr(kind, "values", ()):
+                raise ValueError(f"runtime.edges.{ref}: {producer!r} has no output {out!r}")
+            if key not in pipeline.inputs:  # read by the sinks only: there is no queue
+                raise ValueError(f"runtime.edges.{ref}: no node reads it")
+        if key in found:  # by the name of the input and by that of the source
+            raise ValueError(f"runtime.edges.{ref}: the input {key!r} is set twice")
+        found[key] = spec
+    return found
 
 
 def frame_group(order: list[str], nodes: Mapping[str, Any], key: str) -> list[str]:
@@ -303,10 +328,16 @@ def _closure(order: list[str], nodes: Mapping[str, Any], members: Collection[str
 def _stream_executor(model: Any, inputs: Mapping[str, str]) -> Any:
     from tysirai.runtime.stream import StreamExecutor
 
-    # images keep the newest only; small values (an index) are queued, so the source never
-    # waits on them and a join finds the item of the same input
-    lifo = [k for k, kind in inputs.items() if kind == "image"]
-    edges = {k: EdgeSpec(policy="LIFO", max=1) if k in lifo else EdgeSpec(max=4096) for k in inputs}
+    # by default images keep the newest only; small values (an index) are queued, so the source
+    # never waits on them and a join finds the item of the same input
+    runtime = model.document.runtime
+    edges = {
+        k: EdgeSpec(policy="LIFO", max=1) if kind == "image" else EdgeSpec(max=4096)
+        for k, kind in inputs.items()
+    }
+    if runtime is not None:  # the settings of the file win
+        edges |= {k: spec for k, spec in runtime.edges.items() if k in inputs}
+    lifo = [k for k, spec in edges.items() if spec.policy == "LIFO"]
     order, nodes = model.executor.order, model.document.nodes
     merged: list[list[str]] = []
     for key in lifo:  # a node that reads two image inputs joins their groups
@@ -550,9 +581,19 @@ def run(
                 # every image port of the source, also those only sinks read
                 types = getattr(source, "types", {})
                 images = {port for port, kind in types.items() if kind == "image"}
+                small = {k for k, kind in kinds.items() if kind != "image"}
+                links = {k for keys in runner.reads.values() for k in keys} - small
+                lossless = [k for k in links if runner.holds(k)]
+                if not any(k in kinds for k in lossless):  # no camera waits for the graph
+                    lossless = [k for k in lossless if k in runner.edges]
+                elif len(lossless) == len(links):
+                    images = set()  # no frame is dropped: the queues bound those that wait
+                # else a frame can still wait in the queues that drop nothing, one after the other
+                limit = KEPT + sum(runner.holds(k) for k in lossless)
                 _streamed(
-                    runner, source, graph_inputs, deliver, counts, commands, images, context, stop
-                )
+                    runner, source, graph_inputs, deliver, counts, commands, images, context,
+                    stop, limit,
+                )  # fmt: skip
     counts["skipped"] = counts["read"] - counts["processed"] - counts["paused"]
     note = getattr(source, "note", "")
     if counts["ended"] == "source lost":  # the sinks are closed: what they wrote can be read
@@ -609,7 +650,11 @@ def _streamed(
     images: set[str],
     context: RunContext | None = None,
     stop: threading.Event | None = None,
+    limit: int | None = None,
 ) -> None:
+    """`limit`: the newer items after which a waiting item loses its `images`; by default
+    `KEPT`."""
+    limit = KEPT if limit is None else limit
     paused, started = threading.Event(), threading.Event()
     stop = stop if stop is not None else threading.Event()  # a caller may stop it directly
     if commands is not None and context is not None:
@@ -637,9 +682,9 @@ def _streamed(
                 counts["paused"] += 1
                 continue
             kept[sent] = item
-            old = kept.get(sent - KEPT)
-            if old is not None:  # still waited for after KEPT more items: free its images
-                kept[sent - KEPT] = {k: (None if k in images else v) for k, v in old.items()}
+            old = kept.get(sent - limit)
+            if old is not None:  # still waited for after `limit` more items: free its images
+                kept[sent - limit] = {k: (None if k in images else v) for k, v in old.items()}
             sent += 1
             yield graph_inputs(item)
 

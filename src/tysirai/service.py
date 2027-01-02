@@ -1412,6 +1412,7 @@ def evaluate(
     allow_withdrawn: bool = False,
     samples: Path | None = None,
     backend: str | None = None,
+    corruptions: str | None = None,
     task: str | None = None,
     classes: Mapping[str, str | int] | str | None = None,
     progress: Say = None,
@@ -1421,7 +1422,8 @@ def evaluate(
     yet. A withdrawn dataset is refused unless `allow_withdrawn`. `samples` is the folder of the
     samples of a generation protocol (`tysirai sample`), kept after the run. `backend` is the
     build of the model, by default the one of its card; `task` is that of `tysirai.load`;
-    `classes` are those of a model of another library, as in `tysirai.evaluate`."""
+    `classes` are those of a model of another library, as in `tysirai.evaluate`. `corruptions`
+    names a set of changes of the images, whose scores are added to the usual ones."""
     _check_device(device)
     _check_positive(batch_size=batch_size, limit=limit)
     from tysirai.api import load
@@ -1448,7 +1450,8 @@ def evaluate(
         model: Any = name
         if backend is not None or task is not None:
             asked = load_protocol(protocol)  # refused before the model is downloaded
-            refuse_problems(asked.subset(list(datasets)) if datasets else asked)
+            asked = asked.subset(list(datasets)) if datasets else asked
+            refuse_problems(asked.corrupted(corruptions) if corruptions else asked)
             model = load(
                 name, trust_code=trust_code, overrides=overrides, backend=backend, task=task
             )
@@ -1457,7 +1460,7 @@ def evaluate(
             model, protocol, device=device, batch_size=batch_size, limit=limit,
             trust_code=trust_code, progress=progress,
             datasets=list(datasets) if datasets else None, overrides=overrides or None,
-            shard=shard, samples=samples, classes=classes,
+            shard=shard, samples=samples, corruptions=corruptions, classes=classes,
         )  # fmt: skip
     if run is None:  # a shard, the run not complete yet
         return {"complete": False}
@@ -1479,6 +1482,7 @@ def check_evaluation(
     overrides: dict[str, Any] | None = None,
     allow_withdrawn: bool = False,
     backend: str | None = None,
+    corruptions: str | None = None,
     task: str | None = None,
     classes: Mapping[str, str | int] | str | None = None,
 ) -> list[dict[str, Any]]:
@@ -1492,7 +1496,7 @@ def check_evaluation(
         checks = check(
             name, protocol, device=device, batch_size=batch_size, limit=limit,
             trust_code=trust_code, datasets=datasets, overrides=overrides, backend=backend,
-            task=task, classes=classes,
+            corruptions=corruptions, task=task, classes=classes,
         )  # fmt: skip
     return [asdict(c) for c in checks]
 
@@ -1628,10 +1632,13 @@ def train(
     allow_withdrawn: bool = False,
     overrides: Mapping[str, Any] | None = None,
     progress: Say = None,
+    overfit: int | None = None,
+    detect_anomaly: bool = False,
 ) -> str:
     """Train the model of a recipe (the train extra); returns the folder of the model. A
     withdrawn dataset is refused unless `allow_withdrawn`. `overrides` sets fields of a
-    `recipe/1` recipe by their dotted names (`{"optimizer.lr": 0.001}`)."""
+    `recipe/1` recipe by their dotted names (`{"optimizer.lr": 0.001}`). `overfit` and
+    `detect_anomaly` make a test without a model, as in `tysirai.train`, and return `out`."""
     _check_device(device)
     from pydantic import ValidationError
 
@@ -1654,7 +1661,7 @@ def train(
             folder = train_model(
                 given, out, resume=resume, device=device, stop_after=stop_after,
                 trust_code=trust_code, progress=progress, seed=seed, track=track,
-                workers=workers,
+                workers=workers, overfit=overfit, detect_anomaly=detect_anomaly,
             )  # fmt: skip
     except ImportError as exc:
         extra = "mlflow" if "mlflow" in str(exc) else "train"
@@ -1997,12 +2004,38 @@ def runs_score(run_id: str, metrics: list[str]) -> dict[str, Any]:
         raise UsageError(str(exc)) from exc
     again._folder = protocol._folder
     out: dict[str, Any] = {"id": run.id, "protocol": protocol.ref, "datasets": {}}
+    clean: dict[str, Any] = {}
     with _raised(failed=(OSError, ValueError)):
         # a run of `evaluate --datasets` has some of the datasets only
-        for entry in again.subset(list(run.metrics["datasets"])).datasets:
+        again = again.subset(list(run.metrics["datasets"]))
+        for entry in again.datasets:
             scores, _ = score_records(again, entry, run.predictions(entry.name))
-            out["datasets"][entry.name] = scores.as_dict()
+            clean[entry.name], out["datasets"][entry.name] = scores, scores.as_dict()
+        if (given := run.metrics.get("corruptions")) is not None:
+            out["corruptions"] = _changed_scores(run, again, clean, given)
     return out
+
+
+def _changed_scores(
+    run: Any, protocol: Any, clean: dict[str, Any], given: dict[str, Any]
+) -> dict[str, Any]:
+    """The scores on the changed images of a run, from its predictions, with the metrics of
+    `protocol`; `clean` are those of the images as they are, and `given` is the `corruptions` of
+    the metrics of the run."""
+    from tysirai.eval.corruptions import Corruption, summary
+    from tysirai.eval.protocol import Corruptions
+    from tysirai.eval.scorers import score_records
+
+    spec = Corruptions(set=given["set"], levels=given["levels"])
+    changed = []
+    for entry in protocol.datasets:
+        for name, levels in given["datasets"][entry.name]["scores"].items():
+            for level in levels:
+                change = Corruption(spec.set, name, int(level))
+                records = run.predictions(f"{entry.name}@{change}")
+                scores, _ = score_records(protocol, entry, records, interval=False)
+                changed.append((entry.name, change, scores))
+    return summary(protocol.model_copy(update={"corruptions": spec}), clean, changed)
 
 
 def runs_combine(

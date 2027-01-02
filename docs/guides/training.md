@@ -182,6 +182,31 @@ has more than 10 times the rows of the smallest and `select.metric` is `accuracy
    multiple of its number of processes.
 4. It does not predict the time or the memory of the run, and it reads `recipe/1` recipes only.
 
+#### Test that a recipe learns
+
+`--check` does not tell if the model can learn. Two options of `tysirai train` test this; both read
+`recipe/1` recipes only.
+
+```bash
+tysirai train recipe.yaml --out runs/crnn-test --overfit 1 --stop-after 500
+tysirai train recipe.yaml --out runs/crnn-nan --detect-anomaly
+```
+
+1. `--overfit N` trains on the rows of the first `N` batches only, again and again, for
+   `--stop-after` steps (default 200), and prints the loss of the first and the last pass over them. A model
+   that cannot learn one batch by heart has an error in its targets, its loss or its learning rate; a
+   loss that does not fall by half gives a warning. The learning rate is constant, after a warmup of at
+   most a tenth of the steps; each image is augmented once; `mixup`, `cutmix` and `class_weight` are
+   left out. It does not find labels that are wrong but always the same: they are learned by heart too.
+   A loss that cannot reach 0, as with label smoothing or a generative model, may give the
+   warning without an error.
+2. `--detect-anomaly` trains as the recipe says, with the anomaly detection of PyTorch: when the backward
+   pass gives a NaN, the run stops and names the operation, and a warning shows the line of the
+   forward pass. A NaN of the forward pass is named by its graph node, as in every run. It is slow, and runs on
+   one process only.
+3. Both skip the validation and write `test.json` with the result in `--out`, and no checkpoint, no
+   model and no `training.json`. Such a folder cannot be resumed.
+
 ### 1.6 Adapters (LoRA)
 
 ```yaml
@@ -413,6 +438,53 @@ schedule: {name: cosine, restarts: 3, warmup_steps: 500}
 2. **`one_cycle`.** The rate rises from `lr / 25` to `lr` in the first 30% of the steps and falls to `lr / 250000` at the last one, both with a cosine: the defaults of `OneCycleLR`. Only the rate changes: the momentum (or the first beta of Adam) stays that of the recipe, as with `cycle_momentum=False`. It takes no `warmup_steps`.
 3. **`cosine` with `restarts`.** The steps after the warmup are divided into `restarts + 1` equal parts; in each the rate falls from `lr` towards zero, and the next one starts again at `lr`, as in `CosineAnnealingWarmRestarts`.
 4. **Resume.** The rate depends only on the step and the length of the recipe, so a run that was stopped and continued gives the same weights. A field of another schedule is an error.
+
+### 1.14 Compiled nodes
+
+```yaml
+compile: [backbone]                 # graph nodes that torch.compile compiles; default: none
+```
+
+1. **What it does.** Each node in the list is compiled with `torch.compile`, with its default settings and the
+   option `fallback_random`, so a dropout draws the same numbers as without compilation. The work is
+   done at the first step, which takes longer; a batch of another size can start it again.
+2. **The model stays the same.** The names of the weights do not change, and `model/` is a normal saved
+   model that runs without compilation. `train.json` has the list (`compile`), and the version of PyTorch in
+   `environment`.
+3. **Results.** The losses can differ in the last digits from a run without it, since the compiled code may
+   order its operations in another way.
+4. **Resume.** A run can be resumed with another list, also an empty one.
+5. **Errors.** A name that is not a node of the graph, or a node that no output reads, stops the run, and so does a node that cannot be
+   compiled: the error names it. PyTorch needs a C++ compiler for the CPU (on Windows `cl`, in the
+   command prompt of Visual Studio) and Triton for a GPU. `--check` trains one step, so it finds both.
+   It is refused with FSDP2, and `--overfit` and `--detect-anomaly` leave it out.
+
+Measure before you use it. Compiling is meant for a long training on a GPU; on a busy CPU, compiling a ResNet-18 took
+about two minutes at the first step and the next steps were not faster.
+
+### 1.15 Less memory in the backward pass
+
+```yaml
+recompute: [backbone]               # graph nodes whose activations are not kept; default: none
+```
+
+1. **What it does.** A training keeps the activations of the forward pass for the backward pass. For a node in
+   this list they are computed again when the backward pass needs them: less memory, and more time.
+2. **Per block.** For a model of `timm` or `transformers` the switch of the library is used, which works block by
+   block. Another node is computed again as one piece. That helps when the graph has several large nodes, and hardly
+   when one node is nearly the whole model.
+3. **The result is the same.** A dropout draws the same numbers, and the statistics of a batch normalization are
+   updated once per step. So a run can be resumed with another list, and the saved model does not depend on it.
+   `train.json` has the list (`recompute`).
+4. **With other fields.** It works on several GPUs (DDP), with `adapter`, `ema` and `compile`, also on the same node. A node in
+   `freeze`, a name that is not in the graph, a node that no output reads, and FSDP2 are refused.
+
+Measured on one NVIDIA L4, with random images of 224 x 224 and without mixed precision (PyTorch 2.14.1, timm 1.0.32):
+
+| Model | Batch | Peak memory without | Peak memory with | Time of a step without | Time of a step with |
+|---|---|---|---|---|---|
+| ResNet-50 | 64 | 5.29 GB | 2.22 GB | 295 ms | 391 ms |
+| ViT-Base | 32 | 3.97 GB | 1.04 GB | 395 ms | 496 ms |
 
 ## 2. Output folder
 

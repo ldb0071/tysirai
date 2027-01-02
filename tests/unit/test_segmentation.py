@@ -226,6 +226,18 @@ def test_changed_mask_is_refused(env: dict[str, Any]) -> None:
         )  # fmt: skip
 
 
+def test_the_masks_are_scored_on_changed_images(env: dict[str, Any]) -> None:
+    run = evaluate(
+        GraphModel(MODEL), Protocol.parse(PROTOCOL), device="cpu", catalogs=env["catalogs"],
+        store=env["store"], corruptions="corruptions/basic@v1",
+    )  # fmt: skip
+    for name, clean in run.metrics["datasets"].items():
+        found = run.metrics["corruptions"]["datasets"][name]
+        assert len(found["scores"]) == 5 and found["mean"]["dice"] is not None
+        # an image that got darker is marked as well: the model marks the dark ones
+        assert found["scores"]["brightness"]["1"]["dice"] != clean["dice"]
+
+
 def test_wrong_number_of_masks(env: dict[str, Any]) -> None:
     doc = json.loads(json.dumps(MODEL))
     doc["nodes"]["drop"] = {"type": "segtest.DropFirst@1", "inputs": {"masks": "seg:masks"}}

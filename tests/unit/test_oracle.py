@@ -24,6 +24,7 @@ from tysirai.data.loaders import register_labels
 from tysirai.eval.evaluator import EvaluationError, evaluate
 from tysirai.eval.protocol import Protocol
 from tysirai.hosts.integrity import sha256_file
+from tysirai.nodes.oracle import Oracle, feed, select
 from tysirai.runs.store import RunStore
 
 pytest.importorskip("datasets")
@@ -185,7 +186,7 @@ def run(env: dict[str, Any], model: GraphModel) -> Any:
 
 
 def test_the_oracle_gives_the_true_boxes_and_the_error_of_the_detector(
-    env: dict[str, Any],
+    env: dict[str, Any], tmp_path: Path
 ) -> None:
     detected = run(env, compose(stack(env["detector"])))
     assert detected.metrics["datasets"]["test"]["mae"] > 5  # the whole image dilutes the face
@@ -197,6 +198,10 @@ def test_the_oracle_gives_the_true_boxes_and_the_error_of_the_detector(
     assert perfect.record["oracles"] == ["box"]  # kept off the leaderboards
     with pytest.raises(EvaluationError, match="not chosen by a slot"):  # not even the stored run
         run(env, GraphModel(model.document))
+    saved = GraphModel.from_pretrained(model.save_pretrained(tmp_path / "stack"))
+    assert saved.components == model.components
+    with pytest.raises(EvaluationError, match="not chosen by a slot"):
+        run(env, saved)
     with pytest.raises(Exception, match="ground truth of an evaluation"):
         model(images=torch.zeros(1, 3, 8, 8, dtype=torch.uint8))  # no values out of a run
 
@@ -288,3 +293,12 @@ def test_the_values_go_to_the_thread_that_selected_them() -> None:
     thread.join()
     assert len(errors) == 1  # another thread gets no truth, and leaves it for the owner
     assert node()["face:boxes"].tolist() == [[0.0, 0.0, 1.0, 1.0]]
+
+
+def test_the_truth_of_items_of_different_sizes_is_a_list() -> None:
+    spec = {"field": "points", "dims": ["B", "N"], "dtype": "float32", "ragged": True}
+    node = Oracle(outputs={"found": spec})
+    assert Oracle.outputs_for({"outputs": {"found": spec}})["found"].ragged is True
+    feed(node, {"points": [[1.0], [1.0, 2.0], [3.0]]})
+    select(node, [1, 2], torch.device("cpu"))
+    assert [row.tolist() for row in node()["found"]] == [[1.0, 2.0], [3.0]]
