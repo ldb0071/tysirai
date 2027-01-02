@@ -46,6 +46,8 @@ __all__ = ["StreamExecutor"]
 
 JOIN_SECONDS = 5.0
 """How long the end of a run waits for each of its threads."""
+RECENT = 100_000
+"""With `profile`, the items of each executor whose times are kept: the last ones, 0.8 MB."""
 
 
 class StreamExecutor:
@@ -270,22 +272,22 @@ class StreamExecutor:
         """With `profile`, the time of each executor in the current run, in the order of the
         graph: its `nodes`, the `items` it processed, the `median_ms` and `p95_ms` of one item
         (None without an item), the seconds it `waited_s` for its input, and the items `dropped`
-        by its `LIFO` links. Empty without `profile`.
+        by its `LIFO` links, each counted once. Empty without `profile`. The median and the
+        percentile are those of the last 100,000 items, so a long run keeps its memory.
 
-        The items of a batch share its time equally. The time ends when the device has done
-        its work; on a GPU that several executors use, it can hold work of the others. An
-        item that fails has no time. `""` has the items dropped before the graph outputs, if any.
+        The items of a batch that run together share their time equally. The time ends when the
+        device has done its work; on a GPU that several executors use, it can hold work of the
+        others. An item that fails has no time, and neither has the failed try of a batch.
+        `""` has the items dropped before the graph outputs, if any.
         """
         out: dict[str, dict[str, Any]] = {}
         for group, times in self._times.items():
-            links = self.links[group].values()
             out[group] = {
                 "nodes": list(self.groups[group]),
                 **times.summary(),
-                "dropped": sum(link.dropped for link in links if link.policy == "LIFO"),
+                "dropped": _lost(self.links[group]),
             }
-        last = self.links.get("", {}).values() if out else ()
-        if lost := sum(link.dropped for link in last if link.policy == "LIFO"):
+        if out and (lost := _lost(self.links.get("", {}))):
             none = dict.fromkeys(("median_ms", "p95_ms", "waited_s"))
             out[""] = {"nodes": [], "items": 0, **none, "dropped": lost}
         return out
@@ -458,9 +460,9 @@ class StreamExecutor:
                     while not control.empty():
                         message = control.get()
                         setattr(self.eager.node(message.node), message.name, message.value)
-                    if times is not None:
-                        times.begin()
                     if batch is None:
+                        if times is not None:
+                            times.begin()
                         error = _failure(values)
                         try:
                             for name in names if error is None else ():
@@ -475,9 +477,8 @@ class StreamExecutor:
                             times.end([values])
                         run.send(outputs, seq, values)
                         continue
-                    done = self._run_batch(run, names, rows, batch, links, constants, outputs)
-                    if times is not None:
-                        times.end([v for v in done.values() if _failure(v) is None])
+                    args = (batch, links, constants, outputs, times)
+                    done = self._run_batch(run, names, rows, *args)
                     for seq in sorted(done):  # the groups mix the order of the items
                         run.send(outputs, seq, done[seq])
                 run.finish(outputs)
@@ -495,6 +496,7 @@ class StreamExecutor:
         links: dict[str, Link],
         constants: dict[str, Any],
         outputs: set[str],
+        times: _Times | None = None,
     ) -> dict[int, dict[str, Any]]:
         """Run the nodes `names` on the items of a batch, one call per size; the outputs of each
         item, by its number. When a call fails and the run goes on, its items run one by one."""
@@ -513,17 +515,22 @@ class StreamExecutor:
             if (error := _failure(row)) is not None:  # failed in an earlier node
                 done[seq] = dict.fromkeys(outputs, _Failed(error))
         rows = [item for item in rows if item[0] not in done]
+        if times is not None:
+            times.begin()
         try:
             groups = _grouped(rows, batch, links[batch])
         except Exception as exc:  # values of two dtypes, for example
             alone(rows, exc)
             groups = []
+        merging = times.lap() / max(len(rows), 1) if times is not None else 0.0  # of one item
         values: dict[str, Any] = {}
         parts: dict[str, list[Any]] = {}
         while groups:
             seqs, sizes, merged = groups.pop(0)
             values = {**merged, **constants}
             del merged
+            if times is not None:
+                times.begin(merging * len(seqs))
             try:
                 for name in names:
                     self.eager.step(name, values)
@@ -533,12 +540,15 @@ class StreamExecutor:
                 continue
             for i, seq in enumerate(seqs):
                 done[seq] = {key: part[i] for key, part in parts.items()}
+            if times is not None:
+                times.end([done[seq] for seq in seqs])
         # only now, without the values and the error of the batch: after an out-of-memory error
         # the items need its room
         values.clear()
         parts.clear()
         for item in again:
-            done.update(self._run_batch(run, names, [item], batch, links, constants, outputs))
+            args = (batch, links, constants, outputs, times)
+            done.update(self._run_batch(run, names, [item], *args))
         return done
 
     def _constant_executor(self, run: _Run, group: str, outputs: set[str]) -> None:
@@ -591,6 +601,10 @@ class _Run:
     ) -> None:
         self.links = links
         self.times = {group: _Times() for group in timed}
+        for each in links.values() if self.times else ():
+            lifo = [link for link in each.values() if link.policy == "LIFO"]
+            for link in lifo if len(lifo) > 1 else ():
+                link.lost = bytearray()
         self.going_on = going_on  # a failed item ends alone (`failed` of `run_indexed`)
         self.errors: list[BaseException] = []
         self.grad = torch.is_grad_enabled()  # thread-local in torch: the workers copy them
@@ -629,29 +643,60 @@ class _Times:
     """The time that one executor works on its items, and that it waits for them."""
 
     def __init__(self) -> None:
-        self.items = array("d")  # the seconds of each item: 20 MB a day at 30 per second
+        self.recent = array("d")  # the seconds of each of the last RECENT items
+        self.items = 0
         self.waited = 0.0
         self.start = 0.0
 
-    def begin(self) -> None:
-        self.start = time.perf_counter()
+    def begin(self, already: float = 0.0) -> None:
+        """Start the clock, with the seconds `already` spent on these items."""
+        self.start = time.perf_counter() - already
+
+    def lap(self) -> float:
+        return time.perf_counter() - self.start
 
     def end(self, done: list[dict[str, Any]]) -> None:
         """The items `done` (their values by key) are ready once their devices are."""
         if not done:
             return
-        tensors = (v for values in done for v in values.values() if isinstance(v, torch.Tensor))
-        for device in {t.device for t in tensors}:
+        for device in _devices(done):
             synchronize(device)
-        each = (time.perf_counter() - self.start) / len(done)
-        self.items.extend([each] * len(done))
+        each = self.lap() / len(done)
+        for _ in done:
+            if len(self.recent) < RECENT:
+                self.recent.append(each)
+            else:
+                self.recent[self.items % RECENT] = each
+            self.items += 1
 
     def summary(self) -> dict[str, Any]:
-        found = 1000 * np.array(self.items)  # a copy: the executor may still add to it
+        found = 1000 * np.array(self.recent[:])  # a copy: the executor may still add to it
         median, high = np.percentile(found, [50, 95]).tolist() if len(found) else (None, None)
         return {
-            "items": len(found), "median_ms": median, "p95_ms": high, "waited_s": self.waited,
+            "items": self.items, "median_ms": median, "p95_ms": high, "waited_s": self.waited,
         }  # fmt: skip
+
+
+def _devices(value: Any) -> set[torch.device]:
+    """The devices of the tensors in `value`, also those in its lists, tuples and dicts."""
+    if isinstance(value, torch.Tensor):
+        return {value.device}
+    if isinstance(value, dict):
+        value = value.values()
+    elif not isinstance(value, list | tuple):
+        return set()
+    return set().union(*map(_devices, value))
+
+
+def _lost(links: dict[str, Link]) -> int:
+    """The items that the `LIFO` links of one executor dropped, each counted once."""
+    lifo = [link for link in links.values() if link.policy == "LIFO"]
+    if len(lifo) < 2:
+        return sum(link.dropped for link in lifo)
+    lost = 0
+    for link in lifo:
+        lost |= int.from_bytes(link.lost or b"", "little")
+    return lost.bit_count()
 
 
 _T = TypeVar("_T")

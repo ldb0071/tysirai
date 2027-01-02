@@ -896,3 +896,87 @@ def test_an_executor_of_constants_is_timed() -> None:
     assert len(list(stream.run([{"x": x, "z": x}] * 3))) == 3
     times = stream.timings()
     assert times["p"]["items"] == 1 and times["s"]["items"] == 3
+
+
+@register_node("streamtest.Wide@1")
+class Wide(Node):
+    """Takes 20 ms per column, then fails on a negative input."""
+
+    inputs: ClassVar[dict[str, Port]] = {"x": Tensor("B", "D")}
+    outputs: ClassVar[dict[str, Port]] = {"y": _X}
+    rowwise: ClassVar[bool] = True
+
+    def forward(self, **inputs: Any) -> dict[str, Any]:
+        x = inputs["x"]
+        time.sleep(0.02 * x.shape[1])
+        if (x < 0).any():
+            raise ValueError("negative input")
+        return {"y": x}
+
+
+def _wide(size: int) -> StreamExecutor:
+    """One `Wide` node that reads batches of `size` items."""
+    doc = {
+        "schema": "graph/1",
+        "inputs": {"x": "features"},
+        "nodes": {"wide": {"type": "streamtest.Wide@1", "inputs": {"x": "x"}}},
+        "outputs": {"out": "wide:y"},
+        "runtime": {"edges": {"x": {"policy": "BATCH", "max": size, "timeout_ms": 1000}}},
+    }
+    return StreamExecutor(Graph.build(doc), profile=True)
+
+
+def test_the_sizes_of_a_batch_have_their_own_times() -> None:
+    stream = _wide(8)
+    list(stream.run([{"x": torch.ones(1, width)} for width in (1, 5) * 4]))
+    times = stream.timings()["wide"]
+    assert times["items"] == 8  # 20 ms and 100 ms, each for 4 items
+    assert times["p95_ms"] >= 25 > 20 > times["median_ms"]
+
+
+def test_the_failed_try_of_a_batch_is_in_no_time() -> None:
+    stream = _wide(3)
+    data = [{"x": torch.full((1, 5), value)} for value in (1.0, 1.0, -1.0)]
+    done = list(stream.run_indexed(data, failed=lambda seq, error: None))
+    times = stream.timings()["wide"]
+    assert len(done) == times["items"] == 2 and 100 <= times["p95_ms"] < 180  # alone: 100 ms
+
+
+def test_the_tensors_in_a_list_are_waited_for(monkeypatch: pytest.MonkeyPatch) -> None:
+    import tysirai.runtime.stream as module
+
+    seen: list[torch.device] = []
+    monkeypatch.setattr(module, "synchronize", seen.append)
+    times = module._Times()
+    times.begin()
+    nested = {"boxes": [torch.ones(1), (torch.ones(2, device="meta"), "text")], "n": 3}
+    times.end([nested])
+    assert set(seen) == {torch.device("cpu"), torch.device("meta")} and len(seen) == 2
+
+
+def test_an_item_that_two_links_drop_counts_once() -> None:
+    edges = {"x": EdgeSpec(policy="LIFO", max=1), "z": EdgeSpec(policy="LIFO", max=1)}
+    doc = graph().document.model_dump(by_alias=True, exclude_none=True)
+    doc["inputs"]["z"] = "features"
+    doc["nodes"] = {"s": {**doc["nodes"]["s"], "inputs": {"a": "x", "b": "z"}}}
+    doc["outputs"] = {"out": "s:y"}
+    stream = StreamExecutor(Graph.build(doc), edges=edges, profile=True)
+    stream.eager.node("s").delay = 0.02
+    x = torch.ones(2, 3)
+    got = list(stream.run([{"x": x, "z": x}] * 40))
+    dropped = stream.dropped()
+    assert dropped["x"] + dropped["z"] > 40 - len(got) > 0
+    assert stream.timings()["s"]["dropped"] == 40 - len(got)
+
+
+def test_a_long_run_keeps_the_times_of_its_last_items(monkeypatch: pytest.MonkeyPatch) -> None:
+    import tysirai.runtime.stream as module
+
+    monkeypatch.setattr(module, "RECENT", 4)
+    times = module._Times()
+    for seconds in (9, 9, 9, 1, 1, 1, 1):
+        times.begin(seconds)
+        times.end([{}])
+    assert len(times.recent) == 4
+    found = times.summary()
+    assert found["items"] == 7 and 1000 <= found["p95_ms"] < 2000

@@ -1554,7 +1554,7 @@ def test_tysirai_run_prints_the_time_per_node(tmp_path: Path) -> None:
     result = CliRunner().invoke(app, [*args, "--profile"])
     assert result.exit_code == 0, result.output
     rows = [line for line in result.output.splitlines() if "value" in line or "double" in line]
-    assert len(rows) == 2 and "value" in rows[0]  # the slowest first
+    assert len(rows) == 2 and "value" in rows[0] and "double" in rows[1]  # the slowest first
     assert "Dropped" in result.output and "Dropped" not in CliRunner().invoke(app, args).output
     alone = CliRunner().invoke(app, ["run", str(file), "--device", "cpu", "--profile"])
     assert alone.exit_code == 2 and "--stream" in alone.output

@@ -78,9 +78,9 @@ Several sources (two cameras, for example) are read in lockstep: each item has o
     |---|---|
     | Nodes of a thread | One node, or the nodes that share a thread (item 5) |
     | Items | The items that it processed |
-    | Median ms, 95% ms | The time of one item; the items of a batch share its time equally |
+    | Median ms, 95% ms | The time of one item, over the last 100,000 items; the items of a batch that run together share their time equally |
     | Waited s | How long it waited for its input, in all. The slowest node waits little, and the nodes after it wait for it |
-    | Dropped | The items that were skipped before it |
+    | Dropped | The items that were skipped before it. An item that two of its inputs skip counts once |
 
     The time that a node waits to hand over its result is in no column. On a GPU, the time of an item ends when the GPU has finished its work. Each node then waits for the GPU, so a run with `--profile` is slower and can skip more frames than one without it, and the time of a node can hold the work of another node on the same GPU. Without the option nothing is measured. In Python, `StreamExecutor(..., profile=True)` gives the same numbers with `timings()`. A run that ends with an error prints no table.
 12. Ctrl+C, SIGTERM (`kill`, a scheduler) and SIGHUP (a closed terminal) end a run with its sinks closed, so the video and the log written so far can be read. SIGKILL cannot be handled.

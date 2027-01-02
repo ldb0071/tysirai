@@ -50,6 +50,9 @@ class Link:
         self.arrived: deque[float] = deque()
         """`BATCH`: the clock time each item came (as `items`)."""
         self.dropped = 0
+        self.lost: bytearray | None = None
+        """`LIFO`: when set, a byte per item, 1 for a dropped one. An item that several links
+        of an executor drop is then counted once."""
         self.batches = 0
         """`BATCH`: the batches given, their items in all and the largest one."""
         self.batched = 0
@@ -78,8 +81,7 @@ class Link:
                     return  # the last (or swapped) value stays readable
                 self.items.clear()
             elif len(self.items) >= self.size and item is not END:
-                self.items.popleft()
-                self.dropped += 1
+                self._drop(self.items.popleft())
             if self.closed:
                 raise Closed
             self.items.append(item)
@@ -101,14 +103,19 @@ class Link:
                 if end:
                     self.items.pop()  # the newest item is read before the end
                 item = self.items.pop()
-                self.dropped += len(self.items)
-                self.items.clear()
+                while self.items:
+                    self._drop(self.items.popleft())
                 if end:
                     self.items.append(END)
             else:
                 item = self.items.popleft()
             self._cond.notify_all()
             return item
+
+    def _drop(self, item: Any) -> None:
+        self.dropped += 1
+        if self.lost is not None:  # the numbers of the items only grow
+            self.lost.extend(bytes(item[0] - len(self.lost)) + b"\1")
 
     def get_batch(self) -> list[Any]:
         """`BATCH`: up to `size` items, given when `size` are ready or `timeout` seconds after
