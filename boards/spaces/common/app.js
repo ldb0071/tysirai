@@ -6,6 +6,7 @@
 const B = globalThis.Board || require("./board.js");  // require: the tests run it in Node
 const state = {
   edition: B.LIVE, board: null, rows: [], type: B.ALL, family: B.ALL, regime: B.ALL, every: false, sort: null,
+  view: "table",  // the leaderboard as a table or as cards
   request: 0,  // the latest selection (a board or an edition); older replies are dropped
   space: null,  // the Space settings of the board shown
   samples: null,  // samples.json of the edition shown, if it has one (#423)
@@ -158,11 +159,50 @@ function drawTable(container, data) {
   container.replaceChildren(table);
 }
 
+/** The titles and values of a card as a list. */
+function factsNode(facts) {
+  const list = el("dl", { class: "facts" });
+  for (const [title, cell] of facts) {
+    const fact = list.appendChild(el("div"));
+    fact.appendChild(el("dt", {}, title));
+    const value = fact.appendChild(el("dd"));
+    if (cell.href) value.appendChild(el("a", { href: cell.href, target: "_blank", rel: "noopener" }, cell.text));
+    else value.textContent = cell.text;
+  }
+  return list;
+}
+
+/** The card of a model (B.modelCards): what its row of the table has, without a wide table. */
+function modelCard(card) {
+  const node = el("article", { class: `model-card ${typeClass(card.type)}${card.leads ? " leads" : ""}` });
+  node.appendChild(el("span", { class: "card-rank" }, card.rank.value === undefined ? card.rank.text : `#${card.rank.text}`));
+  const name = node.appendChild(el("h3"));
+  name.appendChild(el("a", { href: card.name.href, target: "_blank", rel: "noopener" }, card.name.text));
+  node.appendChild(el("span", { class: `chip ${typeClass(card.type)}` }, card.typeTitle));
+  const score = node.appendChild(el("p", { class: "card-score" }));
+  score.appendChild(el("strong", {}, card.score.text));
+  score.appendChild(el("span", {}, card.scoreTitle));
+  if (card.score.bar) node.appendChild(barNode(card.score.bar));
+  const notes = [card.interval && `${card.intervalTitle}: ${card.interval}`, card.gap].filter(Boolean);
+  for (const note of notes) node.appendChild(el("p", { class: "card-note" }, note));
+  node.appendChild(factsNode(card.facts));
+  if (card.more.length) {
+    const more = node.appendChild(el("details"));
+    more.appendChild(el("summary", {}, "Paper, license and training"));
+    more.appendChild(factsNode(card.more));
+  }
+  return node;
+}
+
 function drawLeaderboard() {
   if (!state.board) return;  // no board loaded: the controls change nothing
   $("caption").textContent = B.summary(state.board, shown(), state.edition);
   const data = B.table(state.board, shown(), state.every);
   drawTable($("board-table"), data);
+  const cards = B.modelCards(state.board, state.rows, shown(), state.every);
+  $("board-cards").replaceChildren(...cards.map((card) => modelCard(card)));
+  $("board-table").hidden = state.view === "cards";
+  $("board-cards").hidden = state.view !== "cards";
   // the note of a mark (dagger, double dagger) is shown when a row has the mark
   for (const note of document.querySelectorAll("[data-mark]")) {
     note.hidden = !data.rows.some((r) => r.some((c) => c.text.includes(note.dataset.mark)));
@@ -458,7 +498,7 @@ async function fetchOk(url, read) {
 function clearBoard() {
   Object.assign(state, { board: null, rows: [], space: null, samples: null });
   $("caption").textContent = "";
-  for (const id of ["board-table", "dataset-table", "datasets-table", "plot", "dataset"]) $(id).replaceChildren();
+  for (const id of ["board-table", "board-cards", "dataset-table", "datasets-table", "plot", "dataset"]) $(id).replaceChildren();
   $("dataset-card").hidden = true;
   for (const id of ["groups-body", "curves-body"]) {
     const body = document.getElementById(id);
@@ -561,6 +601,12 @@ async function start() {
     state.every = e.target.checked;
     drawLeaderboard();
   });
+  for (const choice of document.querySelectorAll("[name=view]")) {
+    choice.addEventListener("change", () => {
+      state.view = choice.value;
+      drawLeaderboard();
+    });
+  }
   $("dataset").addEventListener("change", drawDataset);
   const groupsBy = document.getElementById("groups-by");
   if (groupsBy) groupsBy.addEventListener("change", drawDataset);

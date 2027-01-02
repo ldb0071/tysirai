@@ -375,6 +375,40 @@ function table(board, rows, everyDataset) {
   };
 }
 
+/** How far a row is from the first one of the board `all`, as text; "" for the first row and for a
+ * row without a rank. The rows of the first group do not differ significantly from the first. */
+function gapOf(row, all) {
+  const first = all.find((r) => r.rank === 1);
+  if (!first || row.rank === null || row.rank === undefined || row.rank === 1) return "";
+  const gap = asShown(Math.abs(first.primary - row.primary));
+  return `${gap.toFixed(2)} behind the first${row.rank_group === 1 ? ", not significant" : ""}`;
+}
+
+/** The columns that a card shows at its top, and those in the part that opens. */
+const CARD_TOP = ["Rank", "Group", "Model", "Type"];
+const CARD_MORE = ["Input", "Paper", "License", "Training data", "Counted answers (%)", "Made with"];
+
+/** A card per row, with the values of its table row: the name, the rank, the score with its bar and
+ * interval, how far it is from the first row of the board `all`, then the other values (`facts`)
+ * and the details (`more`) as [title, cell]; an empty value is left out. */
+function modelCards(board, all, rows, everyDataset) {
+  const { headers, rows: cells, score } = table(board, rows, everyDataset);
+  const ci = ciHeader(board, rows);
+  return cells.map((own, i) => {
+    const row = rows[i];
+    const cell = (title) => own[headers.indexOf(title)];
+    const named = headers.map((title, k) => [title, own[k]]).filter(([title, c]) => c.text
+      && ![...CARD_TOP, score, ci].includes(title));
+    return {
+      name: cell("Model"), rank: cell("Rank"), score: cell(score), scoreTitle: score,
+      interval: ci ? cell(ci).text : "", intervalTitle: ci, type: typeOf(row),
+      typeTitle: typeTitle(typeOf(row)), leads: row.rank_group === 1, gap: gapOf(row, all),
+      facts: named.filter(([title]) => !CARD_MORE.includes(title)),
+      more: named.filter(([title]) => CARD_MORE.includes(title)),
+    };
+  });
+}
+
 /** The models ranked on one dataset (lowest first for an error, `lowerIsBetter`). */
 function datasetTable(rows, dataset) {
   const { metric, datasetColumns, samplesTitle } = space();
@@ -676,7 +710,7 @@ const Board = {
   space, LIVE, ALL, X_AXES, AGE_GROUPS, ASCENDING, editions, revision, fileUrl,
   revisionUrl, refsUrl, parseJsonl, groupOrder, datasetOrder, ciHeader, types, typeTitle,
   families, regimes, filterRows, table, datasetTable, groupings, groupTable,
-  errorCurves, curveTable, tickStep, axis, tickText, labelSides, typeOf, yAxes, points, summary, datasetCards, cardUrl, datasetLinks,
+  errorCurves, curveTable, tickStep, axis, tickText, labelSides, modelCards, typeOf, yAxes, points, summary, datasetCards, cardUrl, datasetLinks,
   datasetsTable, protocolRefs, asShown, readByTable, hardestTable, sampleTable, errorsTable, confusionTable,
 };
 

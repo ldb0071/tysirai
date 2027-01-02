@@ -45,6 +45,26 @@ delete globalThis.SPACE.lowerIsBetter;
 const plain = B.table({ averaged: ["X"] }, [{ ...row(1, 0.9), rank_group: undefined }], false);
 assert.strictEqual(plain.ties, null);  // a board without statistics has no groups
 
+// a card has every value of the row, the score first and no empty value
+const full = {
+  ...row(2, 0.6, [0.5, 0.7]), rank_group: 2, arxiv: "2101.1", complexity: { parameters: 5e6 },
+  licenses: { weights: "mit" }, training: ["lab/A"],
+};
+const rows = [row(1, 0.9, [0.8, 1]), full, { ...row(null, 0.95, null), rank_group: null }];
+const [best, second, open] = B.modelCards(board, rows, rows, false);
+assert.deepStrictEqual([best.name.text, best.rank.text, best.score.text], ["m1", "1", "90.00"]);
+assert.ok(best.leads && !second.leads && !open.leads);
+assert.strictEqual(best.gap, "");
+assert.strictEqual(second.gap, "30.00 behind the first");
+assert.strictEqual(open.gap, "");  // no rank: no place behind the first
+assert.deepStrictEqual(second.facts, [["Parameters (M)", { text: "5.00", value: 5 }]]);
+assert.deepStrictEqual(second.more.map(([k, c]) => [k, c.text]), [
+  ["Paper", "arXiv:2101.1"], ["License", "mit"], ["Training data", "A"]]);
+const [alone] = B.modelCards(board, rows, [full], false);
+assert.strictEqual(alone.gap, "30.00 behind the first");  // of the board, also with a filter
+const [tied] = B.modelCards(board, rows, [{ ...full, rank_group: 1 }], false);
+assert.strictEqual(tied.gap, "30.00 behind the first, not significant");
+
 const a = B.axis([2, 33000], true);  // four orders of magnitude: a tick for each
 assert.deepStrictEqual(a.ticks, [1, 10, 100, 1000, 10000]);
 assert.ok(a.at(2) > 0 && a.at(33000) < 1);
@@ -83,11 +103,12 @@ const node = (tag) => ({
   addEventListener(type, f) { this["on" + type] = f; },
   querySelectorAll: () => [],
 });
+const views = ["table", "cards"].map((value) => ({ ...node("input"), value }));
 const notes = ["\u2020", "\u2021"].map((mark) => ({ dataset: { mark }, hidden: false }));
 globalThis.document = {
   getElementById: (id) => (id === "tab-samples" ? null : (els[id] ||= node(id))),
   createElement: node, createElementNS: (ns, tag) => node(tag),
-  querySelectorAll: (q) => (q === "[data-mark]" ? notes : []),
+  querySelectorAll: (q) => (q === "[data-mark]" ? notes : q === "[name=view]" ? views : []),
 };
 const row = (i, group, more) => ({
   rank: i, rank_group: group, model: `lab/m${i}`, version: "v1", primary: 1 - i / 10,
@@ -118,6 +139,13 @@ const sort = (name) => table().children[0].children[0].children
   assert.deepStrictEqual(classes(), ["leaders", "leaders", "next-group", "next-group"]);
   const [dagger, double] = notes;
   assert.deepStrictEqual([dagger.hidden, double.hidden], [false, true]);  // only the marks in use
+  // the cards take the place of the table, with the same rows
+  const view = (value) => views.find((v) => v.value === value).onchange();
+  view("cards");
+  assert.deepStrictEqual([els["board-table"].hidden, els["board-cards"].hidden], [true, false]);
+  assert.strictEqual(els["board-cards"].children.length, 4);
+  view("table");
+  assert.deepStrictEqual([els["board-table"].hidden, els["board-cards"].hidden], [false, true]);
   const [svg] = els.plot.children.filter((c) => c.tag === "svg");
   const names = svg.children.filter((c) => /^label/.test(c.class));
   assert.strictEqual(svg.children.filter((c) => /^dot /.test(c.class)).length, 4);
@@ -155,6 +183,7 @@ def test_every_page_starts_with_a_short_text(space: str) -> None:
     intro = re.search(r'<p class="intro">(.*?)</p>', page, re.S)
     assert intro and len(re.sub(r"<[^>]+>", "", intro[1]).split()) <= 40
     assert '<details class="more">' in page
+    assert page.count('type="radio" name="view"') == 2 and 'id="board-cards"' in page
     if "not medical devices" in page:
         assert "not medical devices" in intro[1]  # a warning is not hidden
     for mark in re.findall(r"<p[^>]*>\s*&([dD]agger);", page):

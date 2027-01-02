@@ -48,12 +48,14 @@
   <section id="tab-board" role="tabpanel">
     <div class="controls">
       <span id="caption"></span>
-      <label><input type="radio" name="view" value="table" checked> Table</label>
+      <span class="views" role="radiogroup" aria-label="View">
+        <label><input type="radio" name="view" value="table" checked> Table</label>
         <label><input type="radio" name="view" value="cards"> Cards</label>
       </span>
       <label><input type="checkbox" id="every"> Show every test set</label>
     </div>
     <div id="board-table" class="table-wrap"></div>
+    <div id="board-cards" class="cards" hidden></div>
   </section>
 
   <section id="tab-dataset" role="tabpanel" hidden>
