@@ -541,6 +541,19 @@ function groupTable(rows, dataset, grouping) {
   return { headers: ["Model", ...names.map((g) => shown[g] || g)], rows: cells };
 }
 
+/** The table with each value shaded against the largest one: where the errors are. */
+function shaded(data) {
+  const most = Math.max(...data.rows.flatMap((r) => r.map((c) => (Number.isFinite(c.value) ? c.value : 0))));
+  const shade = (c) => (Number.isFinite(c.value) && most > 0 ? { ...c, heat: c.value / most } : c);
+  return { ...data, rows: data.rows.map((r) => r.map(shade)) };
+}
+
+/** The title of the y axis: the unit of the board, once. */
+function axisTitle(name) {
+  const unit = space().yUnit === undefined ? " (%)" : space().yUnit;
+  return name.endsWith(unit) ? name : `${name}${unit}`;
+}
+
 /** The colors of the error curves (style.css): more could not be told apart. */
 const CURVE_COLORS = 8;
 
@@ -777,7 +790,7 @@ const ASCENDING = ["Rank", "Group", "Board rank", "Read right by", "Answered rig
 const Board = {
   space, LIVE, ALL, X_AXES, AGE_GROUPS, ASCENDING, editions, revision, fileUrl,
   revisionUrl, refsUrl, parseJsonl, groupOrder, datasetOrder, ciHeader, types, typeTitle,
-  families, regimes, filterRows, choices, headline, lead, reading, table, datasetTable, groupings, groupTable,
+  families, regimes, filterRows, choices, headline, lead, reading, table, datasetTable, groupings, groupTable, shaded, axisTitle,
   errorCurves, curveTable, tickStep, axis, tickText, labelSides, modelCards, typeOf, yAxes, points, summary, datasetCards, cardUrl, datasetLinks,
   datasetsTable, protocolRefs, asShown, readByTable, hardestTable, sampleTable, errorsTable, confusionTable,
 };

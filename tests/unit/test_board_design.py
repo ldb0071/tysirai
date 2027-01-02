@@ -114,6 +114,15 @@ assert.deepStrictEqual(set.rows.map((r) => r[2].bar.at), [1, 0.5]);
 assert.strictEqual(B.datasetTable([both[1]], "X", both).rows[0][2].bar.at, 0.5);
 assert.strictEqual(B.datasetTable([both[0], on(2, 0.25, 99)], "X").hide, undefined);
 
+// the unit is written once on the y axis, also when the title has it
+assert.strictEqual(B.axisTitle("Classic"), "Classic (%)");
+assert.strictEqual(B.axisTitle("Kappa (%)"), "Kappa (%)");
+// a table of errors by group: each value shaded against the largest
+const errors = { headers: ["Model", "a", "b", "c"], rows: [[
+  { text: "m" }, { text: "2 (3)", value: 2 }, { text: "4 (1)", value: 4 }, { text: "(0)" }]] };
+const shades = B.shaded(errors).rows[0].map((c) => c.heat);
+assert.deepStrictEqual(shades, [undefined, 0.5, 1, undefined]);
+
 const a = B.axis([2, 33000], true);  // four orders of magnitude: a tick for each
 assert.deepStrictEqual(a.ticks, [1, 10, 100, 1000, 10000]);
 assert.ok(a.at(2) > 0 && a.at(33000) < 1);
@@ -237,6 +246,7 @@ const sort = (name) => table().children[0].children[0].children
   const sets = within("datasets-table").filter((c) => c.class === "set-card");
   assert.strictEqual(sets.length, 1);
   assert.ok(inside(sets[0]).some((c) => c.textContent === "Set X"));
+  assert.ok(/Higher is better/.test(els["plot-hint"].textContent));
   const [svg] = els.plot.children.filter((c) => c.tag === "svg");
   const names = svg.children.filter((c) => /^label/.test(c.class));
   assert.strictEqual(svg.children.filter((c) => /^dot /.test(c.class)).length, 4);
@@ -276,13 +286,13 @@ def test_every_page_starts_with_a_short_text(space: str) -> None:
     assert '<details class="more">' in page
     assert '<header class="hero">' in page and 'id="stats"' in page
     assert 'role="search"' in page and '<details id="more-filters"' in page
-    for part in ('id="dataset-facts"',):
+    for part in ('id="dataset-facts"', 'id="plot-hint"'):
         assert part in page, part
     assert '<div id="datasets-table" class="datasets">' in page
     # every tab but the ranking starts with a title and a line that says what it shows
     for tab in re.findall(r'<section id="tab-(\w+)".*?</section>', page, re.S):
         part = page[page.index(f'<section id="tab-{tab}"') :].split("</section>")[0]
-        if tab in ("dataset", "datasets"):
+        if tab in ("dataset", "datasets", "analysis"):
             assert re.search(r'<div class="section-head">\s*<div>\s*<h2>[^<]+</h2>\s*<p', part), tab
     assert page.count('type="radio" name="view"') == 2 and 'id="board-cards"' in page
     if "not medical devices" in page:

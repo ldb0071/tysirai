@@ -84,6 +84,10 @@ function cellNode(cell, header, name) {
   } else {
     td.textContent = cell.text;
   }
+  if (cell.heat !== undefined) {  // a shade of the share, behind the number
+    td.setAttribute("class", `${name} heat`.trim());
+    td.setAttribute("style", `--heat: ${cell.heat.toFixed(3)}`);
+  }
   td.dataset.header = header;
   return td;
 }
@@ -298,7 +302,7 @@ function drawGroups(dataset) {
   };
   select.replaceChildren(...names.map((n) => el("option", { value: n }, title(n))));
   select.value = current;
-  drawTable(document.getElementById("groups-table"), B.groupTable(shown(), dataset, current));
+  drawTable(document.getElementById("groups-table"), B.shaded(B.groupTable(shown(), dataset, current)));
 }
 
 /** The error against the share of the samples answered (#965), on the pages of single-label
@@ -410,9 +414,10 @@ function drawDatasets() {
   }));
 }
 
-/** The width of a chart: that of the window, up to 980, so its text has the same size on a phone. */
+/** The width of a chart: that of its panel, so its text has the same size on a phone. */
 function chartWidth() {
-  return Math.min(980, Math.max(300, (globalThis.innerWidth || 1028) - 48));
+  const page = globalThis.innerWidth || 1028;
+  return Math.min(1314, Math.max(300, page - (page > 600 ? 101 : 58)));  // the inside of a panel
 }
 
 /** An empty SVG drawing with a name, and a function that adds an element to it. */
@@ -438,6 +443,9 @@ function drawPlot() {
   const x = $("x-axis").value;
   const y = $("y-axis").value;
   const pts = B.points(shown(), x, y);
+  const better = B.space().lowerIsBetter ? "Lower" : "Higher";
+  $("plot-hint").textContent = `Each point is a model. ${better} is better, and `
+    + `${x === "Year" ? "older" : "cheaper"} models are on the left.`;
   const W = chartWidth(), H = 440, L = 60, R = 20, T = 20, Bm = 50;
   const { svg, add } = drawing(`${y} against ${x}`, W, H);
   if (!pts.length) {
@@ -457,7 +465,7 @@ function drawPlot() {
     add("text", { x: L - 8, y: sy(v) + 4, class: "tick", "text-anchor": "end" }, B.tickText(v));
   }
   add("text", { x: (L + W - R) / 2, y: H - 10, class: "axis", "text-anchor": "middle" }, across.logs ? `${x}, log scale` : x);
-  add("text", { x: 16, y: (T + H - Bm) / 2, class: "axis", "text-anchor": "middle", transform: `rotate(-90 16 ${(T + H - Bm) / 2})` }, `${y}${B.space().yUnit === undefined ? " (%)" : B.space().yUnit}`);
+  add("text", { x: 16, y: (T + H - Bm) / 2, class: "axis", "text-anchor": "middle", transform: `rotate(-90 16 ${(T + H - Bm) / 2})` }, B.axisTitle(y));
   const typed = new Map(shown().map((r) => [r.model.split("/").pop(), B.typeOf(r)]));
   const places = pts.map((p) => ({ x: sx(p.x), y: sy(p.y), width: 6.2 * p.model.length }));
   const sides = B.labelSides(places, { left: L, right: W - R, top: T, bottom: H - Bm });
@@ -619,6 +627,7 @@ async function fetchOk(url, read) {
 function clearBoard() {
   Object.assign(state, { board: null, rows: [], space: null, samples: null });
   for (const id of ["caption", "reading", "count", "active-count"]) $(id).textContent = "";
+  $("plot-hint").textContent = "";
   for (const id of ["stats", "board-table", "board-cards", "dataset-facts", "dataset-table", "datasets-table", "plot", "dataset"]) $(id).replaceChildren();
   $("dataset-card").hidden = true;
   for (const id of ["groups-body", "curves-body"]) {

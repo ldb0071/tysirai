@@ -109,6 +109,7 @@
         The MAE of each model on each group of the test set: the age groups of the protocol,
         and the values of a layer of the dataset card (gender, race) where the runs record it.
         In brackets, the images scored in the group.
+        A darker cell is a larger error.
       </p>
       <div class="controls">
         <label>Groups <select id="groups-by"></select></label>
@@ -146,11 +147,19 @@
   </section>
 
   <section id="tab-analysis" role="tabpanel" hidden>
-    <div class="controls">
-      <label>X axis <select id="x-axis"></select></label>
-      <label>Y axis <select id="y-axis"><option>MAE</option></select></label>
+    <div class="section-head">
+      <div>
+        <h2>Score against cost</h2>
+        <p class="hint" id="plot-hint"></p>
+      </div>
+      <div class="controls">
+        <label>X axis <select id="x-axis"></select></label>
+        <label>Y axis <select id="y-axis"><option>MAE</option></select></label>
+      </div>
     </div>
-    <div id="plot"></div>
+    <div class="panel">
+      <div id="plot"></div>
+    </div>
   </section>
 
   <section id="tab-about" role="tabpanel" hidden>
