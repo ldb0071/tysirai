@@ -31,7 +31,7 @@ from tysirai.runs.leaderboard import (
     paper_links,
 )
 from tysirai.runs.leaderboard.build import hashed_id
-from tysirai.runs.store import RunStore
+from tysirai.runs.store import RunError, RunStore
 
 FILES = {"config.json": "a" * 64, "model.safetensors": "b" * 64}
 CARD = {
@@ -580,15 +580,32 @@ def damage(made: Any) -> None:
     file.write_text(file.read_text(encoding="utf-8") + "\n", encoding="utf-8")
 
 
-def hashed_runs(monkeypatch: pytest.MonkeyPatch) -> set[str]:
-    """The ids of the runs whose files are hashed from now on."""
+def older_copy(env: dict[str, Any], made: Any) -> RunStore:  # noqa: F811
+    """A second store with a copy of a run that finished earlier, so the board takes the first."""
+    older = RunStore(env["tmp"] / "older")
+    shutil.copytree(made.path, older.path(made.id))
+    file = older.path(made.id) / "run.json"
+    record = json.loads(file.read_text(encoding="utf-8"))
+    file.write_text(json.dumps({**record, "finished": "2000-01-01"}), encoding="utf-8")
+    return older
+
+
+def build_from(env: dict[str, Any], stores: list[RunStore]) -> Any:  # noqa: F811
+    return build_board(
+        spec(), stores, env["tmp"] / "board",
+        models=published(), protocol=env["protocol"], cards=catalog(env),
+    )  # fmt: skip
+
+
+def hashed_runs(monkeypatch: pytest.MonkeyPatch) -> set[Path]:
+    """The folders of the runs whose files are hashed from now on."""
     from tysirai.runs import store
 
-    found: set[str] = set()
+    found: set[Path] = set()
     real = store.sha256_file
 
     def noted(path: Path) -> str:
-        found.update(p.name for p in path.parents if (p / "run.json").is_file())
+        found.update(p for p in path.parents if (p / "run.json").is_file())
         return real(path)
 
     monkeypatch.setattr(store, "sha256_file", noted)
@@ -604,9 +621,10 @@ def test_only_the_files_of_the_chosen_runs_are_hashed(
     as_published(env)
     damage(run(env, limit=2))  # never on a board, so its files are not read
     made = run(env)
+    older = older_copy(env, made)  # usable, but not the newest
     hashed = hashed_runs(monkeypatch)
-    report = build(env, env["tmp"] / "board")
-    assert hashed == {made.id} and report.rows[0]["run"] == made.id and report.skipped == []
+    report = build_from(env, [older, env["store"]])
+    assert hashed == {made.path} and report.rows[0]["run"] == made.id and report.skipped == []
 
 
 def test_a_chosen_run_with_a_changed_file_is_refused(env: dict[str, Any]) -> None:  # noqa: F811
@@ -621,19 +639,33 @@ def test_a_chosen_run_with_a_changed_file_is_refused(env: dict[str, Any]) -> Non
 def test_the_next_run_replaces_one_with_a_changed_file(env: dict[str, Any]) -> None:  # noqa: F811
     as_published(env)
     made = run(env)
-    older = RunStore(env["tmp"] / "older")
-    shutil.copytree(made.path, older.path(made.id))
-    file = older.path(made.id) / "run.json"
-    record = json.loads(file.read_text(encoding="utf-8"))
-    file.write_text(json.dumps({**record, "finished": "2000-01-01"}), encoding="utf-8")
-    damage(made)
-    report = build_board(
-        spec(), [older, env["store"]], env["tmp"] / "board",
-        models=published(), protocol=env["protocol"], cards=catalog(env),
-    )  # fmt: skip
-    assert report.rows[0]["run"] == made.id and report.rows[0]["primary"] is not None
+    older = older_copy(env, made)
+    changed = {**made.metrics, "datasets": {"A": {"word_accuracy": 0.0}}}
+    (made.path / "metrics.json").write_text(json.dumps(changed), encoding="utf-8")
+    report = build_from(env, [older, env["store"]])
+    assert report.rows[0]["run"] == made.id
+    assert report.rows[0]["datasets"]["A"]["word_accuracy"] == 1.0  # of the older copy
     (why,) = report.skipped
     assert why.startswith(f"{made.id}: files differ")
+
+
+def test_a_run_with_a_link_is_refused_before_it_is_read(
+    env: dict[str, Any],  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A link in `models/` could name a file outside the run."""
+    as_published(env)
+    made = run(env)
+    (made.path / "models").mkdir(exist_ok=True)
+    link = made.path / "models" / "other.json"
+    link.write_text(json.dumps({"name": "lab/other@v1"}), encoding="utf-8")
+    assert len(env["store"].get(made.id, files=False).models) == 2
+    real = Path.is_symlink  # a link needs a right that not every Windows account has
+    monkeypatch.setattr(Path, "is_symlink", lambda p: p.name == link.name or real(p))
+    with pytest.raises(RunError, match="symbolic links are not allowed"):
+        env["store"].get(made.id, files=False)
+    with pytest.raises(BoardError, match=r"skipped.*symbolic links are not allowed"):
+        build(env, env["tmp"] / "board")
 
 
 @pytest.mark.parametrize(

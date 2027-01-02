@@ -168,7 +168,7 @@ def test_only_the_files_of_the_chosen_runs_are_hashed(
     made = run(env)
     hashed = hashed_runs(monkeypatch)
     write(env, report())
-    assert hashed == {made.id}
+    assert hashed == {made.path}
     damage(made)
     with pytest.raises(ReportError, match=rf"{made.id}: files differ"):
         write(env, report())

@@ -106,15 +106,18 @@ class Run:
         return [json.loads(line) for line in text.split("\n") if line.strip()]
 
 
-def _files(folder: Path) -> dict[str, str]:
-    """SHA-256 of every file of a run folder but `run.json`, by relative POSIX path.
-
-    A run holds only regular files and folders: a symbolic link (which could point outside the
-    run) makes the run invalid.
-    """
+def _refuse_links(folder: Path) -> None:
+    """A run holds only regular files and folders: a symbolic link (which could point outside
+    the run) makes the run invalid."""
     links = sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_symlink())
     if links:
         raise RunError(f"{folder.name}: symbolic links are not allowed in a run: {links}")
+
+
+def _files(folder: Path) -> dict[str, str]:
+    """SHA-256 of every file of a run folder but `run.json`, by relative POSIX path; a folder
+    with a symbolic link is refused."""
+    _refuse_links(folder)
     return {
         rel: sha256_file(p)
         for p in sorted(folder.rglob("*"))
@@ -225,6 +228,8 @@ class RunStore:
             return None
         if not folder.resolve().is_relative_to(self.root.resolve()):  # a link to a folder outside
             raise RunError(f"{rid}: the run folder is outside the run store")
+        if not files:  # `check_run` refuses them too
+            _refuse_links(folder)
         record = check_run(folder) if files else _read_record(folder)
         metrics = json.loads((folder / "metrics.json").read_text("utf-8")) if files else {}
         return Run(rid, folder, record, metrics, reused=True, extra_models=_extra_models(folder))
